@@ -163,6 +163,13 @@ pub fn current_rss() -> Option<u64> {
     sysmem::current_rss()
 }
 
+/// Current process private commit charge in bytes on Windows, `None`
+/// elsewhere. See [`sysmem::current_commit`].
+#[must_use]
+pub fn current_commit() -> Option<u64> {
+    sysmem::current_commit()
+}
+
 /// Total physical memory in bytes, or `None` on unsupported platforms.
 ///
 /// Delegates to the `sysmem` crate for cross-platform support

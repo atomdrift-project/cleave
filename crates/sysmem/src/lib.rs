@@ -3,7 +3,8 @@
 //! Provides [`total_memory`] (effective available memory) and [`current_rss`]
 //! (resident set size) on macOS, Linux, FreeBSD, OpenBSD, NetBSD, illumos,
 //! Solaris, and Windows, plus [`physical_cpu_count`] and the machine-wide
-//! [`cpu_time`] counters. Returns `None` on unsupported platforms.
+//! [`cpu_time`] counters, and [`current_commit`] (private commit charge) on
+//! Windows. Returns `None` on unsupported platforms.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
@@ -57,6 +58,19 @@ pub fn available_memory() -> Option<u64> {
 #[must_use]
 pub fn current_rss() -> Option<u64> {
     current_rss_impl()
+}
+
+/// Current process private commit charge in bytes, on Windows.
+///
+/// Windows fails an allocation when the system commit charge reaches the
+/// commit limit, not when RAM runs out, and committed memory need not be
+/// resident: a process can hold far more commit than [`current_rss`] shows.
+/// Log this beside RSS to see which work commits memory it never touches.
+///
+/// Returns `None` on other platforms, which overcommit.
+#[must_use]
+pub fn current_commit() -> Option<u64> {
+    current_commit_impl()
 }
 
 /// Memory pressure limit based on system RAM:
@@ -790,31 +804,44 @@ fn total_memory_impl() -> Option<u64> {
     global_memory_status().map(|s| s.ull_total_phys)
 }
 
-/// `ullAvailPhys`: physical memory the kernel can hand out without paging,
-/// which is what an admission gate needs to know before it fans out more
-/// work. Before this, Windows returned `None` here and every caller that
-/// throttles on live host memory silently degraded to "no live signal".
+/// The smaller of `ullAvailPhys` and `ullAvailPageFile`.
+///
+/// `ullAvailPhys` is physical memory the kernel can hand out without paging.
+/// But Windows does not overcommit: an allocation fails once the system
+/// commit charge reaches the commit limit (RAM plus pagefile), however much
+/// of that memory is resident. `ullAvailPageFile` is that remaining commit
+/// headroom. A process can commit far more than it touches — one worker held
+/// 132 GB committed with a 3 GB working set and plenty of physical memory
+/// free, then aborted on allocation failure — so a gate reading physical
+/// memory alone never sees the limit coming.
 #[cfg(target_os = "windows")]
 fn available_memory_impl() -> Option<u64> {
-    global_memory_status().map(|s| s.ull_avail_phys.min(s.ull_total_phys))
+    global_memory_status().map(|s| {
+        s.ull_avail_phys
+            .min(s.ull_total_phys)
+            .min(s.ull_avail_page_file)
+    })
 }
 
 #[cfg(target_os = "windows")]
-fn current_rss_impl() -> Option<u64> {
-    #[repr(C)]
-    struct ProcessMemoryCounters {
-        cb: u32,
-        page_fault_count: u32,
-        peak_working_set_size: usize,
-        working_set_size: usize,
-        quota_peak_paged_pool_usage: usize,
-        quota_paged_pool_usage: usize,
-        quota_peak_non_paged_pool_usage: usize,
-        quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-        peak_pagefile_usage: usize,
-    }
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
 
+/// One `K32GetProcessMemoryInfo` call for this process, shared by the RSS
+/// and commit readers.
+#[cfg(target_os = "windows")]
+fn process_memory_counters() -> Option<ProcessMemoryCounters> {
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(process: isize, pmc: *mut ProcessMemoryCounters, cb: u32)
@@ -828,11 +855,27 @@ fn current_rss_impl() -> Option<u64> {
     // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing;
     // K32GetProcessMemoryInfo writes at most `pmc.cb` bytes, the struct's size.
     let ret = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut pmc, pmc.cb) };
-    if ret != 0 {
-        Some(pmc.working_set_size as u64)
-    } else {
-        None
-    }
+    (ret != 0).then_some(pmc)
+}
+
+#[cfg(target_os = "windows")]
+fn current_rss_impl() -> Option<u64> {
+    process_memory_counters().map(|pmc| pmc.working_set_size as u64)
+}
+
+/// `PagefileUsage` is the process's private commit charge — the same figure
+/// Task Manager calls "Commit size" and `PROCESS_MEMORY_COUNTERS_EX` calls
+/// `PrivateUsage`.
+#[cfg(target_os = "windows")]
+fn current_commit_impl() -> Option<u64> {
+    process_memory_counters().map(|pmc| pmc.pagefile_usage as u64)
+}
+
+/// Elsewhere the kernel overcommits, so commit charge is not what fails an
+/// allocation and there is nothing comparable to report.
+#[cfg(not(target_os = "windows"))]
+fn current_commit_impl() -> Option<u64> {
+    None
 }
 
 // ── Unsupported ─────────────────────────────────────────────────────────

@@ -214,7 +214,8 @@ pub(super) fn dispatch_decompressed_file(
             dest_dir,
             guard,
         ),
-        FileType::TarZst | FileType::PkgArch | FileType::Xbps => tar::extract_tar_entries_safe(
+        FileType::PkgArch => extract_pkg_arch(&sniff, reopen_decoded(&tmp, stem)?, dest_dir, guard),
+        FileType::TarZst | FileType::Xbps => tar::extract_tar_entries_safe(
             zstd::stream::read::Decoder::new(reopen_decoded(&tmp, stem)?)
                 .context("Failed to create zstd decoder")?,
             dest_dir,
@@ -308,6 +309,41 @@ pub(super) fn persist_decoded_leaf(
     tmp.persist(&out_path)
         .with_context(|| format!("Failed to persist decompressed file: {stem}"))?;
     Ok(())
+}
+
+/// Extract an Arch Linux package with the codec its bytes carry. makepkg
+/// writes `.pkg.tar.{zst,xz,gz,bz2}` or a bare `.pkg.tar`, and filefacts
+/// files all of them under [`FileType::PkgArch`], so the name cannot pick the
+/// decoder; `head` is the package's first bytes.
+pub(super) fn extract_pkg_arch<R: std::io::Read>(
+    head: &[u8],
+    reader: R,
+    dest_dir: &Path,
+    guard: &guards::ExtractionGuard,
+) -> Result<()> {
+    use filefacts::Compression;
+    if looks_like_tar_archive(head) {
+        return tar::extract_tar_entries_safe(reader, dest_dir, guard);
+    }
+    let compression = filefacts::container_of(FileType::PkgArch, head)
+        .map_or(Compression::Zstd, |container| container.compression);
+    match compression {
+        Compression::Gzip => {
+            tar::extract_tar_entries_safe(flate2::read::GzDecoder::new(reader), dest_dir, guard)
+        }
+        Compression::Bzip2 => {
+            tar::extract_tar_entries_safe(bzip2::read::BzDecoder::new(reader), dest_dir, guard)
+        }
+        Compression::Xz => {
+            tar::extract_tar_entries_safe(xz2::read::XzDecoder::new(reader), dest_dir, guard)
+        }
+        // Zstd is the modern default, and the codec the bytes did not name.
+        _ => tar::extract_tar_entries_safe(
+            zstd::stream::read::Decoder::new(reader).context("Failed to create zstd decoder")?,
+            dest_dir,
+            guard,
+        ),
+    }
 }
 
 pub(super) fn looks_like_tar_archive(data: &[u8]) -> bool {

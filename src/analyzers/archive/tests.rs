@@ -3798,3 +3798,74 @@ fn an_xz_tarball_reports_the_members_of_its_plain_tarball_in_order() {
     assert_eq!(plain[0].0, "pkg/file-0000.txt");
     assert_eq!(xz, plain);
 }
+
+/// makepkg writes `.pkg.tar.{zst,xz,gz,bz2}` and bare `.pkg.tar`; each must
+/// extract, not only the zstd default.
+#[test]
+fn pkg_arch_extracts_whatever_codec_its_bytes_carry() {
+    let mut archive = tar::Builder::new(Vec::new());
+    let body = b"pkgname = hoodfix\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_size(body.len() as u64);
+    header.set_mode(0o644);
+    archive
+        .append_data(&mut header, ".PKGINFO", &body[..])
+        .unwrap();
+    let tar_bytes = archive.into_inner().unwrap();
+
+    let gzip = {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&tar_bytes).unwrap();
+        enc.finish().unwrap()
+    };
+    let bzip2 = {
+        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        enc.write_all(&tar_bytes).unwrap();
+        enc.finish().unwrap()
+    };
+    let xz = {
+        let mut enc = xz2::write::XzEncoder::new(Vec::new(), 6);
+        enc.write_all(&tar_bytes).unwrap();
+        enc.finish().unwrap()
+    };
+    let zstd = zstd::encode_all(&tar_bytes[..], 0).unwrap();
+
+    for (codec, bytes) in [
+        ("tar", tar_bytes.clone()),
+        ("gzip", gzip),
+        ("bzip2", bzip2),
+        ("xz", xz),
+        ("zstd", zstd),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let extracted = extract_pkg_arch(
+            &bytes,
+            Cursor::new(&bytes),
+            dir.path(),
+            &ExtractionGuard::new(),
+        );
+        assert!(
+            extracted.is_ok(),
+            "{codec} package failed to extract: {extracted:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".PKGINFO")).unwrap(),
+            body,
+            "{codec} package lost .PKGINFO"
+        );
+    }
+
+    // And through the analyzer, which names the type from `.pkg.tar.gz`.
+    let gzip = {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&tar_bytes).unwrap();
+        enc.finish().unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hoodfix-1.0.0-1-any.pkg.tar.gz");
+    std::fs::write(&path, gzip).unwrap();
+    ArchiveAnalyzer::new()
+        .with_capability_mapper(CapabilityMapper::empty())
+        .analyze(&path)
+        .expect("a gzip Arch package analyzes");
+}

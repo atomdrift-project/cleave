@@ -1467,8 +1467,9 @@ impl ArchiveAnalyzer {
                 dest_dir,
                 guard,
             ),
+            FileType::PkgArch => extract_pkg_arch(data, Cursor::new(data), dest_dir, guard),
             // Other zstd-tar archives and packages.
-            FileType::TarZst | FileType::PkgArch | FileType::Xbps => tar::extract_tar_entries_safe(
+            FileType::TarZst | FileType::Xbps => tar::extract_tar_entries_safe(
                 zstd::stream::read::Decoder::new(Cursor::new(data))
                     .context("Failed to create zstd decoder")?,
                 dest_dir,

@@ -22,128 +22,8 @@ use crate::validation_controls::ValidationIssues;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-
-/// Cache data for the capability mapper: only the data that round-trips
-/// through serde. Indexes (TraitIndex, StringMatchIndex, RawContentRegexIndex)
-/// are rebuilt after load.
-///
-/// Stored as JSON lines: a [`MapperCacheHeader`], then one line per trait and
-/// one per composite rule. As a single document, deserializing its ~118k rules
-/// took ~0.4 s on one thread in every process before its first analysis; one
-/// document per rule lets [`Self::parse`] spread that across the pool. Compact
-/// JSON escapes every newline inside a string, so each line is exactly one
-/// value, and the header's counts make a file cut short at a line boundary
-/// fail to load rather than load short.
-struct MapperCacheData {
-    trait_definitions: Vec<TraitDefinition>,
-    composite_rules: Vec<CompositeTrait>,
-    /// Files the load that produced this cache could not parse, already
-    /// rendered for display.
-    ///
-    /// Carried through the cache because the rules in those files are missing
-    /// from `trait_definitions` — and stay missing on every cache hit. Without
-    /// this the warning is printed exactly once, on the run that happens to
-    /// rebuild the cache, and detection is quietly degraded from then on with
-    /// nothing on stderr to say so.
-    parse_errors: Vec<String>,
-}
-
-/// The first line of a mapper cache file.
-#[derive(Serialize, Deserialize)]
-struct MapperCacheHeader {
-    traits: usize,
-    composites: usize,
-    parse_errors: Vec<String>,
-}
-
-impl MapperCacheData {
-    fn to_json_lines(
-        traits: &[TraitDefinition],
-        composites: &[CompositeTrait],
-        parse_errors: &[String],
-    ) -> serde_json::Result<Vec<u8>> {
-        let header = MapperCacheHeader {
-            traits: traits.len(),
-            composites: composites.len(),
-            parse_errors: parse_errors.to_vec(),
-        };
-        // Each line is `[defined_in, rule]`: `defined_in` is `#[serde(skip)]`
-        // on the rule types (it is load provenance, not YAML), yet evaluation
-        // reads it (the tiny DOS `.com` allowlists), so a hit must restore it.
-        let rules: Vec<Vec<u8>> = traits
-            .par_iter()
-            .map(|t| serde_json::to_vec(&(&t.defined_in, t)))
-            .chain(
-                composites
-                    .par_iter()
-                    .map(|c| serde_json::to_vec(&(&c.defined_in, c))),
-            )
-            .collect::<serde_json::Result<_>>()?;
-        let mut out = serde_json::to_vec(&header)?;
-        for rule in rules {
-            out.push(b'\n');
-            out.extend_from_slice(&rule);
-        }
-        Ok(out)
-    }
-
-    fn parse(bytes: &mut [u8]) -> Result<Self> {
-        fn parse_lines<T: serde::de::DeserializeOwned + Send>(
-            lines: &mut [&mut [u8]],
-            set_defined_in: fn(&mut T, std::path::PathBuf),
-        ) -> simd_json::Result<Vec<T>> {
-            lines
-                .par_iter_mut()
-                .map_init(simd_json::Buffers::default, |buffers, line| {
-                    let (defined_in, mut rule): (std::path::PathBuf, T) =
-                        simd_json::serde::from_slice_with_buffers(line, buffers)?;
-                    set_defined_in(&mut rule, defined_in);
-                    Ok(rule)
-                })
-                .collect()
-        }
-
-        // Split with memchr: a byte-at-a-time `split_mut` over the ~70 MB
-        // file was the slowest serial step left.
-        let mut lines: Vec<&mut [u8]> = Vec::new();
-        let mut rest = bytes;
-        while let Some(at) = memchr::memchr(b'\n', rest) {
-            let (line, tail) = std::mem::take(&mut rest).split_at_mut(at);
-            lines.push(line);
-            rest = &mut tail[1..];
-        }
-        lines.push(rest);
-        let (header, rules) = lines.split_first_mut().context("empty mapper cache")?;
-        let header: MapperCacheHeader = simd_json::serde::from_slice(header)?;
-        anyhow::ensure!(
-            rules.len() == header.traits + header.composites,
-            "mapper cache holds {} rules; its header says {} traits and {} composites",
-            rules.len(),
-            header.traits,
-            header.composites
-        );
-        let (traits, composites) = rules.split_at_mut(header.traits);
-        Ok(Self {
-            trait_definitions: parse_lines(traits, |t: &mut TraitDefinition, p| {
-                t.defined_in = p;
-                // Runtime YARA bindings are deliberately absent from the cache
-                // representation. Restore the same bindings as a YAML load.
-                if matches!(t.r#if, Condition::Yara { .. }) {
-                    t.set_yara_if_namespace();
-                }
-            })?,
-            composite_rules: parse_lines(composites, |c: &mut CompositeTrait, p| {
-                c.defined_in = p;
-                c.compile_yara();
-            })?,
-            parse_errors: header.parse_errors,
-        })
-    }
-}
 
 /// Print the analysis-time warning for trait files this build could not parse.
 ///
@@ -753,42 +633,28 @@ fn report_validation(
     Ok(())
 }
 
-/// Save the loaded rules for the next process that loads this tree.
-fn save_mapper_cache(
-    cache_path: &Path,
-    trait_definitions: &[TraitDefinition],
-    composite_rules: &[CompositeTrait],
-    parse_errors: &[String],
-) {
-    match MapperCacheData::to_json_lines(trait_definitions, composite_rules, parse_errors) {
-        Ok(bytes) => {
-            // Atomic write: a reader on another thread or process (a
-            // concurrently running `cleave`, or nextest's isolated
-            // processes sharing a non-isolated cache dir) can
-            // `fs::read` this exact path at any time. A direct write
-            // truncates in place, so a reader racing it can see a
-            // truncated or empty file — `simd_json` then either
-            // fails to parse (a spurious rebuild) or, worse, silently
-            // accepts a partial document. See `cache::atomic_write`.
-            if let Err(e) = crate::cache::atomic_write(cache_path, &bytes) {
-                tracing::warn!("Failed to write mapper cache: {}", e);
-            } else {
-                tracing::info!(
-                    "Saved mapper cache ({} bytes): {:?}",
-                    bytes.len(),
-                    cache_path
-                );
-                crate::cache::prune_mapper_caches();
-                // Also save rule stats for fast banner display
-                if let Err(e) =
-                    crate::cache::save_rule_stats(trait_definitions.len(), composite_rules.len())
-                {
-                    tracing::warn!("Failed to save rule stats: {}", e);
-                }
+/// Save the loaded rules, compiled, for the next process that loads this tree.
+fn save_mapper_cache(cache_path: &Path, dir_path: &Path, set: &crate::compiled_rules::RuleSet) {
+    // Atomic write: another thread or process may read this exact path at any
+    // time, and must never see a partial file (see `cache::atomic_write`).
+    match crate::compiled_rules::write(
+        cache_path,
+        dir_path,
+        set,
+        "",
+        None,
+        crate::source_pack::LOCAL_LEVEL,
+    ) {
+        Ok(_) => {
+            tracing::info!(cache = %cache_path.display(), "saved mapper cache");
+            crate::cache::prune_mapper_caches();
+            // Also save rule stats for fast banner display
+            if let Err(e) = crate::cache::save_rule_stats(set.traits.len(), set.composites.len()) {
+                tracing::warn!("Failed to save rule stats: {}", e);
             }
         }
         Err(e) => {
-            tracing::warn!("Failed to serialize mapper cache: {}", e);
+            tracing::warn!(cache = %cache_path.display(), error = %e, "failed to write mapper cache")
         }
     }
 }
@@ -1246,12 +1112,14 @@ impl super::CapabilityMapper {
             tracing::info!("Fast validation mode (run 'cleave validate' for full validation)");
         }
 
-        // Try to load from cache (skip validation when loading from cache).
-        // Mapper cache is decoupled from the per-file analysis cache: it's a
-        // pure function of the traits dir, mtime-invalidated, and safe to
+        // Try the installed compiled rules, then the local cache (skip validation when
+        // loading either). Both are pure functions of the rules tree, safe to
         // share across test invocations that set CLEAVE_SKIP_CACHE=1.
         let skip_cache = crate::cache::skip_mapper_cache();
         let use_cache = !enable_full_validation && !skip_cache;
+        if use_cache && let Some(mapper) = Self::from_installed_compiled(dir_path) {
+            return Ok(mapper);
+        }
         if use_cache && let Some(mapper) = Self::from_mapper_cache(dir_path) {
             return Ok(mapper);
         }
@@ -1269,6 +1137,73 @@ impl super::CapabilityMapper {
             None
         };
 
+        let set = Self::load_yaml(
+            dir_path,
+            &super::LoadOptions {
+                min_hostile_precision,
+                min_suspicious_precision,
+                full_validation: enable_full_validation,
+                precision_scoring: enable_precision_scoring,
+            },
+            clean_mark.as_ref(),
+            load_started,
+        )?;
+
+        // Save to cache for future runs (only if not in validation mode)
+        if use_cache && let Ok(cache_path) = crate::cache::mapper_cache_path_for(dir_path) {
+            save_mapper_cache(&cache_path, dir_path, &set);
+        }
+
+        Ok(Self::from_loaded_rules(
+            set.traits,
+            set.composites,
+            dir_path,
+        ))
+    }
+
+    /// The rules a fast-mode load of `dir_path` produces from its YAML, with
+    /// no cache in the way: what a compiled rules file holds.
+    pub(crate) fn compile(dir_path: &Path) -> Result<crate::compiled_rules::RuleSet> {
+        Self::load_yaml(
+            dir_path,
+            &super::LoadOptions::default(),
+            None,
+            std::time::Instant::now(),
+        )
+    }
+
+    /// Read, merge and check every trait file under `dir_path`.
+    fn load_yaml(
+        dir_path: &Path,
+        options: &super::LoadOptions,
+        clean_mark: Option<&crate::traits_fingerprint::CleanMark>,
+        load_started: std::time::Instant,
+    ) -> Result<crate::compiled_rules::RuleSet> {
+        let super::LoadOptions {
+            min_hostile_precision,
+            min_suspicious_precision,
+            full_validation: enable_full_validation,
+            precision_scoring: enable_precision_scoring,
+        } = *options;
+        // Installed compiled rules this build cannot use carry only what is
+        // read without compiling, never enough to compile from: fetch rules
+        // this build can load before reading any YAML.
+        if crate::source_pack::is_packed_root(dir_path) && !crate::source_pack::has_source(dir_path)
+        {
+            crate::rule_update::make_loadable(dir_path).map_err(|e| {
+                anyhow::anyhow!(
+                    "{}: the installed compiled rules are for another version of cleave, \
+                     and their sources could not be fetched ({e}); run `cleave rules update`",
+                    dir_path.display()
+                )
+            })?;
+            if !crate::source_pack::has_source(dir_path) {
+                let compiled = crate::compiled_rules::shipped(dir_path).with_context(|| {
+                    format!("{}: no rules this build can load", dir_path.display())
+                })?;
+                return compiled.load(dir_path, |_| true);
+            }
+        }
         // Read only on a miss: a cache hit needs no rule text, and reading
         // all of it costs more than the rest of a warm load.
         let sources = crate::rule_sources::shared(dir_path)?;
@@ -1326,7 +1261,7 @@ impl super::CapabilityMapper {
         if enable_full_validation
             && warnings.is_empty()
             && parse_errors.is_empty()
-            && let Some(mark) = &clean_mark
+            && let Some(mark) = clean_mark
         {
             mark.set_if_unchanged(dir_path);
         }
@@ -1339,146 +1274,92 @@ impl super::CapabilityMapper {
         // Pruned before the snapshot is saved, so a cache hit need not prune.
         super::drop_unreferenced_support_rules(&mut trait_definitions, &composite_rules);
 
-        // Save to cache for future runs (only if not in validation mode)
-        if use_cache && let Ok(cache_path) = crate::cache::mapper_cache_path_for(dir_path) {
-            save_mapper_cache(
-                &cache_path,
-                &trait_definitions,
-                &composite_rules,
-                &parse_errors,
-            );
-        }
+        Ok(crate::compiled_rules::RuleSet {
+            traits: trait_definitions,
+            composites: composite_rules,
+            parse_errors,
+        })
+    }
 
-        Ok(Self::from_loaded_rules(
-            trait_definitions,
-            composite_rules,
-            dir_path,
-        ))
+    /// The mapper from the installed compiled rules, when they apply to this
+    /// build (see [`crate::compiled_rules::shipped`]).
+    fn from_installed_compiled(dir_path: &Path) -> Option<Self> {
+        let compiled = crate::compiled_rules::shipped(dir_path)?;
+        match Self::from_compiled(&compiled, dir_path) {
+            Ok(mapper) => Some(mapper),
+            Err(error) => {
+                tracing::warn!(dir = %dir_path.display(), %error, "installed compiled rules failed to load; compiling rules.source");
+                None
+            }
+        }
     }
 
     /// The mapper the last load of `dir_path` saved, or `None` when there is
     /// none or it no longer reads.
     fn from_mapper_cache(dir_path: &Path) -> Option<Self> {
         let cache_path = crate::cache::mapper_cache_path_for(dir_path).ok()?;
-        if cache_path.exists() {
-            tracing::trace!("Attempting to load mapper from cache: {:?}", cache_path);
-            let started = std::time::Instant::now();
-            match fs::read(&cache_path) {
-                Ok(mut bytes) => {
-                    let read_ms = started.elapsed().as_millis() as u64;
-                    match MapperCacheData::parse(&mut bytes) {
-                        Ok(mut cache_data) => {
-                            tracing::debug!(
-                                read_ms,
-                                parse_ms = started.elapsed().as_millis() as u64 - read_ms,
-                                bytes = bytes.len(),
-                                "mapper cache read and parsed"
-                            );
-                            crate::cache::mark_used(&cache_path);
-                            tracing::info!(
-                                "Loaded mapper from cache ({} traits, {} composites)",
-                                cache_data.trait_definitions.len(),
-                                cache_data.composite_rules.len()
-                            );
-
-                            // `precompile_regexes` is deliberately NOT re-run here. On this
-                            // path every pattern already passed it when the cache was written
-                            // (the YAML load fails on invalid patterns before serializing),
-                            // and its regex compiles are validation-only — eval resolves
-                            // compiled regexes lazily through the shared caches (see
-                            // `cached_regex`), so the compiled objects were discarded.
-                            // Re-validating 58k+ traits burned ~2.6 s wall (~40 CPU-s) per
-                            // process start. The one piece of real state it rebuilt is the
-                            // `not:` exceptions' pre-lowered memo (#[serde(skip)]), which is
-                            // cheap string work — kept below.
-                            // The cached trait set is missing whatever the
-                            // producing load could not parse, so say so on
-                            // every hit — not just on the run that rebuilt it.
-                            warn_unparseable_traits(&cache_data.parse_errors);
-
-                            for trait_def in &mut cache_data.trait_definitions {
-                                if let Some(ref mut exceptions) = trait_def.not {
-                                    for exc in exceptions.iter_mut() {
-                                        exc.precompile();
-                                    }
-                                }
-                            }
-
-                            // Ensure rule stats are up-to-date for banner display
-                            let _ = crate::cache::save_rule_stats(
-                                cache_data.trait_definitions.len(),
-                                cache_data.composite_rules.len(),
-                            );
-
-                            // No `drop_unreferenced_support_rules`: the
-                            // snapshot was stored after it, and it runs to a
-                            // fixpoint, so it would drop nothing more.
-                            let assembled = std::time::Instant::now();
-                            let mapper = Self::from_loaded_rules(
-                                cache_data.trait_definitions,
-                                cache_data.composite_rules,
-                                dir_path,
-                            );
-                            tracing::debug!(
-                                assemble_ms = assembled.elapsed().as_millis() as u64,
-                                total_ms = started.elapsed().as_millis() as u64,
-                                "mapper assembled from cache"
-                            );
-                            return Some(mapper);
-                        }
-                        Err(e) => {
-                            eprintln!("⏳ Trait cache is out of date, regenerating...");
-                            tracing::debug!(
-                                cache = %cache_path.display(),
-                                error = %e,
-                                "Mapper cache deserialization failed"
-                            );
-                            if let Err(rm_err) = std::fs::remove_file(&cache_path) {
-                                tracing::debug!(
-                                    cache = %cache_path.display(),
-                                    error = %rm_err,
-                                    "Failed to remove stale mapper cache"
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("⏳ Trait cache is out of date, regenerating...");
-                    tracing::debug!(
-                        cache = %cache_path.display(),
-                        error = %e,
-                        "Mapper cache read failed"
-                    );
-                    if let Err(rm_err) = std::fs::remove_file(&cache_path) {
-                        tracing::debug!(
-                            cache = %cache_path.display(),
-                            error = %rm_err,
-                            "Failed to remove stale mapper cache"
-                        );
-                    }
-                }
+        if !cache_path.exists() {
+            tracing::info!(expected = %cache_path.display(), "trait mapper cache miss");
+            return None;
+        }
+        let loaded = crate::compiled_rules::CompiledRules::open(&cache_path)
+            .and_then(|compiled| Self::from_compiled(&compiled, dir_path));
+        match loaded {
+            Ok(mapper) => {
+                crate::cache::mark_used(&cache_path);
+                Some(mapper)
             }
-        } else {
-            tracing::info!(
-                expected = %cache_path.display(),
-                "Trait mapper cache miss — expected file not found"
-            );
-            match crate::cache::most_recent_yaml_file() {
-                Ok((mtime, path)) => {
-                    let age = mtime.elapsed().map(|d| d.as_secs()).unwrap_or(0);
-                    tracing::info!(
-                        newest_trait = %path.display(),
-                        modified_ago = %crate::cache::format_age(age),
-                        "Cache key derived from newest .yaml/.yml trait file"
-                    );
+            Err(error) => {
+                eprintln!("⏳ Trait cache is out of date, regenerating...");
+                tracing::debug!(cache = %cache_path.display(), %error, "mapper cache unreadable");
+                if let Err(rm_err) = std::fs::remove_file(&cache_path) {
+                    tracing::debug!(cache = %cache_path.display(), error = %rm_err, "failed to remove stale mapper cache");
                 }
-                Err(_) => {
-                    tracing::info!("No .yaml/.yml files found in traits directory");
+                None
+            }
+        }
+    }
+
+    /// The mapper over every rule in `compiled`.
+    fn from_compiled(
+        compiled: &crate::compiled_rules::CompiledRules,
+        dir_path: &Path,
+    ) -> Result<Self> {
+        let started = std::time::Instant::now();
+        let mut set = compiled.load(dir_path, |_| true)?;
+        tracing::info!(
+            traits = set.traits.len(),
+            composites = set.composites.len(),
+            compiled_version = compiled.version(),
+            commit = compiled.commit(),
+            load_ms = started.elapsed().as_millis(),
+            "loaded compiled rules"
+        );
+        // `precompile_regexes` is deliberately NOT re-run here: every pattern
+        // passed it when the rules were compiled, and its compiles are
+        // validation-only (eval resolves regexes lazily through the shared
+        // caches). Re-validating 58k+ traits cost ~2.6 s per process start.
+        // The one piece of real state it rebuilt is the `not:` exceptions'
+        // pre-lowered memo (#[serde(skip)]), which is cheap string work.
+        // The rule set is missing whatever the producing load could not
+        // parse, so say so on every load, not just the one that compiled them.
+        warn_unparseable_traits(&set.parse_errors);
+        for trait_def in &mut set.traits {
+            if let Some(ref mut exceptions) = trait_def.not {
+                for exc in exceptions.iter_mut() {
+                    exc.precompile();
                 }
             }
         }
-        None
+        let _ = crate::cache::save_rule_stats(set.traits.len(), set.composites.len());
+        let assembled = std::time::Instant::now();
+        let mapper = Self::from_loaded_rules(set.traits, set.composites, dir_path);
+        tracing::debug!(
+            assemble_ms = assembled.elapsed().as_millis(),
+            total_ms = started.elapsed().as_millis(),
+            "mapper assembled from compiled rules"
+        );
+        Ok(mapper)
     }
 
     /// Build the mapper over a finished rule set. The match indexes build

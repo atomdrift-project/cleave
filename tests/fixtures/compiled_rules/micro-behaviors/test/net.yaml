@@ -1,0 +1,25 @@
+defaults:
+  platforms: [linux, macos, windows]
+  for: [elf, macho, pe]
+traits:
+  - id: socket-connect
+    desc: Connects a socket
+    crit: notable
+    if:
+      type: symbol
+      exact: connect
+  - id: http-url
+    desc: Embeds an HTTP URL
+    for: [shell, python, javascript]
+    crit: notable
+    conf: 0.8
+    if:
+      type: text
+      regex: 'https?://[a-z0-9.-]{3,64}/'
+  - id: inline-yara-probe
+    desc: Carries the probe marker
+    for: [all]
+    crit: notable
+    if:
+      type: yara
+      source: 'rule probe_marker { strings: $a = "QAPROBEMARKER" condition: $a }'

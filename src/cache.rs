@@ -860,14 +860,18 @@ fn traits_scan_for(traits_dir: &Path) -> Arc<TraitsScan> {
             return Arc::clone(scan);
         }
     }
-    let scan = Arc::new(indexed_scan(traits_dir, &key).unwrap_or_else(|| {
-        let sources = crate::rule_sources::shared(traits_dir).ok();
-        let scan = scan_traits_dir_with_sources(traits_dir, sources.as_deref());
-        if let Some(stamp) = sources.as_deref().and_then(|s| s.tree_stamp()) {
-            store_tree_index(traits_dir, stamp, &scan);
-        }
-        scan
-    }));
+    let scan = Arc::new(
+        pack_scan(traits_dir)
+            .or_else(|| indexed_scan(traits_dir, &key))
+            .unwrap_or_else(|| {
+                let sources = crate::rule_sources::shared(traits_dir).ok();
+                let scan = scan_traits_dir_with_sources(traits_dir, sources.as_deref());
+                if let Some(stamp) = sources.as_deref().and_then(|s| s.tree_stamp()) {
+                    store_tree_index(traits_dir, stamp, &scan);
+                }
+                scan
+            }),
+    );
     let mut scans = TRAITS_SCANS.write();
     if let Some((_, existing)) = scans.iter().find(|(dir, _)| *dir == key) {
         return Arc::clone(existing);
@@ -877,6 +881,61 @@ fn traits_scan_for(traits_dir: &Path) -> Arc<TraitsScan> {
     }
     scans.push((key, Arc::clone(&scan)));
     scan
+}
+
+/// The scan of a packed root (see [`crate::source_pack`]), or `None` for any
+/// other directory. Every key derives from one SHA-256 of the pack file, read
+/// whole: ~10 ms for traits-oss, against a `stat` of each of 55k files for a
+/// tree, and the same on every platform, where tree stamps need a ctime.
+fn pack_scan(traits_dir: &Path) -> Option<TraitsScan> {
+    use sha2::{Digest, Sha256};
+    if !crate::source_pack::is_packed_root(traits_dir) {
+        return None;
+    }
+    // The sources when present, else the compiled rules that stand in for them.
+    let path = if crate::source_pack::has_source(traits_dir) {
+        traits_dir.join(crate::source_pack::SOURCE_FILE)
+    } else {
+        traits_dir.join(crate::compiled_rules::COMPILED_FILE)
+    };
+    let started = Instant::now();
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "cannot read rule pack");
+            return None;
+        }
+    };
+    let modified = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let pack: [u8; 32] = Sha256::digest(&bytes).into();
+    let derived = |domain: &[u8]| -> [u8; 32] {
+        Sha256::new()
+            .chain_update(domain)
+            .chain_update(pack)
+            .finalize()
+            .into()
+    };
+    let (yaml, rules) = (derived(b"yaml"), derived(b"rules"));
+    tracing::info!(dir = %traits_dir.display(), bytes = bytes.len(),
+        elapsed_ms = started.elapsed().as_millis(), "hashed rule pack");
+    Some(TraitsScan {
+        newest_yaml: Some((modified, path.clone())),
+        yaml_revision: Some(RuleFilesRevision {
+            newest_mtime: modified,
+            fingerprint: digest_u64(&yaml),
+        }),
+        newest_yar: Some((modified, path)),
+        rule_revision: Some(RuleFilesRevision {
+            newest_mtime: modified,
+            fingerprint: digest_u64(&rules),
+        }),
+        content: TraitsContent {
+            rules,
+            layout: derived(b"layout"),
+        },
+    })
 }
 
 /// Bumped whenever [`TraitsScan`] or the index layout changes shape.
@@ -1149,6 +1208,7 @@ pub(crate) fn mapper_cache_key_for(traits_dir: &Path) -> Result<String> {
     let dir_tag = traits_dir_tag(traits_dir);
     let build = digest_bytes(crate::traits_fingerprint::binary_identity().as_bytes());
 
+    // v17: the cache is a compiled rules file (`compiled_rules`), groups per `for:` set.
     // v14: each rule line is `[defined_in, rule]`, so a hit restores the
     // source path that evaluation filters on (tiny DOS `.com` allowlists).
     // v13: new `shellcode` file type. Like v10, an older parser stored the
@@ -1173,7 +1233,7 @@ pub(crate) fn mapper_cache_key_for(traits_dir: &Path) -> Result<String> {
     // The build-id now covers that case; bump this prefix when the key's
     // meaning changes.
     Ok(format!(
-        "capability-mapper-v14-{version}-{dir_tag}-{fingerprint:016x}-{build:016x}.bin"
+        "{MAPPER_CACHE_PREFIX}{version}-{dir_tag}-{fingerprint:016x}-{build:016x}.compiled"
     ))
 }
 
@@ -1394,6 +1454,9 @@ pub(crate) fn mark_used(path: &Path) {
 /// *within* a family: a valid current mapper belonging to a different
 /// `--traits-dir` is left untouched, preserving the `dir_tag` isolation the
 /// cache key builds in. Best-effort.
+/// The name prefix of the mapper cache layout this build reads and writes.
+const MAPPER_CACHE_PREFIX: &str = "capability-mapper-v17-";
+
 fn prune_superseded_mappers(dir: &Path) {
     use std::collections::hash_map::Entry;
 
@@ -1408,6 +1471,11 @@ fn prune_superseded_mappers(dir: &Path) {
             continue;
         };
         if !name.starts_with("capability-mapper-") {
+            continue;
+        }
+        // An older layout no build of this version reads again.
+        if !name.starts_with(MAPPER_CACHE_PREFIX) {
+            superseded.push(path);
             continue;
         }
         let family = mapper_family(name).to_string();
@@ -1458,7 +1526,7 @@ fn prune_superseded_mappers(dir: &Path) {
 /// share. Timestamp and fingerprint carry no `-`, so the family is the name with
 /// its last two dash-separated fields stripped.
 fn mapper_family(name: &str) -> &str {
-    let stem = name.strip_suffix(".bin").unwrap_or(name);
+    let stem = name.strip_suffix(".compiled").unwrap_or(name);
     stem.rsplitn(3, '-').nth(2).unwrap_or(stem)
 }
 

@@ -89,6 +89,11 @@ pub const VARIABLES: &[Variable] = &[
         "Worker threads (default: all CPUs).",
     ),
     var(
+        "CLEAVE_COMPILED_RULES",
+        Configuration,
+        "Set to 0 to compile rules.source instead of loading published compiled rules.",
+    ),
+    var(
         "CLEAVE_SKIP_CACHE",
         Configuration,
         "Analyze afresh, ignoring cached results.",

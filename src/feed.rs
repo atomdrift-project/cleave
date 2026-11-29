@@ -127,9 +127,22 @@ impl Feed {
         }
     }
 
-    /// The installed tree's directory name, under `<data>/atomdrift/cleave/`.
+    /// The installed rules' directory name, under `<data>/atomdrift/cleave/`:
+    /// a pack root (see `source_pack`).
     #[must_use]
     pub fn dir_name(self) -> &'static str {
+        match self {
+            Feed::ZeroDay => "rules-zero-day",
+            Feed::Supporter => "rules-supporter",
+            Feed::Oss => "rules-oss",
+        }
+    }
+
+    /// Where cleaves from before packs installed this feed: a whole `git
+    /// archive` tree. Left for those builds, which still read it; a newer one
+    /// only repacks its rules once, offline, into [`Self::dir_name`].
+    #[must_use]
+    pub fn legacy_dir_name(self) -> &'static str {
         match self {
             Feed::ZeroDay => "traits-zero-day",
             Feed::Supporter => "traits-supporter",
@@ -271,7 +284,7 @@ pub fn fall_back(opened: &[Feed], recognised: bool, why: &str) {
             .into_iter()
             .skip_while(|&feed| feed != from)
             .skip(1)
-            .find(|&feed| crate::traits_repo::has_traits(&crate::traits_repo::installed_dir(feed)))
+            .find(|&feed| crate::traits_repo::has_installed(feed))
     };
     let to = opened
         .iter()
@@ -1115,8 +1128,10 @@ mod tests {
             // The CLI spells a feed the way the rules service does.
             let value = clap::ValueEnum::to_possible_value(&feed).unwrap();
             assert_eq!(value.get_name(), feed.slug());
-            assert!(feed.dir_name().starts_with("traits-"));
+            assert!(feed.dir_name().starts_with("rules-"));
             assert!(feed.dir_name().ends_with(feed.slug()));
+            assert!(feed.legacy_dir_name().starts_with("traits-"));
+            assert!(feed.legacy_dir_name().ends_with(feed.slug()));
         }
         assert_eq!(Feed::from_slug("Zero-Day"), None);
         assert_eq!(Feed::from_slug("enriched"), None);

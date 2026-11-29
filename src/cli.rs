@@ -590,13 +590,67 @@ pub enum Command {
     /// with atomscan and hood.
     Login,
 
-    /// Update trait rules from the upstream repository
-    #[command(name = "update-rules")]
+    /// `rules update`, under the name it had first
+    #[command(name = "update-rules", hide = true)]
     UpdateRules {
-        /// Force update (fetch + hard reset, discarding local changes)
+        /// Reinstall even when already up to date
         #[arg(long)]
         force: bool,
     },
+
+    /// Install, list and inspect rules
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
+}
+
+/// `cleave rules` actions.
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum RulesAction {
+    /// Install or refresh the current feed's rules
+    Update {
+        /// Reinstall even when already up to date
+        #[arg(long)]
+        force: bool,
+    },
+    /// List the rules installed on this host; `*` marks the ones in use
+    List,
+    /// Print the rules in use and the compiled rules version this build reads
+    Version,
+    /// Build rules.source (--source) and/or rules.compiled (--compiled) from a traits tree
+    Pack {
+        /// Traits directory to pack
+        traits_dir: std::path::PathBuf,
+        /// Write rules.source (the rule sources) here
+        #[arg(long)]
+        source: Option<std::path::PathBuf>,
+        /// Write rules.compiled (the rules compiled by this build) here
+        #[arg(long)]
+        compiled: Option<std::path::PathBuf>,
+        /// Traits commit to record in the compiled rules
+        #[arg(long, default_value = "")]
+        commit: String,
+    },
+    /// Write a readable copy of a rules.source or rules.compiled into a new directory
+    Unpack {
+        /// rules.source or rules.compiled file
+        file: std::path::PathBuf,
+        /// Directory to create
+        dir: std::path::PathBuf,
+    },
+    /// Print the compiled rules version this build reads and writes (for publishers)
+    #[command(name = "compiled-version", hide = true)]
+    CompiledVersion,
+}
+
+impl RulesAction {
+    /// Whether the action works only on files it is given or already installed:
+    /// no sign-in, no feed install, no rule loading.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        !matches!(self, Self::Update { .. })
+    }
 }
 
 fn parse_criticality(s: &str) -> Result<crate::types::Criticality, String> {

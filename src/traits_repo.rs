@@ -1,7 +1,7 @@
 //! Locates the traits directory and installs/updates it from the R2 bundle.
 //!
 //! Traits (detection rules) are distributed as `.tar.zst` bundles from
-//! the update bucket — see [`crate::rule_update`], which `cleave update-rules`
+//! the update bucket — see [`crate::rule_update`], which `cleave rules update`
 //! drives and verifies each bundle against the manifest's SHA-256. This module
 //! resolves the active traits directory and bootstraps it.
 //! For git-managed checkouts without a bundle sidecar, it reads HEAD and checks
@@ -161,26 +161,27 @@ pub fn resolve_and_ensure() -> anyhow::Result<PathBuf> {
 fn ensure_data_dir() -> anyhow::Result<PathBuf> {
     let data_dir = default_traits_dir();
     if has_traits(&data_dir) {
-        // A Windows install from before packed storage is reinstalled packed,
-        // which restores rules endpoint protection quarantined. Once per
-        // process: a failure leaves the tree in hand, and the next run tries
-        // again.
-        static REPACK: std::sync::Once = std::sync::Once::new();
-        if cfg!(windows)
-            && crate::rule_update::installed(&data_dir).is_some_and(|i| !i.packed_rules)
-        {
-            REPACK.call_once(|| {
-                if let Err(error) = crate::rule_update::update(&data_dir, false, true) {
-                    tracing::warn!(
-                        dir = %data_dir.display(),
-                        %error,
-                        "could not repack this Windows rule install; using it as it is"
-                    );
-                }
-            });
-        }
         tracing::debug!("Using traits from data directory: {}", data_dir.display());
         return Ok(data_dir);
+    }
+    let legacy = legacy_dir(crate::feed::current());
+    // A checkout, or a link to one, where cleaves before packs installed: a
+    // developer's rules, used as they are.
+    if legacy.join(".git").exists() && has_traits(&legacy) {
+        tracing::debug!("Using traits from checkout at {}", legacy.display());
+        return Ok(legacy);
+    }
+    // Rules a cleave from before packs installed are repacked offline, once,
+    // leaving that tree to the older builds that still read it.
+    if crate::rule_update::installed(&legacy).is_some() {
+        match crate::rule_update::repack_legacy(&legacy, &data_dir) {
+            Ok(()) => return Ok(data_dir),
+            Err(error) => tracing::warn!(
+                from = %legacy.display(),
+                %error,
+                "could not repack the previously installed rules; downloading"
+            ),
+        }
     }
     match crate::rule_update::update(&data_dir, false, false) {
         Ok(()) => Ok(data_dir),
@@ -235,8 +236,8 @@ pub(crate) fn default_traits_dir() -> PathBuf {
     installed_dir(crate::feed::current())
 }
 
-/// Where one feed's traits are installed:
-/// `<data>/atomdrift/cleave/traits-<feed>`.
+/// Where one feed's rules are installed:
+/// `<data>/atomdrift/cleave/rules-<feed>`.
 ///
 /// The trees sit side by side so a host can hold several and switch between
 /// them without a download, and so one feed's tree is never overwritten by, or
@@ -244,6 +245,18 @@ pub(crate) fn default_traits_dir() -> PathBuf {
 #[must_use]
 pub fn installed_dir(feed: crate::feed::Feed) -> PathBuf {
     installed_root().join(feed.dir_name())
+}
+
+/// Where a cleave from before packs installed `feed` (see
+/// [`crate::feed::Feed::legacy_dir_name`]).
+fn legacy_dir(feed: crate::feed::Feed) -> PathBuf {
+    installed_root().join(feed.legacy_dir_name())
+}
+
+/// Whether `feed`'s rules are on this host, as a pack or as a tree a cleave
+/// from before packs installed, which the next run repacks without a download.
+pub(crate) fn has_installed(feed: crate::feed::Feed) -> bool {
+    has_traits(&installed_dir(feed)) || has_traits(&legacy_dir(feed))
 }
 
 /// Which rules a process is using, read from the tree it resolved rather than
@@ -315,7 +328,7 @@ fn migrate_legacy_install() {
             ("traits", Feed::Oss),
         ];
         for (legacy, feed) in renames {
-            migrate_legacy_dir(&root.join(legacy), &installed_dir(feed));
+            migrate_legacy_dir(&root.join(legacy), &legacy_dir(feed));
         }
     });
 }
@@ -342,8 +355,10 @@ fn migrate_legacy_dir(legacy: &Path, oss: &Path) {
 
 /// Check if a directory looks like a valid traits checkout.
 pub(crate) fn has_traits(path: &Path) -> bool {
-    // Must exist and contain at least one of the expected subdirectories
-    path.is_dir() && RULE_SOURCE_DIRS.iter().any(|name| path.join(name).is_dir())
+    // An installed pack, or a tree with at least one of the rule directories.
+    path.is_dir()
+        && (crate::source_pack::is_packed_root(path)
+            || RULE_SOURCE_DIRS.iter().any(|name| path.join(name).is_dir()))
 }
 
 /// Get the traits commit (short) currently in use.
@@ -762,9 +777,10 @@ mod tests {
     #[test]
     fn test_default_traits_dir_is_under_cleave() {
         use crate::feed::Feed;
-        assert!(installed_dir(Feed::ZeroDay).ends_with("atomdrift/cleave/traits-zero-day"));
-        assert!(installed_dir(Feed::Supporter).ends_with("atomdrift/cleave/traits-supporter"));
-        assert!(installed_dir(Feed::Oss).ends_with("atomdrift/cleave/traits-oss"));
+        assert!(installed_dir(Feed::ZeroDay).ends_with("atomdrift/cleave/rules-zero-day"));
+        assert!(installed_dir(Feed::Supporter).ends_with("atomdrift/cleave/rules-supporter"));
+        assert!(installed_dir(Feed::Oss).ends_with("atomdrift/cleave/rules-oss"));
+        assert!(legacy_dir(Feed::Oss).ends_with("atomdrift/cleave/traits-oss"));
     }
 
     /// A git-managed traits checkout must still report a version. It carries no

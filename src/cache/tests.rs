@@ -417,7 +417,7 @@ fn prune_yara_caches_spares_other_trees_in_use() {
     let old_layout_blob = dir.path().join("yara-rules-ffffffff.bin");
     let unrelated = dir
         .path()
-        .join("capability-mapper-v14-3.0.0-aaaaaaaa-1-a.bin");
+        .join("capability-mapper-v17-3.0.0-aaaaaaaa-1-a.compiled");
     for d in [&current, &other, &unused, &refreshed, &old_layout_dir] {
         std::fs::create_dir(d).unwrap();
         std::fs::write(d.join("manifest.json"), b"{}").unwrap();
@@ -450,13 +450,13 @@ fn prune_yara_caches_spares_other_trees_in_use() {
 #[test]
 fn mapper_family_strips_timestamp_and_fingerprint() {
     assert_eq!(
-        mapper_family("capability-mapper-v7-2.3.0-aaaaaaaa-100-000000000000000a.bin"),
-        "capability-mapper-v7-2.3.0-aaaaaaaa"
+        mapper_family("capability-mapper-v17-2.3.0-aaaaaaaa-100-000000000000000a.compiled"),
+        "capability-mapper-v17-2.3.0-aaaaaaaa"
     );
     // A pre-release version keeps its internal dash inside the family.
     assert_eq!(
-        mapper_family("capability-mapper-v7-2.3.0-rc1-bbbbbbbb-200-000000000000000b.bin"),
-        "capability-mapper-v7-2.3.0-rc1-bbbbbbbb"
+        mapper_family("capability-mapper-v17-2.3.0-rc1-bbbbbbbb-200-000000000000000b.compiled"),
+        "capability-mapper-v17-2.3.0-rc1-bbbbbbbb"
     );
 }
 
@@ -469,17 +469,24 @@ fn prune_superseded_mappers_keeps_newest_per_family() {
     // Family A (dir_tag aaaaaaaa): an old and a new version. Family B
     // (dir_tag bbbbbbbb): a single, still-valid mapper for another
     // traits-dir — it must survive even though it is older than A's newest.
-    let a_old = "capability-mapper-v7-2.3.0-aaaaaaaa-100-000000000000000a.bin";
-    let a_new = "capability-mapper-v7-2.3.0-aaaaaaaa-300-000000000000000b.bin";
-    let b_one = "capability-mapper-v7-2.3.0-bbbbbbbb-200-000000000000000c.bin";
+    let a_old = "capability-mapper-v17-2.3.0-aaaaaaaa-100-000000000000000a.compiled";
+    let a_new = "capability-mapper-v17-2.3.0-aaaaaaaa-300-000000000000000b.compiled";
+    let b_one = "capability-mapper-v17-2.3.0-bbbbbbbb-200-000000000000000c.compiled";
     for (name, hours_old) in [(a_old, 3u64), (b_one, 2), (a_new, 1)] {
         let f = fs::File::create(dir.join(name)).unwrap();
         f.set_modified(SystemTime::now() - Duration::from_secs(hours_old * 3600))
             .unwrap();
     }
     fs::write(dir.join("yara-rules-v4-x-builtin"), b"keep").unwrap();
+    let old_layout = "capability-mapper-v14-2.3.0-aaaaaaaa-400-000000000000000d.bin";
+    fs::write(dir.join(old_layout), b"json lines").unwrap();
 
     prune_superseded_mappers(&dir);
+
+    assert!(
+        !dir.join(old_layout).exists(),
+        "a layout this build no longer reads is pruned, however new"
+    );
 
     assert!(
         !dir.join(a_old).exists(),
@@ -518,10 +525,10 @@ fn prune_drops_mapper_families_unused_past_the_ttl() {
     let dir = tempfile::tempdir().unwrap();
     let stale = dir
         .path()
-        .join("capability-mapper-v14-3.0.0-deadbeef-0000000000000001-aaaaaaaaaaaaaaaa.bin");
+        .join("capability-mapper-v17-3.0.0-deadbeef-0000000000000001-aaaaaaaaaaaaaaaa.compiled");
     let fresh = dir
         .path()
-        .join("capability-mapper-v14-3.0.0-cafef00d-0000000000000001-bbbbbbbbbbbbbbbb.bin");
+        .join("capability-mapper-v17-3.0.0-cafef00d-0000000000000001-bbbbbbbbbbbbbbbb.compiled");
     std::fs::write(&stale, b"x").unwrap();
     std::fs::write(&fresh, b"x").unwrap();
     let long_ago =
@@ -558,7 +565,7 @@ fn prune_caps_mapper_families_by_last_use() {
     let paths: Vec<_> = (0..families)
         .map(|i| {
             let path = dir.path().join(format!(
-                "capability-mapper-v14-3.0.0-{i:08x}-0000000000000001-aaaaaaaaaaaaaaaa.bin"
+                "capability-mapper-v17-3.0.0-{i:08x}-0000000000000001-aaaaaaaaaaaaaaaa.compiled"
             ));
             std::fs::write(&path, b"x").unwrap();
             // Family i was last used i seconds after `base`: higher is newer.

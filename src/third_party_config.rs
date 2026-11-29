@@ -100,7 +100,7 @@ impl Config {
     /// Read the optional config at `config_path`, falling back to defaults when
     /// it is absent or unusable.
     fn load_from(config_path: &std::path::Path) -> Self {
-        match std::fs::read_to_string(config_path) {
+        match read_config(config_path) {
             Ok(yaml) => match Self::from_yaml(&yaml) {
                 Ok(config) => config,
                 // Every disable, crit and unless override is lost with it, so
@@ -164,6 +164,19 @@ impl Config {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
     }
+}
+
+/// The config at `path`, `<traits>/third-party/config.yaml`, read from the
+/// traits directory's pack when it is a pack root.
+fn read_config(path: &std::path::Path) -> std::io::Result<String> {
+    let traits = path.parent().and_then(std::path::Path::parent);
+    let bytes = match traits {
+        Some(traits) if crate::source_pack::is_packed_root(traits) => {
+            crate::source_pack::read_file(traits, std::path::Path::new("third-party/config.yaml"))?
+        }
+        _ => std::fs::read(path)?,
+    };
+    String::from_utf8(bytes).map_err(std::io::Error::other)
 }
 
 /// The config for the traits directory in use, reloaded when that directory

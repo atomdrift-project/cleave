@@ -1,0 +1,23 @@
+defaults:
+  platforms: [linux]
+  for: [elf]
+traits:
+  - id: tmp-path
+    desc: Names a world-writable directory
+    crit: notable
+    if:
+      type: text
+      substr: /tmp/
+composite_rules:
+  - id: connect-from-tmp
+    desc: Connects out and stages in a world-writable directory
+    crit: suspicious
+    all:
+      - id: micro-behaviors/test/net::socket-connect
+      - id: tmp-path
+  - id: fetch-script
+    desc: Script fetches a URL
+    for: [shell, python]
+    crit: notable
+    any:
+      - id: micro-behaviors/test/net::http-url

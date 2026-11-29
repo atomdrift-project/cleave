@@ -1,88 +1,67 @@
 use super::*;
 
-#[test]
-fn packed_install_keeps_rule_bytes_out_of_plain_files() {
-    let tmp = tempfile::tempdir().unwrap();
-    let staging = tmp.path().join("staging");
-    std::fs::create_dir(&staging).unwrap();
+fn bundle(entries: &[(&str, &[u8], u64)]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
-    for (path, bytes) in [
-        ("metadata/probe/traits.yaml", b"name: probe".as_slice()),
-        (
-            "third-party/rule.yar",
-            b"rule probe { condition: true }".as_slice(),
-        ),
-        ("third-party/compiled/php.yrc", b"compiled probe".as_slice()),
-        ("third-party/config.yaml", b"config: probe".as_slice()),
-        ("testdata/expectations.yaml", b"test: probe".as_slice()),
-    ] {
+    for (path, bytes, mtime) in entries {
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
+        header.set_mtime(*mtime);
         header.set_cksum();
-        builder.append_data(&mut header, path, bytes).unwrap();
+        builder.append_data(&mut header, path, *bytes).unwrap();
     }
-    let archive = builder.into_inner().unwrap();
-    unpack_bundle(Cursor::new(&archive), &staging, true).unwrap();
-    let plain = tmp.path().join("plain");
-    std::fs::create_dir(&plain).unwrap();
-    unpack_bundle(Cursor::new(archive), &plain, false).unwrap();
+    zstd::encode_all(&builder.into_inner().unwrap()[..], 3).unwrap()
+}
 
-    for (path, bytes) in [
-        ("metadata/probe/traits.yaml", b"name: probe".as_slice()),
-        (
-            "third-party/rule.yar",
-            b"rule probe { condition: true }".as_slice(),
-        ),
-    ] {
-        assert!(!staging.join(path).exists());
-        assert!(staging.join(format!("{path}.zst")).is_file());
-        let sources = crate::rule_sources::RuleSources::fresh(&staging).unwrap();
-        assert_eq!(&*sources.file(Path::new(path)).unwrap().bytes, bytes);
-    }
-    // Compiled rules are native code: a bundle's are never installed.
-    for root in [&staging, &plain] {
-        let compiled = root.join("third-party/compiled/php.yrc");
-        assert!(!compiled.exists() && !compiled.with_extension("yrc.zst").exists());
-    }
+/// A legacy bundle installs as a pack of its rule sources only: no testdata
+/// (malware fixtures), no compiled YARA (native code), no plain rule files.
+#[test]
+fn a_legacy_bundle_installs_as_a_pack_of_its_rule_sources() {
+    let archive = bundle(&[
+        ("metadata/probe/traits.yaml", b"name: probe", 1),
+        ("third-party/rule.yar", b"rule probe { condition: true }", 1),
+        ("third-party/compiled/php.yrc", b"compiled probe", 1),
+        ("third-party/config.yaml", b"config: probe", 1),
+        ("testdata/expectations.yaml", b"test: probe", 1),
+        (".git/config", b"[core]", 1),
+    ]);
+    let (pack, _) = pack_from_bundle(&archive).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join(crate::source_pack::SOURCE_FILE), &pack).unwrap();
+    let sources = crate::rule_sources::RuleSources::fresh(tmp.path()).unwrap();
+    let paths: Vec<_> = sources
+        .files()
+        .iter()
+        .map(|f| f.relative_path.to_string_lossy().into_owned())
+        .collect();
     assert_eq!(
-        std::fs::read(staging.join("third-party/config.yaml")).unwrap(),
-        b"config: probe"
+        paths,
+        [
+            "metadata/probe/traits.yaml",
+            "third-party/config.yaml",
+            "third-party/rule.yar"
+        ]
     );
     assert_eq!(
-        std::fs::read(staging.join("testdata/expectations.yaml")).unwrap(),
-        b"test: probe"
+        &*sources
+            .file(Path::new("third-party/rule.yar"))
+            .unwrap()
+            .bytes,
+        b"rule probe { condition: true }"
     );
-    let packed_sources = crate::rule_sources::RuleSources::fresh(&staging).unwrap();
-    let plain_sources = crate::rule_sources::RuleSources::fresh(&plain).unwrap();
-    assert_eq!(
-        crate::cache::source_tag_from_snapshot(&staging, &packed_sources),
-        crate::cache::source_tag_from_snapshot(&plain, &plain_sources)
-    );
+    assert!(!pack.windows(9).any(|w| w == b"condition"));
 }
 
 /// The commit time is the newest entry mtime, as `git archive` stamps every
 /// entry with it; compiled rules, which are never installed, do not count.
 #[test]
 fn a_bundle_reports_when_its_commit_was_made() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut builder = tar::Builder::new(Vec::new());
-    for (path, mtime) in [
-        ("metadata/a.yaml", 1_763_500_000),
-        ("metadata/b.yaml", 1_763_456_789),
-        ("third-party/compiled/php.yrc", 1_999_999_999),
-    ] {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(1);
-        header.set_mode(0o644);
-        header.set_mtime(mtime);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, path, b"x".as_slice())
-            .unwrap();
-    }
-    let archive = builder.into_inner().unwrap();
-    let committed = unpack_bundle(Cursor::new(archive), tmp.path(), false).unwrap();
+    let archive = bundle(&[
+        ("metadata/a.yaml", b"x", 1_763_500_000),
+        ("metadata/b.yaml", b"x", 1_763_456_789),
+        ("third-party/compiled/php.yrc", b"x", 1_999_999_999),
+    ]);
+    let (_, committed) = pack_from_bundle(&archive).unwrap();
     assert_eq!(committed, Some(1_763_500_000));
 }
 
@@ -110,29 +89,23 @@ fn a_dated_sidecar_is_committed_by_the_end_of_its_day() {
 }
 
 #[test]
-fn bundle_rejects_links_before_the_sidecar_write_can_follow_them() {
-    let tmp = tempfile::tempdir().unwrap();
-    let staging = tmp.path().join("staging");
-    std::fs::create_dir(&staging).unwrap();
-    let victim = tmp.path().join("victim");
-    std::fs::write(&victim, "unchanged").unwrap();
-
+fn a_bundle_with_a_link_is_refused() {
     let mut builder = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::symlink());
     header.set_size(0);
     header.set_mode(0o777);
-    header.set_link_name(&victim).unwrap();
+    header.set_link_name("/etc/passwd").unwrap();
     header.set_cksum();
     builder
         .append_data(&mut header, SIDECAR, std::io::empty())
         .unwrap();
-    let archive = builder.into_inner().unwrap();
-
-    let error = unpack_bundle(Cursor::new(archive), &staging, false).unwrap_err();
-    assert!(error.contains("unsupported tar entry type Symlink"));
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "unchanged");
-    assert!(std::fs::symlink_metadata(staging.join(SIDECAR)).is_err());
+    let archive = zstd::encode_all(&builder.into_inner().unwrap()[..], 3).unwrap();
+    let error = pack_from_bundle(&archive).unwrap_err();
+    assert!(
+        error.contains("unsupported tar entry type Symlink"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -351,4 +324,106 @@ fn swap_leaves_no_backup_behind() {
         !backup.exists(),
         "backup should be dropped after a good swap"
     );
+}
+
+/// An install from before packs is repacked offline into the new directory,
+/// keeping its sidecar and only its rule sources, and is itself left alone.
+#[test]
+fn an_old_install_is_repacked_beside_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy = tmp.path().join("traits-oss");
+    let dir = tmp.path().join("rules-oss");
+    for (path, text) in [
+        ("metadata/a/traits.yaml", "traits: []\n"),
+        ("third-party/config.yaml", "default_crit: notable\n"),
+        ("testdata/hostile/sample.yaml", "not a rule\n"),
+        ("README.md", "readme\n"),
+    ] {
+        let path = legacy.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let meta = Installed {
+        commit: "deed861c72b71abcd1803ad685496e377ca52c2e".into(),
+        date: "2026-11-18".into(),
+        committed: Some(1_795_000_000),
+        source: "latest".into(),
+        version: "3.2.0".into(),
+    };
+    std::fs::write(legacy.join(SIDECAR), toml::to_string(&meta).unwrap()).unwrap();
+    assert!(!holds(&legacy, "deed861"), "an old layout is not held");
+
+    repack_legacy(&legacy, &dir).unwrap();
+
+    assert!(holds(&dir, "deed861"));
+    assert_eq!(installed(&dir).unwrap().committed, Some(1_795_000_000));
+    assert!(!dir.join("testdata").exists() && !dir.join("metadata").exists());
+    assert!(
+        legacy.join("testdata/hostile/sample.yaml").exists(),
+        "the old tree is left to older builds"
+    );
+    let entries =
+        crate::source_pack::read_path(&dir.join(crate::source_pack::SOURCE_FILE)).unwrap();
+    let paths: Vec<_> = entries.entries.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(
+        paths,
+        [
+            PathBuf::from("third-party/config.yaml"),
+            PathBuf::from("metadata/a/traits.yaml")
+        ]
+    );
+    // A second call finds the pack and does nothing.
+    repack_legacy(&legacy, &dir).unwrap();
+}
+
+/// The manifest pulsar's manifest-gen renders with `--packs`, verbatim.
+#[test]
+fn a_manifest_with_source_and_compiled_rules_parses() {
+    let manifest: Manifest = toml::from_str(
+        r#"manifest_version = 1
+valid_until      = 2026-12-06T21:44:44Z
+latest           = "19cb33978e7"
+
+[artifacts.19cb33978e7]
+file   = "traits/2026-11-29-19cb33978e7.tar.zst"
+sha256 = "2afa28abe376c1bfd4640392befb744e98cd0abab2baa5721ee068846356345e"
+commit = "19cb33978e75199e9fb497889938ee32867d09ed"
+date   = "2026-11-29"
+source        = "traits/2026-11-29-19cb33978e7.source"
+source_sha256 = "86c7007b39349bcf7270fbf15b243feb3333584335ccf8d83907debb177b32ae"
+
+[[artifacts.19cb33978e7.compiled]]
+version = 1
+file    = "traits/2026-11-29-19cb33978e7-c1.compiled"
+sha256  = "410e46dd0998c17cb4244ee5a25beed3c82a47051a38b1bb38582e282a9e3972"
+
+[stable]
+"3.2.0" = "19cb33978e7"
+"#,
+    )
+    .unwrap();
+    let artifact = artifact_for(&manifest, "19cb33978e7").unwrap();
+    assert_eq!(
+        artifact.source.as_deref(),
+        Some("traits/2026-11-29-19cb33978e7.source")
+    );
+    assert_eq!(artifact.compiled.len(), 1);
+    assert_eq!(artifact.compiled[0].version, 1);
+    assert!(artifact.compiled[0].file.ends_with("-c1.compiled"));
+}
+
+/// Downloaded compiled rules are checked as a load would check them before
+/// they replace anything: version, commit, and embedded sources that read.
+#[test]
+fn downloaded_compiled_rules_are_checked_before_install() {
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compiled_rules");
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rules.compiled");
+    crate::commands::rules::pack(&tree, None, Some(&path), "abc123").unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let dir = tmp.path().join("rules-oss");
+    assert!(check_compiled(&bytes, "abc123", &dir).is_ok());
+    let error = check_compiled(&bytes, "def456", &dir).unwrap_err();
+    assert!(error.to_string().contains("not def456"), "{error}");
+    assert!(check_compiled(&bytes[..bytes.len() / 2], "abc123", &dir).is_err());
 }

@@ -36,6 +36,7 @@ mod archive_members;
 pub mod breadcrumb;
 pub mod cache;
 pub mod cancellation;
+pub(crate) mod compiled_rules;
 pub mod context;
 mod engine;
 mod entropy;
@@ -50,6 +51,7 @@ pub mod memory_tracker;
 pub(crate) mod rule_sources;
 pub mod rule_update;
 mod shared_resources;
+pub(crate) mod source_pack;
 pub(crate) mod strings;
 #[cfg(test)]
 mod strings_test;

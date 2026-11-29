@@ -1,6 +1,6 @@
 //! R2-backed trait rule updates.
 //!
-//! `cleave update-rules` fetches a manifest from the update bucket, resolves the
+//! `cleave rules update` fetches a manifest from the update bucket, resolves the
 //! trait bundle compatible with *this* cleave release, downloads it, verifies its
 //! sha256, and installs it into the traits directory.
 //!
@@ -22,7 +22,7 @@
 //! downgrade — [`refresh`] decides whether to fall back.
 
 use std::collections::BTreeMap;
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -65,11 +65,6 @@ const SIDECAR: &str = ".cleave-rules.toml";
 /// megabytes compressed; the cap bounds what a misbehaving server can make us
 /// buffer.
 const MAX_DOWNLOAD_BYTES: u64 = 1 << 30;
-
-/// Largest unpacked bundle, and most entries, accepted from one bundle. A full
-/// rules tree is under 1 GiB in ~60k files.
-const MAX_UNPACKED_BYTES: u64 = 8 << 30;
-const MAX_BUNDLE_ENTRIES: usize = 500_000;
 
 /// Why rules were not updated.
 ///
@@ -139,10 +134,28 @@ struct Manifest {
 
 #[derive(Deserialize)]
 struct Artifact {
+    /// The whole traits tree as `git archive` + zstd: what every release
+    /// reads. Installed as the `rules.source` of its rule sources.
     file: String,
     sha256: String,
     commit: String,
     date: String,
+    /// The `rules.source` ([`crate::source_pack`]), when the publisher made one.
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    source_sha256: Option<String>,
+    /// Compiled rules ([`crate::compiled_rules`]), one per compiled version.
+    #[serde(default)]
+    compiled: Vec<CompiledRef>,
+}
+
+/// One published `rules.compiled` of an artifact.
+#[derive(Deserialize)]
+struct CompiledRef {
+    version: u32,
+    file: String,
+    sha256: String,
 }
 
 /// Sidecar contents — what the R2 backend last installed.
@@ -160,9 +173,6 @@ pub struct Installed {
     pub source: String,
     /// The cleave version that performed the install.
     pub version: String,
-    /// Windows installs keep rule bytes compressed on disk.
-    #[serde(default)]
-    pub packed_rules: bool,
 }
 
 /// Read the install sidecar, if the traits dir was populated by the R2 backend.
@@ -291,12 +301,12 @@ pub fn check(dir: &Path) -> Result<(), Error> {
     let artifact = artifact_for(&manifest, &key).map_err(Error::Other)?;
 
     match installed(dir) {
-        Some(i) if i.commit.starts_with(&key) && (!cfg!(windows) || i.packed_rules) => {
+        Some(i) if i.commit.starts_with(&key) && loadable(dir) => {
             print_status(&format!("Up to date: {} ({})", key, artifact.date));
         }
         Some(i) if i.commit.starts_with(&key) => {
             print_status(&format!(
-                "Rule revision is current, but this Windows install needs packed storage; run `cleave update-rules` ({key})"
+                "Rule revision is current, but not in a form this build loads; run `cleave rules update` ({key})"
             ));
         }
         Some(i) => {
@@ -339,10 +349,12 @@ pub fn pin(dir: &Path, commit: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Compile the YARA rules just installed into `dir` — now, as part of the
-/// update, rather than in the first scan after it. Only the buckets whose
-/// sources changed are compiled; a bundle never carries compiled rules (see
-/// [`unpack_bundle`]), so this host's cache is the only place they come from.
+/// Prepare the rules just installed into `dir` now, as part of the update,
+/// rather than in the first scan after it: compile `rules.source` into the
+/// local cache when no installed compiled rules apply, and compile the YARA
+/// buckets whose sources changed. An install never carries compiled rules
+/// (they are native code), so this host's cache is the only place they come
+/// from.
 ///
 /// Only for the tree scans actually read: an update of some other directory
 /// has nothing here to warm.
@@ -351,6 +363,19 @@ fn compile_installed(dir: &Path, quiet: bool) {
     let canonical = |p: &Path| std::fs::canonicalize(p).ok();
     if canonical(dir).is_none() || canonical(dir) != canonical(&crate::cache::traits_path()) {
         return;
+    }
+    if crate::compiled_rules::shipped(dir).is_none() {
+        let started = std::time::Instant::now();
+        match crate::capabilities::CapabilityMapper::from_directory_with_options(
+            dir,
+            crate::LoadOptions::default(),
+        ) {
+            Ok(_) => tracing::info!(
+                elapsed_ms = started.elapsed().as_millis(),
+                "compiled installed rules into the local cache"
+            ),
+            Err(error) => tracing::warn!(%error, "could not compile installed rules"),
+        }
     }
     let started = std::time::Instant::now();
     let (compiled, buckets) = crate::compile_yara_rules(true);
@@ -887,11 +912,35 @@ fn refusal(
 /// Whether `dir` already holds `commit`'s tree, in the storage this platform
 /// needs (packed on Windows).
 fn holds(dir: &Path, commit: &str) -> bool {
-    installed(dir)
-        .is_some_and(|i| i.commit.starts_with(commit) && (!cfg!(windows) || i.packed_rules))
+    installed(dir).is_some_and(|i| i.commit.starts_with(commit)) && loadable(dir)
 }
 
-/// Download a bundle, verify its sha256, and atomically swap it into `dir`.
+/// Whether this build can load the rules installed in `dir`: from their
+/// sources, or from compiled rules it may use.
+fn loadable(dir: &Path) -> bool {
+    crate::source_pack::has_source(dir) || crate::compiled_rules::shipped(dir).is_some()
+}
+
+/// Make `dir`, which holds only compiled rules this build cannot use (another
+/// version, or a build that compiles for itself), loadable again: reinstall,
+/// which fetches `rules.source` unless the feed now offers compiled rules this
+/// build can use. Needs the network, once.
+pub(crate) fn make_loadable(dir: &Path) -> Result<(), String> {
+    update(dir, true, true).map_err(|e| e.to_string())?;
+    crate::cache::invalidate_traits_scan();
+    if loadable(dir) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} still holds no rules this build can load",
+            dir.display()
+        ))
+    }
+}
+
+/// Download the rules for `artifact` (its `rules.compiled` when this build can
+/// use the published one, else its `rules.source`), verify them against the
+/// manifest, and swap them into `dir` as one directory.
 ///
 /// Returns `false`, having changed nothing, when `force` is unset and a
 /// concurrent updater installed this revision while we waited for the lock.
@@ -902,29 +951,7 @@ fn install(
     channel: &Channel,
     force: bool,
 ) -> Result<bool, String> {
-    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-
-    // Named for the directory they replace: each feed's tree shares a parent, and two installs must not share a staging tree.
-    let name = dir
-        .file_name()
-        .map_or_else(|| "traits".into(), |n| n.to_string_lossy());
-    // Held until the swap is done: concurrent updaters (an auto-update, an
-    // explicit `update-rules`, a server's reload) would otherwise share the
-    // fixed staging path below, one deleting what another is extracting, and
-    // install a partial tree whose sidecar claims the whole commit.
-    let lock_path = sibling(parent, &format!(".{name}.lock"));
-    let lock = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| format!("opening {}: {e}", lock_path.display()))?;
-    match lock.lock() {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
-        Err(e) => return Err(format!("locking {}: {e}", lock_path.display())),
-    }
+    let _lock = lock_install(dir)?;
     // First use starts many updaters at once (every thread of a server, every
     // test in a suite) and all but one queue here. Re-installing the revision
     // the winner just put in place would pull the tree out from under its
@@ -936,173 +963,224 @@ fn install(
         return Ok(false);
     }
 
-    // Patient: the manifest fetch already reached the bucket.
-    let bytes = download(channel, &artifact.file, None)
-        .map_err(|e| e.message)?
-        .bytes;
-
-    let got = hex(Sha256::digest(&bytes).as_slice());
-    if got != artifact.sha256 {
-        return Err(format!(
-            "sha256 mismatch for {}: got {got}, manifest says {}",
-            artifact.file, artifact.sha256
-        ));
-    }
-
-    let staging = sibling(parent, &format!(".{name}-staging"));
-    let backup = sibling(parent, &format!(".{name}-backup"));
-    remove_any(&staging);
-    std::fs::create_dir_all(&staging).map_err(|e| format!("create staging: {e}"))?;
-
-    let decoder = zstd::stream::read::Decoder::new(Cursor::new(&bytes))
-        .map_err(|e| format!("opening zstd stream: {e}"))?;
-    let committed = unpack_bundle(decoder, &staging, cfg!(windows))
-        .map_err(|e| format!("extracting {}: {e}", artifact.file))?;
-
+    // Compiled rules this build can use are all it needs; anything else
+    // installs the sources, which every build can compile.
+    let (rules, committed) = match fetch_compiled(channel, artifact, dir) {
+        Some((compiled, committed)) => (Rules::Compiled(compiled), committed),
+        None => {
+            let (pack, committed) = fetch_source(channel, artifact)?;
+            (Rules::Source(pack), committed)
+        }
+    };
     let meta = Installed {
         commit: artifact.commit.clone(),
         date: artifact.date.clone(),
         committed,
         source: source.to_string(),
         version: our_version().to_string(),
-        packed_rules: cfg!(windows),
     };
-    let rendered = toml::to_string(&meta).map_err(|e| format!("rendering sidecar: {e}"))?;
-    std::fs::write(staging.join(SIDECAR), rendered).map_err(|e| format!("writing sidecar: {e}"))?;
-
-    swap_into_place(&staging, dir, &backup)?;
+    put_in_place(dir, &rules, &meta)?;
     Ok(true)
 }
 
-/// Extract a rules bundle without giving archive entries filesystem semantics.
-///
-/// The bundle is remote input even after its digest matches the remote
-/// manifest. In particular, a link named [`SIDECAR`] would make the metadata
-/// write in [`install`] overwrite its target. Rules need only ordinary files
-/// and directories, so links, devices, FIFOs, and other special entries are
-/// rejected before anything at that entry is created. Git archives also contain
-/// a PAX global metadata header (`pax_global_header`), which is not a file to
-/// extract. Consume and skip that valid header so the archive is handled like
-/// the one produced by `git archive --format=tar`.
-///
-/// Returns the commit time: the newest mtime of any entry, which `git archive`
-/// (and pulsar's deterministic re-pack) sets to the commit's own.
-fn unpack_bundle<R: Read>(
-    reader: R,
-    staging: &Path,
-    pack_rules: bool,
-) -> Result<Option<u64>, String> {
-    let mut archive = tar::Archive::new(reader);
-    // `git archive` writes group-writable modes (its default `tar.umask` is
-    // 0002), and tar applies them as given: on a host whose users share a
-    // primary group, any of them could then edit the rules every scan runs.
-    archive.set_mask(0o022);
-    let mut written = std::collections::HashSet::new();
-    let mut unpacked = 0u64;
-    let mut committed: Option<u64> = None;
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("reading tar entries: {e}"))?;
+/// What an install puts in place.
+enum Rules {
+    /// `rules.source`: any build compiles it.
+    Source(Vec<u8>),
+    /// `rules.compiled` alone, for a build of its version.
+    Compiled(Vec<u8>),
+}
 
-    for (count, entry) in entries.enumerate() {
-        let mut entry = entry.map_err(|e| format!("reading tar entry: {e}"))?;
-        unpacked = unpacked.saturating_add(entry.size());
-        if count >= MAX_BUNDLE_ENTRIES || unpacked > MAX_UNPACKED_BYTES {
-            return Err(format!(
-                "bundle exceeds {MAX_BUNDLE_ENTRIES} entries or {MAX_UNPACKED_BYTES} bytes"
-            ));
-        }
-        let kind = entry.header().entry_type();
-        if kind.is_pax_global_extensions() {
-            io::copy(&mut entry, &mut io::sink())
-                .map_err(|e| format!("reading PAX global header: {e}"))?;
-            continue;
-        }
-        let path = entry
-            .path()
-            .map_err(|e| format!("reading tar entry path: {e}"))?
-            .into_owned();
-        // Compiled rules are native code (see `yara_engine`'s cache); a
-        // bundle's are never installed, whatever an older publisher shipped.
-        if path.starts_with("third-party/compiled") {
-            continue;
-        }
-        if let Ok(mtime) = entry.header().mtime() {
-            committed = committed.max(Some(mtime));
-        }
-        // A `.git` would mark the installed tree as a checkout, and every later
-        // update — the one that would replace a bad bundle — leaves those alone.
-        if path.starts_with(".git") {
-            return Err(format!("reserved tar entry: {}", path.display()));
-        }
-        if !kind.is_file() && !kind.is_dir() {
-            return Err(format!(
-                "unsupported tar entry type {kind:?} at {}",
-                path.display()
-            ));
-        }
-        // Some bundle YAML (notably third-party/config.yaml and validation
-        // fixtures) is read directly by other commands. Only source-tree rule
-        // files are exposed through RuleSources' virtual paths.
-        let in_rule_tree = [
-            "metadata",
-            "micro-behaviors",
-            "objectives",
-            "well-known",
-            "third-party",
-        ]
+/// The install lock for `dir`, held until the swap is done: concurrent
+/// updaters (an auto-update, an explicit `rules update`, a server's reload)
+/// would otherwise share the fixed staging path, one deleting what another is
+/// writing, and install a partial tree whose sidecar claims the whole commit.
+fn lock_install(dir: &Path) -> Result<std::fs::File, String> {
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let lock_path = sibling(parent, &format!(".{}.lock", install_name(dir)));
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("opening {}: {e}", lock_path.display()))?;
+    match lock.lock() {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+        Err(e) => return Err(format!("locking {}: {e}", lock_path.display())),
+    }
+    Ok(lock)
+}
+
+/// Named for the directory they replace: each feed's tree shares a parent,
+/// and two installs must not share a staging tree.
+fn install_name(dir: &Path) -> String {
+    dir.file_name()
+        .map_or_else(|| "traits".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Stage `rules` and the sidecar `meta` beside `dir`, then swap them in as one
+/// directory. The caller holds [`lock_install`].
+fn put_in_place(dir: &Path, rules: &Rules, meta: &Installed) -> Result<(), String> {
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+    let name = install_name(dir);
+    let staging = sibling(parent, &format!(".{name}-staging"));
+    let backup = sibling(parent, &format!(".{name}-backup"));
+    remove_any(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| format!("create staging: {e}"))?;
+    let (name, bytes) = match rules {
+        Rules::Source(bytes) => (crate::source_pack::SOURCE_FILE, bytes),
+        Rules::Compiled(bytes) => (crate::compiled_rules::COMPILED_FILE, bytes),
+    };
+    std::fs::write(staging.join(name), bytes).map_err(|e| format!("writing {name}: {e}"))?;
+    let rendered = toml::to_string(meta).map_err(|e| format!("rendering sidecar: {e}"))?;
+    std::fs::write(staging.join(SIDECAR), rendered).map_err(|e| format!("writing sidecar: {e}"))?;
+    swap_into_place(&staging, dir, &backup)
+}
+
+/// Install, into `dir`, a pack of the rules a cleave from before packs
+/// installed at `legacy`, without the network: they are already on disk. The
+/// sidecar is copied, so `dir` names the same commit; testdata, scripts and
+/// the rest of the old tree stay behind, and `legacy` is not changed, since
+/// older builds on the same host still read it.
+pub(crate) fn repack_legacy(legacy: &Path, dir: &Path) -> Result<(), String> {
+    let _lock = lock_install(dir)?;
+    if crate::source_pack::is_packed_root(dir) {
+        return Ok(()); // Another process got here first.
+    }
+    let meta =
+        installed(legacy).ok_or_else(|| format!("{} has no install sidecar", legacy.display()))?;
+    let started = std::time::Instant::now();
+    let entries: Vec<crate::source_pack::Entry> = crate::rule_sources::RuleSources::fresh(legacy)
+        .map_err(|e| format!("reading {}: {e:#}", legacy.display()))?
+        .files()
         .iter()
-        .any(|directory| path.starts_with(directory));
-        let pack = pack_rules
-            && kind.is_file()
-            && in_rule_tree
-            && path != Path::new("third-party/config.yaml")
-            && matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("yaml" | "yml" | "yar" | "yara")
-            );
-        if pack {
-            // tar::Entry::unpack_in validates paths for ordinary files. The
-            // compressed path is written by us, so validate it explicitly.
-            if !path
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err(format!("unsafe tar entry path: {}", path.display()));
-            }
-            let mut packed_name = path.as_os_str().to_os_string();
-            packed_name.push(".zst");
-            let destination = staging.join(packed_name);
-            if !written.insert(destination.clone()) || destination.exists() {
-                return Err(format!("duplicate tar entry: {}", path.display()));
-            }
-            std::fs::create_dir_all(destination.parent().unwrap_or(staging))
-                .map_err(|e| format!("creating parent of {}: {e}", destination.display()))?;
-            let file = std::fs::File::create(&destination)
-                .map_err(|e| format!("creating {}: {e}", destination.display()))?;
-            let mut encoder = zstd::stream::write::Encoder::new(file, 3)
-                .map_err(|e| format!("compressing {}: {e}", path.display()))?;
-            io::copy(&mut entry, &mut encoder)
-                .map_err(|e| format!("compressing {}: {e}", path.display()))?;
-            encoder
-                .finish()
-                .map_err(|e| format!("finishing {}: {e}", destination.display()))?;
-            continue;
-        }
-        if !written.insert(staging.join(&path)) {
-            return Err(format!("duplicate tar entry: {}", path.display()));
-        }
-        if !entry
-            .unpack_in(staging)
-            .map_err(|e| format!("unpacking {}: {e}", path.display()))?
-        {
-            return Err(format!(
-                "tar entry escapes the staging directory: {}",
-                path.display()
-            ));
+        .filter(|file| crate::source_pack::is_rule_source(&file.relative_path))
+        .map(|file| crate::source_pack::Entry {
+            path: file.relative_path.clone(),
+            bytes: file.bytes.to_vec(),
+            mtime: meta.committed.unwrap_or(0),
+        })
+        .collect();
+    if entries.is_empty() {
+        return Err(format!("{} holds no rule files", legacy.display()));
+    }
+    let count = entries.len();
+    let mut pack = Vec::new();
+    crate::source_pack::write(&mut pack, entries, crate::source_pack::LOCAL_LEVEL)
+        .map_err(|e| format!("{e:#}"))?;
+    let bytes = pack.len();
+    put_in_place(dir, &Rules::Source(pack), &meta)?;
+    crate::cache::invalidate_traits_scan();
+    tracing::info!(from = %legacy.display(), to = %dir.display(), files = count,
+        bytes, elapsed_ms = started.elapsed().as_millis(), "repacked installed rules");
+    Ok(())
+}
+
+/// Download `file` and check it against the manifest's `sha256`.
+fn download_verified(channel: &Channel, file: &str, sha256: &str) -> Result<Vec<u8>, String> {
+    // Patient: the manifest fetch already reached the bucket.
+    let bytes = download(channel, file, None).map_err(|e| e.message)?.bytes;
+    let got = hex(Sha256::digest(&bytes).as_slice());
+    if got != sha256 {
+        return Err(format!(
+            "sha256 mismatch for {file}: got {got}, manifest says {sha256}"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The `rules.source` to install for `artifact`, and its commit time: the
+/// published one when there is one, else the legacy bundle turned into one.
+fn fetch_source(channel: &Channel, artifact: &Artifact) -> Result<(Vec<u8>, Option<u64>), String> {
+    if let (Some(file), Some(sha256)) = (&artifact.source, &artifact.source_sha256) {
+        let pack = download_verified(channel, file, sha256)?;
+        // Read whole once here, so a pack that would not load is refused
+        // before it replaces rules that do.
+        let unpacked =
+            crate::source_pack::read(&pack[..]).map_err(|e| format!("reading {file}: {e:#}"))?;
+        return Ok((pack, unpacked.newest_mtime));
+    }
+    let bundle = download_verified(channel, &artifact.file, &artifact.sha256)?;
+    pack_from_bundle(&bundle).map_err(|e| format!("converting {}: {e}", artifact.file))
+}
+
+/// A pack of the rule sources in a legacy `.tar.zst` bundle, and the commit
+/// time. Nothing is extracted: entries are read into memory and only rule
+/// sources kept, which leaves out testdata (malware fixtures included),
+/// scripts, docs and compiled YARA. The tar is still walked strictly, so a
+/// link or special entry anywhere refuses the bundle.
+fn pack_from_bundle(bundle: &[u8]) -> Result<(Vec<u8>, Option<u64>), String> {
+    let decoder = zstd::stream::read::Decoder::new(bundle)
+        .map_err(|e| format!("opening zstd stream: {e}"))?;
+    let unpacked = crate::source_pack::walk_tar(decoder, crate::source_pack::is_rule_source)
+        .map_err(|e| format!("{e:#}"))?;
+    if unpacked.entries.is_empty() {
+        return Err("bundle holds no rule files".into());
+    }
+    let mut pack = Vec::new();
+    crate::source_pack::write(&mut pack, unpacked.entries, crate::source_pack::LOCAL_LEVEL)
+        .map_err(|e| format!("{e:#}"))?;
+    Ok((pack, unpacked.newest_mtime))
+}
+
+/// The compiled rules published for this build's [`COMPILED_VERSION`], and
+/// their commit time, when this build uses published compiled rules at all.
+/// They are checked as a load would check them before anything is replaced;
+/// a download or check that fails only means installing the sources instead.
+///
+/// [`COMPILED_VERSION`]: crate::compiled_rules::COMPILED_VERSION
+fn fetch_compiled(
+    channel: &Channel,
+    artifact: &Artifact,
+    dir: &Path,
+) -> Option<(Vec<u8>, Option<u64>)> {
+    if !crate::compiled_rules::trusts_published() {
+        return None;
+    }
+    let published = artifact
+        .compiled
+        .iter()
+        .find(|c| c.version == crate::compiled_rules::COMPILED_VERSION)?;
+    let checked =
+        download_verified(channel, &published.file, &published.sha256).and_then(|bytes| {
+            let committed = check_compiled(&bytes, &artifact.commit, dir)
+                .map_err(|e| format!("checking {}: {e:#}", published.file))?;
+            Ok((bytes, committed))
+        });
+    match checked {
+        Ok(compiled) => Some(compiled),
+        Err(error) => {
+            tracing::warn!(%error, "compiled rules unavailable; installing rules.source");
+            None
         }
     }
-    Ok(committed)
+}
+
+/// Check downloaded compiled rules the way a load will (version, commit, and
+/// embedded sources that read) and return their commit time.
+fn check_compiled(bytes: &[u8], commit: &str, dir: &Path) -> anyhow::Result<Option<u64>> {
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    io::Write::write_all(&mut tmp, bytes)?;
+    let compiled = crate::compiled_rules::CompiledRules::open(tmp.path())?;
+    anyhow::ensure!(
+        compiled.version() == crate::compiled_rules::COMPILED_VERSION,
+        "compiled version {} is not {}",
+        compiled.version(),
+        crate::compiled_rules::COMPILED_VERSION
+    );
+    anyhow::ensure!(
+        compiled.commit() == commit,
+        "compiled for commit {}, not {commit}",
+        compiled.commit()
+    );
+    let sources = compiled
+        .sources()?
+        .ok_or_else(|| anyhow::anyhow!("no embedded sources"))?;
+    Ok(crate::source_pack::read(&sources[..])?.newest_mtime)
 }
 
 /// Replace `dir` with `staging`, keeping a rollback copy at `backup`.

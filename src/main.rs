@@ -333,7 +333,19 @@ fn run() -> Result<()> {
     // whichever rules download would otherwise need it first. `cleave login`
     // logs in itself, and loads no rules.
     cleave::feed::resolve(args.feed)?;
-    let is_login = matches!(args.command, Some(cli::Command::Login));
+    // Local rule tools (pack, list, …) and `login` neither sign in nor
+    // install a feed; an update loads no rules before it installs new ones.
+    let is_login = matches!(&args.command, Some(cli::Command::Login))
+        || matches!(&args.command, Some(cli::Command::Rules { action }) if action.is_local());
+    let is_update = matches!(
+        &args.command,
+        Some(
+            cli::Command::UpdateRules { .. }
+                | cli::Command::Rules {
+                    action: cli::RulesAction::Update { .. }
+                }
+        )
+    );
     if !is_login {
         cleave::rule_update::sign_in()?;
     }
@@ -344,7 +356,7 @@ fn run() -> Result<()> {
     // require YARA to have compiled either — mapper loading is independent.
     // The prefetch would also install a missing feed, which `cleave login`
     // must not do.
-    if !disabled.yara && !is_validate_command && !is_login {
+    if !disabled.yara && !is_validate_command && !is_login && !is_update {
         cleave::prefetch_yara_engine(!disabled.third_party);
     }
     // `Version` prints its own banner, and `login` reports the plan itself;
@@ -357,6 +369,7 @@ fn run() -> Result<()> {
             cli::Command::Version
                 | cli::Command::Validate { .. }
                 | cli::Command::Login
+                | cli::Command::Rules { .. }
                 | cli::Command::IterFiles { .. }
         )
     ) {

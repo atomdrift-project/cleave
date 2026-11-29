@@ -7,7 +7,7 @@
 //! logs requests. A fresh result is cached locally so subsequent runs print the
 //! notice without touching the network at all.
 //!
-//! The same manifest also tells `update-rules` which git ref each release line
+//! The same manifest also tells `rules update` which git ref each release line
 //! should track for the traits repository: [`traits_ref`] reads `cleave.toml`,
 //! keyed on this binary's version. Those fetches add a constant `?update=1`
 //! query, so the server can tell an update from a notice check; nothing else
@@ -33,7 +33,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Build the URL for a named manifest. Apply-time fetches set the `?update=1`
 /// marker — a constant flag (no data embedded) distinguishing a fetch tied to
-/// an `update-rules` action from a passive notice check.
+/// a `rules update` action from a passive notice check.
 fn manifest_url(name: &str, marker: bool) -> String {
     let base = std::env::var("CLEAVE_UPDATE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
     manifest_url_from(&base, name, marker)

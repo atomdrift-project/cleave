@@ -364,6 +364,29 @@ pub(crate) fn dispatch_command(
             cleave::rule_update::refresh(force, false)?;
             return Ok(None);
         }
+        Some(cli::Command::Rules { action }) => match action {
+            cli::RulesAction::Update { force } => {
+                cleave::rule_update::refresh(force, false)?;
+                return Ok(None);
+            }
+            cli::RulesAction::List => cleave::commands::rules::list(),
+            cli::RulesAction::Version => cleave::commands::rules::version(),
+            cli::RulesAction::Pack {
+                traits_dir,
+                source,
+                compiled,
+                commit,
+            } => cleave::commands::rules::pack(
+                &traits_dir,
+                source.as_deref(),
+                compiled.as_deref(),
+                &commit,
+            )?,
+            cli::RulesAction::Unpack { file, dir } => cleave::commands::rules::unpack(&file, &dir)?,
+            cli::RulesAction::CompiledVersion => {
+                format!("{}\n", cleave::commands::rules::compiled_version())
+            }
+        },
         None => run_analyze_paths(
             args.paths,
             &ctx.analyze,

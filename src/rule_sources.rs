@@ -352,6 +352,9 @@ impl RuleSources {
         let started = std::time::Instant::now();
         let root =
             fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
+        if crate::source_pack::is_packed_root(&root) {
+            return Self::from_pack(root, started);
+        }
         let mut paths = Vec::new();
         let mut directories = Vec::new();
         let mut directory_stamps = Vec::new();
@@ -485,6 +488,42 @@ impl RuleSources {
             stamped = stamp.is_some(),
             read_ms = started.elapsed().as_millis(), "rule source snapshot read");
         Ok(Self::from_files(root, files, directories, stamp))
+    }
+
+    /// A snapshot of the installed rules in `root` (see [`crate::source_pack`]).
+    /// Its files keep their paths inside the pack, so rule names and
+    /// fingerprints are those of the tree it was made from. No stamp: a packed
+    /// root is keyed by the digest of its files instead (`cache::pack_scan`).
+    fn from_pack(root: PathBuf, started: std::time::Instant) -> Result<Self> {
+        // Without `rules.source`, the sources embedded in `rules.compiled`:
+        // what is read without compiling, which is all a scan reads.
+        let unpacked = crate::source_pack::read(&crate::source_pack::source_bytes(&root)?[..])?;
+        let mut directories = std::collections::BTreeSet::from([PathBuf::new()]);
+        let mut files: Vec<SourceFile> = unpacked
+            .entries
+            .into_iter()
+            .map(|entry| {
+                directories.extend(entry.path.ancestors().skip(1).map(Path::to_path_buf));
+                SourceFile {
+                    relative_path: entry.path,
+                    bytes: entry.bytes.into(),
+                    modified: Some(
+                        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(entry.mtime),
+                    ),
+                    symlink_directories: Vec::new(),
+                }
+            })
+            .collect();
+        files.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        tracing::info!(root = %root.display(), files = files.len(),
+            bytes = files.iter().map(|f| f.bytes.len()).sum::<usize>(),
+            read_ms = started.elapsed().as_millis(), "rule source snapshot read from pack");
+        Ok(Self::from_files(
+            root,
+            files,
+            directories.into_iter().collect(),
+            None,
+        ))
     }
 
     fn from_files(

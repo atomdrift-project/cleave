@@ -60,6 +60,7 @@ pub mod diff;
 pub mod extract;
 pub mod inspect;
 pub mod iter_files;
+pub mod rules;
 pub mod shared;
 #[cfg(feature = "lint")]
 pub mod test;

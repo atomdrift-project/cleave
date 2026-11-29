@@ -1048,22 +1048,31 @@ fn options_hash_with(
     hex::encode(hash)[..16].to_string()
 }
 
-/// The external extractors this process found, as a cache-key component.
+/// The external extractors on this host's `PATH`, as a cache-key component.
 ///
 /// UPX unpacks packed executables, 7-Zip opens NSIS, IExpress, VHD and DMG
 /// images, and innoextract opens Inno Setup installers. Without one, those
 /// payloads are not analyzed and the report says so only in metrics or
 /// extraction notes, so a report from a host without the tool must not be
-/// served on a host with it. Probed once: a missing tool is re-probed (a
-/// process spawn) on every call otherwise, and the key is computed per lookup.
+/// served on a host with it.
+///
+/// Presence is a `PATH` lookup, not a probe. Probing runs each tool, and the
+/// key is needed before every cache lookup: three probes cost ~150 ms of
+/// every process, cache hits included, for tools a hit never uses. A tool is
+/// still probed where it is used.
 fn external_tools() -> &'static str {
     static TOOLS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TOOLS.get_or_init(|| {
+        let on_path = |names: &[&str]| {
+            names
+                .iter()
+                .any(|n| crate::tool_resolution::resolve(n).is_some())
+        };
         let bit = |present: bool| if present { '1' } else { '0' };
         [
-            bit(crate::upx::UPXDecompressor::is_available()),
-            bit(crate::analyzers::sfx_detector::sevenzip_cmd().is_some()),
-            bit(crate::analyzers::sfx_detector::innoextract_cmd().is_some()),
+            bit(on_path(&["upx"])),
+            bit(on_path(&["7zz", "7z", "7za", "7zr"])),
+            bit(on_path(&["innoextract"])),
         ]
         .iter()
         .collect()

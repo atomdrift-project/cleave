@@ -230,6 +230,18 @@ pub fn update(dir: &Path, force: bool, quiet: bool) -> Result<(), Error> {
         }
         return Ok(());
     }
+    // Rules a cleave from before packs installed beside `dir` are repacked
+    // first, offline, so an update that finds that commit current downloads
+    // nothing. Every caller (cleave, scan, hood) gets this, not only cleave's
+    // own first-run path.
+    if !crate::source_pack::is_packed_root(dir)
+        && let Some(legacy) = crate::traits_repo::legacy_for(dir)
+        && installed(&legacy).is_some()
+        && !legacy.join(".git").exists()
+        && let Err(error) = repack_legacy(&legacy, dir)
+    {
+        tracing::warn!(from = %legacy.display(), %error, "could not repack the previously installed rules; downloading");
+    }
     // A quiet refresh of an already-present install is the auto-update path: fail
     // fast if the bucket is unreachable. A first-ever download — or any explicit,
     // non-quiet update — stays patient so a slow first fetch still completes.

@@ -213,9 +213,9 @@ fn keyed_env(excluded: &[&str]) -> Vec<(String, OsString)> {
     env
 }
 
-/// Which build is running: its GNU build-id or Mach-O `LC_UUID`, each a hash
-/// of the linked output that changes exactly when the code does, else a
-/// SHA-256 of its complete contents. Every cache key reads it, so it is
+/// Which build is running: its GNU build-id, Mach-O `LC_UUID` or PE CodeView
+/// GUID and age, each stamped by the linker on every link, else a SHA-256 of
+/// its complete contents. Every cache key reads it, so it is
 /// computed once per process; on a 120 MB binary the fallback hash costs
 /// ~60 ms of every run, the load-command read well under one.
 ///
@@ -234,6 +234,7 @@ pub(crate) fn binary_identity() -> &'static str {
             build_id(&exe)
                 .map(|id| format!("build-id:{id}"))
                 .or_else(|| macho_uuid(&exe).map(|id| format!("uuid:{id}")))
+                .or_else(|| pe_codeview(&exe).map(|id| format!("codeview:{id}")))
                 .or_else(|| content_identity(&exe).map(|id| format!("sha256:{id}")))
         })
         // Failure must not let unrelated builds share an "unknown" key.
@@ -343,6 +344,78 @@ fn macho_uuid(path: &Path) -> Option<String> {
     None
 }
 
+/// The CodeView record's GUID and age of a PE executable: what MSVC's linker
+/// writes beside the PDB it emits for every Rust build, with a new GUID per
+/// link. Hashing the whole executable instead cost ~60 ms of every run.
+fn pe_codeview(path: &Path) -> Option<String> {
+    const DEBUG_DIRECTORY: usize = 6;
+    const CODEVIEW: u32 = 2;
+    const MAX_HEADERS: usize = 64 << 10;
+    const MAX_DEBUG_ENTRIES: usize = 64;
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut headers = vec![0u8; MAX_HEADERS];
+    let read = read_up_to(&mut file, &mut headers)?;
+    headers.truncate(read);
+    if headers.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = usize::try_from(le_u32(&headers, 0x3c)?).ok()?;
+    if headers.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let sections = usize::from(le_u16(&headers, pe + 6)?);
+    let optional_size = usize::from(le_u16(&headers, pe + 20)?);
+    let optional = pe + 24;
+    let directories = match le_u16(&headers, optional)? {
+        0x10b => optional + 96,
+        0x20b => optional + 112,
+        _ => return None,
+    };
+    let entry = directories + DEBUG_DIRECTORY * 8;
+    let (rva, size) = (le_u32(&headers, entry)?, le_u32(&headers, entry + 4)?);
+    // The debug directory's RVA as a file offset, through the section holding it.
+    let table = optional + optional_size;
+    let offset = (0..sections).find_map(|i| {
+        let section = table + i * 40;
+        let virtual_size = le_u32(&headers, section + 8)?;
+        let address = le_u32(&headers, section + 12)?;
+        let raw_size = le_u32(&headers, section + 16)?;
+        let raw = le_u32(&headers, section + 20)?;
+        (rva >= address && rva - address < virtual_size.max(raw_size))
+            .then(|| u64::from(raw) + u64::from(rva - address))
+    })?;
+    let count = usize::try_from(size).ok()? / 28;
+    if count == 0 || count > MAX_DEBUG_ENTRIES {
+        return None;
+    }
+    let mut entries = vec![0u8; count * 28];
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(&mut entries).ok()?;
+    let record = (0..count).find_map(|i| {
+        let at = i * 28;
+        (le_u32(&entries, at + 12)? == CODEVIEW).then(|| le_u32(&entries, at + 24))?
+    })?;
+    let mut rsds = [0u8; 24];
+    file.seek(SeekFrom::Start(u64::from(record))).ok()?;
+    file.read_exact(&mut rsds).ok()?;
+    (&rsds[..4] == b"RSDS").then(|| hex::encode(&rsds[4..]))
+}
+
+/// Read into `buf` until it is full or the reader ends; the bytes read.
+fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> Option<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
+}
+
 /// The descriptor of the first note named `name` with type `kind`.
 fn find_note<'a>(mut notes: &'a [u8], align: usize, name: &[u8], kind: u32) -> Option<&'a [u8]> {
     let padded = |n: usize| n.div_ceil(align) * align;
@@ -397,6 +470,48 @@ mod tests {
         };
         assert_ne!(key(&[("a", b"bc")]), key(&[("ab", b"c")]));
         assert_eq!(key(&[("a", b"bc")]), key(&[("a", b"bc")]));
+    }
+
+    /// A minimal PE32+ with one section holding a debug directory whose
+    /// CodeView entry points at an `RSDS` record.
+    fn pe_with_codeview(guid_and_age: &[u8; 20]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x600];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // one section
+        pe[0x94..0x96].copy_from_slice(&240u16.to_le_bytes()); // optional header size
+        let optional = 0x98;
+        pe[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        let debug = optional + 112 + 6 * 8;
+        pe[debug..debug + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[debug + 4..debug + 8].copy_from_slice(&28u32.to_le_bytes());
+        let section = optional + 240;
+        pe[section + 8..section + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[section + 20..section + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[0x400 + 12..0x400 + 16].copy_from_slice(&2u32.to_le_bytes()); // CODEVIEW
+        pe[0x400 + 24..0x400 + 28].copy_from_slice(&0x420u32.to_le_bytes());
+        pe[0x420..0x424].copy_from_slice(b"RSDS");
+        pe[0x424..0x438].copy_from_slice(guid_and_age);
+        pe
+    }
+
+    #[test]
+    fn pe_codeview_reads_the_linkers_guid_and_age() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("cleave.exe");
+        let id: [u8; 20] = std::array::from_fn(|i| u8::try_from(i + 1).unwrap_or(0));
+        std::fs::write(&path, pe_with_codeview(&id)).expect("write PE");
+        assert_eq!(pe_codeview(&path), Some(hex::encode(id)));
+
+        let mut no_record = pe_with_codeview(&id);
+        no_record[0x420..0x424].copy_from_slice(b"NB10");
+        std::fs::write(&path, no_record).expect("write PE");
+        assert_eq!(pe_codeview(&path), None, "no RSDS, no identity");
+        std::fs::write(&path, b"MZ but nothing else").expect("write stub");
+        assert_eq!(pe_codeview(&path), None);
     }
 
     #[cfg(target_os = "linux")]

@@ -255,8 +255,19 @@ fn legacy_dir(feed: crate::feed::Feed) -> PathBuf {
 
 /// Whether `feed`'s rules are on this host, as a pack or as a tree a cleave
 /// from before packs installed, which the next run repacks without a download.
-pub(crate) fn has_installed(feed: crate::feed::Feed) -> bool {
+#[must_use]
+pub fn has_installed(feed: crate::feed::Feed) -> bool {
     has_traits(&installed_dir(feed)) || has_traits(&legacy_dir(feed))
+}
+
+/// The tree a cleave from before packs installed for the feed whose rules
+/// live in `dir`, when `dir` is a feed's install directory.
+pub(crate) fn legacy_for(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
+    let feed = crate::feed::Feed::ALL
+        .into_iter()
+        .find(|feed| feed.dir_name() == name)?;
+    Some(dir.parent()?.join(feed.legacy_dir_name()))
 }
 
 /// Which rules a process is using, read from the tree it resolved rather than
@@ -781,6 +792,11 @@ mod tests {
         assert!(installed_dir(Feed::Supporter).ends_with("atomdrift/cleave/rules-supporter"));
         assert!(installed_dir(Feed::Oss).ends_with("atomdrift/cleave/rules-oss"));
         assert!(legacy_dir(Feed::Oss).ends_with("atomdrift/cleave/traits-oss"));
+        assert_eq!(
+            legacy_for(Path::new("/data/atomdrift/cleave/rules-zero-day")),
+            Some(PathBuf::from("/data/atomdrift/cleave/traits-zero-day"))
+        );
+        assert_eq!(legacy_for(Path::new("/elsewhere/my-traits")), None);
     }
 
     /// A git-managed traits checkout must still report a version. It carries no

@@ -37,6 +37,9 @@ use std::sync::{Arc, OnceLock};
 // v3 stopped prefix literals at the last whole UTF-8 character; v4 is v3's
 // content as bincode, split from the tree-sitter half.
 const REGEX_FILE: &str = "regex-derivations-v4.bin";
+/// The regex half's version, which derivations shipped in `rules.compiled`
+/// carry: a build reads only its own. Bump it with [`REGEX_FILE`].
+pub(crate) const REGEX_VERSION: &str = "regex-derivations-v4";
 const AST_FILE: &str = "ast-derivations-v1.bin";
 /// The single JSON file both halves were read from before the split. Read
 /// once to migrate, then removed.
@@ -123,15 +126,72 @@ fn regex_memo() -> &'static Memo<RegexData> {
     REGEX.get_or_init(|| match load::<RegexData>(REGEX_FILE) {
         Some(data) => Memo::new(Some(data), false),
         None => {
-            let migrated = legacy().map(|old| RegexData {
-                prefix: old.prefix.clone(),
-                atom: old.atom.clone(),
-                atom_set: old.atom_set.clone(),
+            // A first run: what the installed rules shipped with, else the
+            // pre-split JSON. Either is owed to the local file.
+            let seeded = shipped_regex().or_else(|| {
+                legacy().map(|old| RegexData {
+                    prefix: old.prefix.clone(),
+                    atom: old.atom.clone(),
+                    atom_set: old.atom_set.clone(),
+                })
             });
-            let had = migrated.is_some();
-            Memo::new(migrated, had)
+            let had = seeded.is_some();
+            Memo::new(seeded, had)
         }
     })
+}
+
+/// The regex derivations the installed `rules.compiled` carries, if this
+/// build trusts it and they are at [`REGEX_VERSION`].
+fn shipped_regex() -> Option<RegexData> {
+    let compiled = crate::compiled_rules::shipped(&crate::cache::traits_path())?;
+    let bytes = match compiled.derivations(REGEX_VERSION) {
+        Ok(bytes) => bytes?,
+        Err(error) => {
+            tracing::debug!(%error, "shipped derivations unreadable; deriving");
+            return None;
+        }
+    };
+    match bincode::serde::decode_from_slice::<RegexData, _>(&bytes, bincode_config()) {
+        Ok((data, _)) => {
+            tracing::debug!(bytes = bytes.len(), "loaded shipped regex derivations");
+            Some(data)
+        }
+        Err(error) => {
+            tracing::debug!(%error, "shipped derivations unreadable; deriving");
+            None
+        }
+    }
+}
+
+/// The regex derivations `build` makes, encoded to ship in `rules.compiled`.
+/// Run on an empty memo, they are exactly the entries the indexes `build`
+/// warms need; a memo already in use adds whatever else it held.
+pub(crate) fn recorded(build: impl FnOnce()) -> Result<Vec<u8>, bincode::error::EncodeError> {
+    if REGEX.set(Memo::new(None, false)).is_err() {
+        tracing::warn!("derivation memo already in use; shipping its other entries too");
+    }
+    build();
+    encode_regex(regex_memo())
+}
+
+/// The regex half as stored: what was loaded and what was added since.
+fn encode_regex(memo: &Memo<RegexData>) -> Result<Vec<u8>, bincode::error::EncodeError> {
+    #[derive(Serialize)]
+    struct Union<'a> {
+        prefix: Merged<'a, Option<String>>,
+        atom: Merged<'a, Option<String>>,
+        atom_set: Merged<'a, Option<AtomSet>>,
+    }
+    let added = memo.added.read();
+    bincode::serde::encode_to_vec(
+        &Union {
+            prefix: Merged(&memo.loaded.prefix, &added.prefix),
+            atom: Merged(&memo.loaded.atom, &added.atom),
+            atom_set: Merged(&memo.loaded.atom_set, &added.atom_set),
+        },
+        bincode_config(),
+    )
 }
 
 fn ast_memo() -> &'static Memo<AstData> {
@@ -394,24 +454,8 @@ pub(crate) fn persist() {
     if let Some(memo) = REGEX.get()
         && memo.dirty.swap(false, Ordering::Relaxed)
     {
-        #[derive(Serialize)]
-        struct Union<'a> {
-            prefix: Merged<'a, Option<String>>,
-            atom: Merged<'a, Option<String>>,
-            atom_set: Merged<'a, Option<AtomSet>>,
-        }
         // Serialized under the lock; written without it.
-        let encoded = {
-            let added = memo.added.read();
-            bincode::serde::encode_to_vec(
-                &Union {
-                    prefix: Merged(&memo.loaded.prefix, &added.prefix),
-                    atom: Merged(&memo.loaded.atom, &added.atom),
-                    atom_set: Merged(&memo.loaded.atom_set, &added.atom_set),
-                },
-                bincode_config(),
-            )
-        };
+        let encoded = encode_regex(memo);
         let written = encoded.is_ok_and(|bytes| write_file(REGEX_FILE, &bytes));
         if !written {
             // Keep the entries owed to disk for the next flush.

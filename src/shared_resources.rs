@@ -209,7 +209,11 @@ pub(crate) fn engine_for_options_overlapped(
     if let Some(ref tracker) = options.phase {
         tracker.set("cleave:resources");
     }
-    let yara = options.yara.then(|| yara_engine(options.third_party_yara));
+    // Install a missing feed once, before the rules and YARA both look for
+    // it (`resolve_and_ensure` returns at once when it is there).
+    if let Err(error) = crate::traits_repo::resolve_and_ensure() {
+        tracing::debug!(%error, "rules not ensured before loading; the loaders report it");
+    }
     let settings = settings_for_options(options);
     let load_options = options.clone();
     let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
@@ -235,6 +239,9 @@ pub(crate) fn engine_for_options_overlapped(
             })
         },
     );
+    // YARA loads here, on the caller, while the rules load beside it: on a
+    // first run each takes ~0.2 s. The caller is never the rule loader's pool.
+    let yara = options.yara.then(|| yara_engine(options.third_party_yara));
     match spawned {
         Ok(load) => Ok(crate::Engine::loading(load, yara, settings)),
         Err(error) => {

@@ -1248,10 +1248,16 @@ impl YaraEngine {
         let builtin_count = builtin_count + inline_namespaces.len();
         self.rule_counts = (builtin_count, third_party_count);
 
-        let bucket_tags: std::collections::BTreeMap<String, String> = tier_sources
+        // Hashed across threads: with shards, the buckets hold ~40 MB of source.
+        let populated: Vec<(&String, &Vec<(String, String)>)> = tier_sources
             .iter()
             .filter(|(_, sources)| !sources.is_empty())
-            .map(|(bucket, sources)| (bucket.clone(), bucket_tag(bucket, sources)))
+            .collect();
+        let bucket_tags: std::collections::BTreeMap<String, String> =
+            off_pool_flat_map(&populated, |(bucket, sources)| {
+                std::iter::once(((*bucket).clone(), bucket_tag(bucket, sources)))
+            })
+            .into_iter()
             .collect();
         if let Some(dir) = &cache_dir {
             Self::retire_stale_buckets(dir, &bucket_tags);

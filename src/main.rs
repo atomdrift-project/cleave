@@ -356,7 +356,15 @@ fn run() -> Result<()> {
     // require YARA to have compiled either — mapper loading is independent.
     // The prefetch would also install a missing feed, which `cleave login`
     // must not do.
-    if !disabled.yara && !is_validate_command && !is_login && !is_update {
+    // A one-file analysis loads YARA beside its rules instead (see
+    // `shared_resources::engine_for_options_overlapped`): prefetching here
+    // made the rules wait for it, ~0.2 s on a first run.
+    let one_file = match &args.command {
+        None => is_one_file(&args.paths),
+        Some(cli::Command::Analyze { targets }) => is_one_file(targets),
+        _ => false,
+    };
+    if !disabled.yara && !is_validate_command && !is_login && !is_update && !one_file {
         cleave::prefetch_yara_engine(!disabled.third_party);
     }
     // `Version` prints its own banner, and `login` reports the plan itself;
@@ -409,4 +417,10 @@ fn run() -> Result<()> {
     }
     log_exit_summary();
     Ok(())
+}
+
+/// Whether `paths` names exactly one regular file: an analysis of it takes
+/// the one-file path, not a scan.
+fn is_one_file(paths: &[String]) -> bool {
+    matches!(paths, [path] if path != "-" && std::path::Path::new(path).is_file())
 }

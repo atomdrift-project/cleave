@@ -49,7 +49,7 @@ const MAGIC: &[u8; 8] = b"CLVCMP01";
 const MAX_HEADER_BYTES: u32 = 64 << 20;
 
 /// What the YAML loader produced for one rules tree.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct RuleSet {
     pub traits: Vec<TraitDefinition>,
     pub composites: Vec<CompositeTrait>,
@@ -72,6 +72,19 @@ struct Header {
     /// The embedded sources; absent from a local cache, which has its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sources: Option<Range>,
+    /// What the rules' match indexes derive from their patterns, so a first
+    /// run need not (see `derivation_memo`). Absent from a local cache, and
+    /// read only by a build whose derivations carry the same version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    derivations: Option<Derivations>,
+}
+
+/// A derivations section: zstd over the memo's own encoding, and the memo
+/// version that wrote it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Derivations {
+    version: String,
+    range: Range,
 }
 
 /// A byte range relative to the end of the header.
@@ -130,9 +143,10 @@ pub(crate) fn write(
     set: &RuleSet,
     commit: &str,
     sources: Option<Vec<crate::source_pack::Entry>>,
+    derivations: Option<(&str, &[u8])>,
     level: i32,
 ) -> Result<String> {
-    let (bytes, digest) = encode(root, set, commit, sources, level)?;
+    let (bytes, digest) = encode(root, set, commit, sources, derivations, level)?;
     crate::cache::atomic_write(path, &bytes)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(digest)
@@ -144,6 +158,7 @@ fn encode(
     set: &RuleSet,
     commit: &str,
     sources: Option<Vec<crate::source_pack::Entry>>,
+    derivations: Option<(&str, &[u8])>,
     level: i32,
 ) -> Result<(Vec<u8>, String)> {
     let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -183,8 +198,9 @@ fn encode(
     }
 
     // The canonical content: every group's key and lines in key order, then
-    // the parse errors. Compression, the commit and the embedded sources
-    // (which are source, not compiled output) are left out.
+    // the parse errors. Compression, the commit, the embedded sources (which
+    // are source, not compiled output) and the derivations (a cache of what
+    // any build derives from the rules) are left out.
     let mut content = Sha256::new();
     let payloads: Vec<(Vec<FileType>, usize, usize, Vec<u8>)> = groups
         .into_iter()
@@ -241,6 +257,22 @@ fn encode(
         }
         None => None,
     };
+    let derivations = match derivations {
+        Some((version, bytes)) => {
+            let packed = zstd::bulk::compress(bytes, level)?;
+            let range = Range {
+                offset,
+                len: packed.len() as u64,
+            };
+            offset += range.len;
+            compressed.push(packed);
+            Some(Derivations {
+                version: version.to_string(),
+                range,
+            })
+        }
+        None => None,
+    };
     let header = serde_json::to_vec(&Header {
         version: COMPILED_VERSION,
         commit: commit.to_string(),
@@ -248,6 +280,7 @@ fn encode(
         parse_errors: set.parse_errors.clone(),
         groups,
         sources,
+        derivations,
     })?;
     let header_len = u32::try_from(header.len()).context("compiled rules header too large")?;
 
@@ -335,6 +368,22 @@ impl CompiledRules {
         let mut file = std::fs::File::open(&self.path)
             .with_context(|| format!("opening {}", self.path.display()))?;
         self.section(&mut file, range).map(Some)
+    }
+
+    /// The shipped derivations, when they were written at `version`.
+    pub(crate) fn derivations(&self, version: &str) -> Result<Option<Vec<u8>>> {
+        let Some(derivations) = self
+            .header
+            .derivations
+            .as_ref()
+            .filter(|d| d.version == version)
+        else {
+            return Ok(None);
+        };
+        let mut file = std::fs::File::open(&self.path)
+            .with_context(|| format!("opening {}", self.path.display()))?;
+        let packed = self.section(&mut file, derivations.range)?;
+        Ok(Some(crate::cache::decode_cached_zstd(&packed[..])?))
     }
 
     /// Write the header, every group decompressed (one `NNNN.jsonl` each) and

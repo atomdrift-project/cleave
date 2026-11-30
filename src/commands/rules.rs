@@ -58,12 +58,23 @@ pub fn pack(
             .filter(|e| crate::compiled_rules::read_without_compiling(&e.path, &e.bytes))
             .cloned()
             .collect();
+        // What a client's first run would derive from these rules' patterns
+        // building its match indexes, derived once here instead.
+        let derivations = crate::capabilities::derivation_memo::recorded(|| {
+            crate::capabilities::CapabilityMapper::from_rule_set(set.clone(), traits_dir)
+                .warm_indexes();
+        })
+        .context("encoding the rules' derivations")?;
         let digest = crate::compiled_rules::write(
             compiled,
             traits_dir,
             &set,
             commit,
             Some(embedded),
+            Some((
+                crate::capabilities::derivation_memo::REGEX_VERSION,
+                &derivations,
+            )),
             crate::source_pack::PUBLISH_LEVEL,
         )?;
         out.push_str(&format!(

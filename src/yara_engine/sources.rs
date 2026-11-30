@@ -699,12 +699,24 @@ impl YaraEngine {
         // fallback bucket when it carries no filetype constraint.
         let mut tier_rules: HashMap<String, Vec<&str>> = HashMap::new();
         let mut contexts: HashMap<String, RuleContext> = HashMap::new();
-        for r in &rules {
-            if r.is_private {
-                continue;
-            }
+        let public: Vec<&RuleInfo<'_>> = rules.iter().filter(|r| !r.is_private).collect();
+        let derive = |r: &&RuleInfo<'_>| {
+            std::iter::once(Self::derive_rule_context(
+                r.name,
+                &source[r.start..r.end],
+                namespace,
+            ))
+        };
+        // A concatenated rule file runs to ~12k rules (YARAForge's does), and
+        // deriving their contexts on one thread was the longest piece of a
+        // first run's rule collection. Small files are not worth the threads.
+        let derived: Vec<RuleContext> = if public.len() >= 512 {
+            off_pool_flat_map(&public, derive)
+        } else {
+            public.iter().flat_map(derive).collect()
+        };
+        for (r, context) in public.into_iter().zip(derived) {
             let rule_text = &source[r.start..r.end];
-            let context = Self::derive_rule_context(r.name, rule_text, namespace);
             if context.filetypes.is_empty() {
                 tier_rules
                     .entry(FALLBACK_BUCKET.to_string())

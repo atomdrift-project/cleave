@@ -643,6 +643,7 @@ fn save_mapper_cache(cache_path: &Path, dir_path: &Path, set: &crate::compiled_r
         set,
         "",
         None,
+        None,
         crate::source_pack::LOCAL_LEVEL,
     ) {
         Ok(_) => {
@@ -1360,6 +1361,11 @@ impl super::CapabilityMapper {
             "mapper assembled from compiled rules"
         );
         Ok(mapper)
+    }
+
+    /// A mapper over `set`, as a load of compiled rules builds it.
+    pub(crate) fn from_rule_set(set: crate::compiled_rules::RuleSet, dir_path: &Path) -> Self {
+        Self::from_loaded_rules(set.traits, set.composites, dir_path)
     }
 
     /// Build the mapper over a finished rule set. The match indexes build

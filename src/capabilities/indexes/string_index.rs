@@ -130,12 +130,23 @@ impl StringMatchIndex {
     /// Build index from trait definitions (all platforms).
     #[cfg(test)] // non-filtered convenience; production builds go through build_filtered
     pub(crate) fn build(traits: &[TraitDefinition]) -> Self {
-        Self::build_filtered(traits, &[Platform::All])
+        Self::build_filtered(traits, &[Platform::All], &|_| true)
     }
 
     /// Build index, keeping only traits whose platform set intersects `platforms`.
     /// Off-platform traits keep their absolute index slot but contribute no patterns.
-    pub(crate) fn build_filtered(traits: &[TraitDefinition], platforms: &[Platform]) -> Self {
+    ///
+    /// Only traits `keep` accepts contribute patterns, so a file type's index
+    /// holds just the traits that can apply to it. The classification sets
+    /// (`is_exact_trait`, `is_substr_trait`, `is_regex_trait`) still cover
+    /// every on-platform trait: whole-set users read them, and with `keep`
+    /// rejecting everything the index is that classification alone, built
+    /// without any automaton.
+    pub(crate) fn build_filtered(
+        traits: &[TraitDefinition],
+        platforms: &[Platform],
+        keep: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Self {
         // Pre-allocate capacity based on trait count to reduce reallocations
         let estimated_patterns = traits.len() / 2;
 
@@ -175,7 +186,7 @@ impl StringMatchIndex {
             .par_iter()
             .enumerate()
             .filter_map(|(trait_idx, trait_def)| {
-                if !platforms_intersect(&trait_def.platforms, platforms) {
+                if !platforms_intersect(&trait_def.platforms, platforms) || !keep(trait_idx) {
                     return None;
                 }
                 match &trait_def.r#if {
@@ -260,6 +271,9 @@ impl StringMatchIndex {
                     ..
                 }) => {
                     exact_trait_indices.insert(trait_idx);
+                    if !keep(trait_idx) {
+                        continue;
+                    }
                     if *case_insensitive {
                         let lower = exact_str.to_lowercase();
                         ci_min_pattern_length = ci_min_pattern_length.min(lower.len());
@@ -289,6 +303,9 @@ impl StringMatchIndex {
                     ..
                 }) => {
                     substr_trait_indices.insert(trait_idx);
+                    if !keep(trait_idx) {
+                        continue;
+                    }
                     if *case_insensitive {
                         let lower = substr_str.to_lowercase();
                         if let Some(&pattern_idx) = ci_substr_pattern_map.get(&lower) {
@@ -318,7 +335,9 @@ impl StringMatchIndex {
                     case_insensitive,
                     ..
                 }) if !word_str.is_empty() && (!*case_insensitive || word_str.is_ascii()) => {
-                    add_atom(trait_idx, word_str, *case_insensitive);
+                    if keep(trait_idx) {
+                        add_atom(trait_idx, word_str, *case_insensitive);
+                    }
                 }
                 // Regex string patterns: gate on their mandatory atoms.
                 Condition::Text(TextQuery { regex: Some(_), .. }) => {
@@ -406,7 +425,7 @@ impl StringMatchIndex {
         let regex_traits_without_atoms: Vec<usize> = regex_trait_indices
             .iter()
             .copied()
-            .filter(|idx| !atom_traits.contains(idx))
+            .filter(|&idx| keep(idx) && !atom_traits.contains(&idx))
             .collect();
 
         let mut container_atom_traits = TraitBitSet::with_capacity(traits.len());

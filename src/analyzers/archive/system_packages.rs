@@ -281,6 +281,9 @@ pub(crate) fn extract_vhd_from_data(
         .suffix(".vhd")
         .tempfile()?;
     fs::write(temp.path(), data)?;
+    if crate::analyzers::sfx_detector::sevenzip_cmd().is_none() {
+        guard.note_tool_missing("7-Zip");
+    }
     if !crate::analyzers::sfx_detector::run_7z(temp.path(), dest_dir) {
         guard.add_extraction_note("VHD extraction incomplete: 7-Zip unavailable, unsupported filesystem, or missing parent image".to_string());
     }
@@ -334,6 +337,9 @@ pub(crate) fn extract_dmg_from_data(
         .tempfile()
         .context("Failed to create temp file for DMG extraction")?;
     fs::write(temp.path(), data).context("Failed to write DMG to temp file")?;
+    if crate::analyzers::sfx_detector::sevenzip_cmd().is_none() {
+        guard.note_tool_missing("7-Zip");
+    }
     crate::analyzers::sfx_detector::run_7z(temp.path(), dest_dir);
     if dir_has_real_content(dest_dir) {
         return Ok(()); // HFS+ file tree or APFS Mach-O carve

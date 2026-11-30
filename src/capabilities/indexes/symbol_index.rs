@@ -62,7 +62,14 @@ pub(crate) struct SymbolMatchIndex {
 impl SymbolMatchIndex {
     /// Build index, keeping only traits whose platform set intersects `platforms`.
     /// Off-platform traits keep their absolute index slot but contribute no patterns.
-    pub(crate) fn build_filtered(traits: &[TraitDefinition], platforms: &[Platform]) -> Self {
+    ///
+    /// Only traits `keep` accepts contribute patterns; `is_symbol_trait` still
+    /// classifies every on-platform trait (see `StringMatchIndex::build_filtered`).
+    pub(crate) fn build_filtered(
+        traits: &[TraitDefinition],
+        platforms: &[Platform],
+        keep: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Self {
         let num_traits = traits.len();
         let mut exact_symbols: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut symbol_trait_indices: FxHashSet<usize> = FxHashSet::default();
@@ -95,11 +102,14 @@ impl SymbolMatchIndex {
                     regex: None,
                     ..
                 }) => {
+                    symbol_trait_indices.insert(trait_idx);
+                    if !keep(trait_idx) {
+                        continue;
+                    }
                     exact_symbols
                         .entry(normalize_symbol(exact_str))
                         .or_default()
                         .push(trait_idx);
-                    symbol_trait_indices.insert(trait_idx);
                 }
                 Condition::Symbol(SymbolQuery {
                     exact: None,
@@ -112,6 +122,9 @@ impl SymbolMatchIndex {
                         continue;
                     }
                     symbol_trait_indices.insert(trait_idx);
+                    if !keep(trait_idx) {
+                        continue;
+                    }
                     if let Some(&idx) = substr_pattern_map.get(&normalized) {
                         substr_to_traits[idx].push(trait_idx);
                     } else {
@@ -128,6 +141,9 @@ impl SymbolMatchIndex {
                     ..
                 }) => {
                     symbol_trait_indices.insert(trait_idx);
+                    if !keep(trait_idx) {
+                        continue;
+                    }
                     trait_regex[trait_idx] = Some((regex_str.clone(), OnceLock::new()));
                     // Prefer the longest *mandatory* literal anywhere in the
                     // pattern (not just a prefix). A prefix-only extractor dumps

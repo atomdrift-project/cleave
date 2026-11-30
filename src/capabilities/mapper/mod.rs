@@ -30,12 +30,16 @@ mod content_signature;
 #[cfg(test)]
 mod rule_shape_tests;
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod text_index_tests;
+#[cfg(test)]
 mod tiny_text_tests;
 
 use crate::capabilities::indexes::{
     RawContentRegexIndex, StringMatchIndex, SymbolMatchIndex, TraitIndex,
 };
 use crate::composite_rules::{CompositeTrait, FileType as RuleFileType, Platform, TraitDefinition};
+use rayon::prelude::*;
 
 /// The four match indexes, built together as a pure function of the mapper's
 /// `trait_definitions` and `platforms`. Held behind a [`OnceLock`] so they are
@@ -46,14 +50,64 @@ use crate::composite_rules::{CompositeTrait, FileType as RuleFileType, Platform,
 /// analyses all hit the report cache — never pays for them.
 #[derive(Debug)]
 pub(super) struct MatchIndexes {
-    signatures: Vec<content_signature::Requirement>,
+    /// Each trait's content signature, derived on first use (see
+    /// [`CapabilityMapper::signature`]).
+    signatures: Vec<OnceLock<content_signature::Requirement>>,
     pub(super) trait_index: TraitIndex,
     ast_kind_plans:
         parking_lot::RwLock<rustc_hash::FxHashMap<RuleFileType, Arc<evaluate_traits::AstKindPlan>>>,
-    pub(super) string_match_index: StringMatchIndex,
-    pub(super) symbol_match_index: SymbolMatchIndex,
+    /// Every trait's string and symbol classification (exact, substr, regex,
+    /// symbol), for the users that judge the whole rule set (`eval_flags`,
+    /// `doomed_skip`). Built without automata: matching goes through
+    /// [`CapabilityMapper::text_indexes`].
+    pub(super) kinds: TextIndexes,
     pub(super) raw_content_regex_index: RawContentRegexIndex,
 }
+
+/// The string and symbol match indexes, over every trait or over one file
+/// type's (see [`CapabilityMapper::text_indexes`]).
+#[derive(Debug)]
+pub(super) struct TextIndexes {
+    pub(super) string_match_index: StringMatchIndex,
+    pub(super) symbol_match_index: SymbolMatchIndex,
+}
+
+impl TextIndexes {
+    /// Both indexes over the on-platform traits `keep` accepts.
+    fn build(
+        traits: &[TraitDefinition],
+        platforms: &[Platform],
+        keep: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Self {
+        let started = std::time::Instant::now();
+        let (string_match_index, symbol_match_index) = rayon::join(
+            || StringMatchIndex::build_filtered(traits, platforms, keep),
+            || SymbolMatchIndex::build_filtered(traits, platforms, keep),
+        );
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "string and symbol indexes built"
+        );
+        Self {
+            string_match_index,
+            symbol_match_index,
+        }
+    }
+}
+
+/// Where a mapper keeps its [`TextIndexes`]: one over every trait, or one
+/// per file type until a process has met [`MAX_TYPE_TEXT_INDEXES`] types.
+#[derive(Debug, Default)]
+pub(super) struct TextIndexSlots {
+    all: OnceLock<Arc<TextIndexes>>,
+    by_type: parking_lot::RwLock<rustc_hash::FxHashMap<RuleFileType, Arc<TextIndexes>>>,
+}
+
+/// Most file types a mapper indexes one by one before it builds the index
+/// over every trait instead. A one-file run meets one or two types and saves
+/// most of the build; a scan meeting many would hold the patterns rules share
+/// across types once per type (rules average ~5 types each).
+const MAX_TYPE_TEXT_INDEXES: usize = 4;
 
 impl MatchIndexes {
     /// Build all four indexes for `traits` filtered to `platforms`. `[Platform::All]`
@@ -67,30 +121,21 @@ impl MatchIndexes {
             let built = build();
             (built, started.elapsed().as_millis() as u64)
         }
-        use rayon::prelude::*;
         let started = std::time::Instant::now();
-        let (
-            ((raw_content_regex_index, raw_regex_ms), (trait_index, trait_ms)),
-            ((string_match_index, string_ms), (symbol_match_index, symbol_ms)),
-        ) = rayon::join(
-            || {
-                rayon::join(
-                    || timed(|| RawContentRegexIndex::build_filtered(traits, platforms)),
-                    || timed(|| TraitIndex::build_filtered(traits, platforms)),
-                )
-            },
-            || {
-                rayon::join(
-                    || timed(|| StringMatchIndex::build_filtered(traits, platforms)),
-                    || timed(|| SymbolMatchIndex::build_filtered(traits, platforms)),
-                )
-            },
-        );
+        let (((raw_content_regex_index, raw_regex_ms), (trait_index, trait_ms)), (kinds, kinds_ms)) =
+            rayon::join(
+                || {
+                    rayon::join(
+                        || timed(|| RawContentRegexIndex::build_filtered(traits, platforms)),
+                        || timed(|| TraitIndex::build_filtered(traits, platforms)),
+                    )
+                },
+                || timed(|| TextIndexes::build(traits, platforms, &|_| false)),
+            );
         tracing::debug!(
             raw_regex_ms,
             trait_ms,
-            string_ms,
-            symbol_ms,
+            kinds_ms,
             total_ms = started.elapsed().as_millis() as u64,
             "match indexes built"
         );
@@ -98,14 +143,10 @@ impl MatchIndexes {
         // new ones so the next process starts warm.
         super::derivation_memo::persist();
         Self {
-            signatures: traits
-                .par_iter()
-                .map(content_signature::Requirement::of)
-                .collect(),
+            signatures: traits.iter().map(|_| OnceLock::new()).collect(),
             ast_kind_plans: Default::default(),
             trait_index,
-            string_match_index,
-            symbol_match_index,
+            kinds,
             raw_content_regex_index,
         }
     }
@@ -165,6 +206,9 @@ pub struct CapabilityMapper {
     /// Retroactive `unless:` suppression tables, built lazily on first use
     /// and, like `indexes`, shared across per-file mapper clones.
     pub(super) unless_index: Arc<OnceLock<UnlessIndex>>,
+    /// The string and symbol match indexes, built lazily per file type or
+    /// over every trait (see [`Self::text_indexes`]), shared across clones.
+    pub(super) text_indexes: Arc<TextIndexSlots>,
     /// Lowercased `<filename>::` sibling basenames referenced by any loaded
     /// rule's kv paths, computed once on first use. The member-retention
     /// gate reads this to decide which members must keep their flattened
@@ -420,6 +464,64 @@ impl CapabilityMapper {
     /// one discards it — redundant CPU in a narrow window, in exchange for a shape
     /// in which no thread ever waits on another thread's build. `warm_indexes`
     /// collapses that window for callers that know they are about to fan out.
+    /// The string and symbol indexes for evaluating `file_type`: over every
+    /// trait once a fan-out built that ([`Self::warm_indexes`]) or the process
+    /// has indexed [`MAX_TYPE_TEXT_INDEXES`] types, else over just the traits
+    /// that can apply to `file_type`. Either gives every applicable trait the
+    /// same matches and evidence: searches are overlapping and caps are per
+    /// trait, so no pattern shadows another.
+    pub(super) fn text_indexes(&self, file_type: RuleFileType) -> Arc<TextIndexes> {
+        if let Some(all) = self.text_indexes.all.get() {
+            return Arc::clone(all);
+        }
+        {
+            let by_type = self.text_indexes.by_type.read();
+            if let Some(hit) = by_type.get(&file_type) {
+                return Arc::clone(hit);
+            }
+            if by_type.len() >= MAX_TYPE_TEXT_INDEXES {
+                drop(by_type);
+                return self.all_text_indexes();
+            }
+        }
+        // Built before any lock is taken, as in `match_indexes`: it fans out.
+        let traits = &self.trait_definitions;
+        let built = Arc::new(TextIndexes::build(traits, &self.platforms, &|idx| {
+            crate::composite_rules::FileType::rule_applies_to(&traits[idx].r#for, file_type)
+        }));
+        Arc::clone(
+            self.text_indexes
+                .by_type
+                .write()
+                .entry(file_type)
+                .or_insert(built),
+        )
+    }
+
+    /// The string and symbol indexes over every trait.
+    pub(super) fn all_text_indexes(&self) -> Arc<TextIndexes> {
+        if let Some(all) = self.text_indexes.all.get() {
+            return Arc::clone(all);
+        }
+        let built = Arc::new(TextIndexes::build(
+            &self.trait_definitions,
+            &self.platforms,
+            &|_| true,
+        ));
+        let all = Arc::clone(self.text_indexes.all.get_or_init(|| built));
+        // Nothing reads the per-type ones from here on.
+        self.text_indexes.by_type.write().clear();
+        all
+    }
+
+    /// The content signature of trait `idx`, derived on first use: deriving
+    /// one parses the trait's regex, and a run that analyzes one file reads
+    /// only its type's traits, a fraction of the ~100k.
+    fn signature(&self, idx: usize) -> &content_signature::Requirement {
+        self.match_indexes().signatures[idx]
+            .get_or_init(|| content_signature::Requirement::of(&self.trait_definitions[idx]))
+    }
+
     pub(super) fn match_indexes(&self) -> &MatchIndexes {
         // Fast path: already built.
         if let Some(built) = self.indexes.get() {
@@ -447,7 +549,6 @@ impl CapabilityMapper {
     /// one pass over ~100k traits.
     fn eval_flags(&self, proximity_refs: &TraitRefIndex) -> Vec<u16> {
         use crate::composite_rules::{Condition, RawQuery, TextQuery};
-        use rayon::prelude::*;
         let indexes = self.match_indexes();
         self.trait_definitions
             .par_iter()
@@ -482,16 +583,16 @@ impl CapabilityMapper {
                 {
                     bits |= flags::SIMPLE_SUBSTR;
                 }
-                if indexes.string_match_index.is_exact_trait(idx) {
+                if indexes.kinds.string_match_index.is_exact_trait(idx) {
                     bits |= flags::IDX_EXACT;
                 }
-                if indexes.string_match_index.is_substr_trait(idx) {
+                if indexes.kinds.string_match_index.is_substr_trait(idx) {
                     bits |= flags::IDX_SUBSTR;
                 }
-                if indexes.string_match_index.is_regex_trait(idx) {
+                if indexes.kinds.string_match_index.is_regex_trait(idx) {
                     bits |= flags::IDX_REGEX;
                 }
-                if indexes.symbol_match_index.is_symbol_trait(idx) {
+                if indexes.kinds.symbol_match_index.is_symbol_trait(idx) {
                     bits |= flags::IDX_SYMBOL;
                 }
                 match &t.r#if {
@@ -540,15 +641,62 @@ impl CapabilityMapper {
         {
             return;
         }
+        self.warm(None);
+    }
+
+    /// [`Self::warm_for_analysis`] plus what an analysis of `file_type` needs
+    /// first: its string, symbol and raw-content indexes and the composite
+    /// reference gate, all built beside the rest. The rule loader runs this
+    /// while the analysis reads and parses, so the analysis does not build
+    /// them itself once the rules arrive.
+    pub(crate) fn warm_for_file(&self, file_type: RuleFileType) {
+        self.warm(Some(file_type));
+    }
+
+    fn warm(&self, file_type: Option<RuleFileType>) {
         let started = std::time::Instant::now();
         let ((), proximity) = rayon::join(
             || {
                 rayon::join(
                     || {
-                        self.match_indexes();
+                        let indexes = self.match_indexes();
+                        if let Some(file_type) = file_type {
+                            rayon::join(
+                                || indexes.raw_content_regex_index.warm_type(&file_type),
+                                || {
+                                    for dependent_only in [false, true] {
+                                        self.trait_worklist(file_type, dependent_only)
+                                            .par_iter()
+                                            .for_each(|&idx| {
+                                                self.signature(idx);
+                                            });
+                                    }
+                                },
+                            );
+                        }
                     },
                     || {
-                        self.doomed_skip_index();
+                        rayon::join(
+                            || {
+                                self.doomed_skip_index();
+                            },
+                            || {
+                                if let Some(file_type) = file_type {
+                                    rayon::join(
+                                        || {
+                                            self.text_indexes(file_type);
+                                        },
+                                        || {
+                                            self.composite_ref_gate.get_or_init(|| {
+                                                evaluate_composites::CompositeRefGate::build(
+                                                    &self.composite_rules,
+                                                )
+                                            });
+                                        },
+                                    );
+                                }
+                            },
+                        );
                     },
                 );
             },
@@ -589,33 +737,57 @@ impl CapabilityMapper {
     /// each of ~10 passes cost ~0.45 s, serially, in every process that
     /// evaluated a trait.
     fn proximity_ref_index(&self) -> TraitRefIndex {
+        use std::collections::BTreeSet;
         let t0 = std::time::Instant::now();
-        let mut seeds = std::collections::BTreeSet::new();
-        let mut unreached = Vec::new();
-        for rule in &self.composite_rules {
-            let near = rule.near_bytes.is_some() || rule.near_lines.is_some();
-            let mut refs = std::collections::BTreeSet::new();
-            for condition in rule.all.iter().flatten().chain(rule.any.iter().flatten()) {
-                condition.collect_trait_refs(if near { &mut seeds } else { &mut refs });
-            }
-            if !refs.is_empty() {
-                unreached.push((rule.id.as_str(), refs));
+        // Each rule's references, read across the pool: `near:` composites'
+        // seed the index, every other rule's wait to be reached.
+        let composites: Vec<(bool, &str, BTreeSet<String>)> = self
+            .composite_rules
+            .par_iter()
+            .map(|rule| {
+                let mut refs = BTreeSet::new();
+                for condition in rule.all.iter().flatten().chain(rule.any.iter().flatten()) {
+                    condition.collect_trait_refs(&mut refs);
+                }
+                let near = rule.near_bytes.is_some() || rule.near_lines.is_some();
+                (near, rule.id.as_str(), refs)
+            })
+            .filter(|(_, _, refs)| !refs.is_empty())
+            .collect();
+        let atoms: Vec<(&str, BTreeSet<String>)> = self
+            .trait_definitions
+            .par_iter()
+            .filter_map(|atom| {
+                let mut refs = BTreeSet::new();
+                atom.r#if.collect_trait_refs(&mut refs);
+                (!refs.is_empty()).then_some((atom.id.as_str(), refs))
+            })
+            .collect();
+        let mut seeds = BTreeSet::new();
+        let mut unreached = Vec::with_capacity(composites.len() + atoms.len());
+        for (near, id, refs) in composites {
+            if near {
+                seeds.extend(refs);
+            } else {
+                unreached.push((id, refs));
             }
         }
-        for atom in &self.trait_definitions {
-            let mut refs = std::collections::BTreeSet::new();
-            atom.r#if.collect_trait_refs(&mut refs);
-            if !refs.is_empty() {
-                unreached.push((atom.id.as_str(), refs));
-            }
-        }
+        unreached.extend(atoms);
+
         let mut index = TraitRefIndex::build(seeds);
         let mut passes = 0;
         loop {
             passes += 1;
+            // Probed across the pool, then joined in order: a pass reaches
+            // the same rules either way, and the index only grows.
+            let reached: Vec<bool> = unreached
+                .par_iter()
+                .map(|(id, _)| index.possibly_referenced(id))
+                .collect();
             let before = unreached.len();
-            unreached.retain_mut(|(id, refs)| {
-                if !index.possibly_referenced(id) {
+            let mut reached = reached.into_iter();
+            unreached.retain_mut(|(_, refs)| {
+                if reached.next() != Some(true) {
                     return true;
                 }
                 index.extend(std::mem::take(refs));
@@ -941,7 +1113,20 @@ impl CapabilityMapper {
         // The raw-content regex sets are built per file type on first use,
         // which a one-shot scan wants; a caller about to fan out wants each
         // built once, now, rather than raced by every worker that meets it.
-        self.match_indexes().raw_content_regex_index.warm();
+        let indexes = self.match_indexes();
+        rayon::join(
+            || indexes.raw_content_regex_index.warm(),
+            || {
+                (0..self.trait_definitions.len())
+                    .into_par_iter()
+                    .for_each(|idx| {
+                        self.signature(idx);
+                    });
+            },
+        );
+        // One string and symbol index over every trait: a fan-out meets many
+        // file types, and per-type indexes would repeat shared patterns.
+        let _ = self.all_text_indexes();
         // The doomed-skip index and evaluation flags are also lazily built on
         // the first analysis; left out of the warm-up they land inside the
         // first job while that job holds the worker's cleave gate and

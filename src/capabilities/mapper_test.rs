@@ -117,7 +117,7 @@ traits:
     let (_dir, path) = create_test_yaml(yaml);
 
     let full = CapabilityMapper::from_yaml(&path).unwrap();
-    let full_patterns = full.match_indexes().string_match_index.total_patterns;
+    let full_patterns = full.all_text_indexes().string_match_index.total_patterns;
     assert_eq!(full.trait_definitions_count(), 2);
 
     let linux = CapabilityMapper::from_yaml(&path)
@@ -131,14 +131,14 @@ traits:
     // ...but the Windows-only pattern is excluded from the match index, so a Linux
     // scan never pays to match it.
     assert!(
-        linux.match_indexes().string_match_index.total_patterns < full_patterns,
+        linux.all_text_indexes().string_match_index.total_patterns < full_patterns,
         "expected platform filter to drop off-platform patterns: {} !< {}",
-        linux.match_indexes().string_match_index.total_patterns,
+        linux.all_text_indexes().string_match_index.total_patterns,
         full_patterns
     );
     let all = linux.with_platforms(vec![Platform::All]);
     assert_eq!(
-        all.match_indexes().string_match_index.total_patterns,
+        all.all_text_indexes().string_match_index.total_patterns,
         full_patterns
     );
 }

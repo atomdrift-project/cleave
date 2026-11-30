@@ -98,6 +98,11 @@ impl MachOAnalyzer {
             Some(config),
         );
         report.findings.extend(sfx.extraction_findings);
+        if sfx.tool_missing {
+            report
+                .analysis_gaps
+                .record(crate::types::AnalysisGap::ToolMissing);
+        }
         if let Some(child) = sfx.archive_report {
             report.findings.extend(child.findings);
             let parent = path.to_string_lossy();

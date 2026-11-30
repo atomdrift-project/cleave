@@ -592,6 +592,7 @@ const SETUP_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis
 
 /// Open a new connection to `path` with WAL mode and the cache schema.
 fn open_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let started = std::time::Instant::now();
     let conn = Connection::open(path)?;
     // Setup gets a short, bounded wait rather than none: when a process starts,
     // each analysis thread opens a connection at once, and the first one
@@ -600,7 +601,11 @@ fn open_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
     // It must still never inherit rusqlite's five-second default.
     conn.busy_timeout(SETUP_BUSY_TIMEOUT)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // No fsync, ever: this is a cache, rebuilt from the files it describes,
+    // and a database the OS lost writes to is deleted and recreated on first
+    // read (see `is_corruption_error`). With fsync, the WAL checkpoint
+    // every few runs inherit at exit cost ~25 ms, almost all of it flushing.
+    conn.pragma_update(None, "synchronous", "OFF")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS toplevel_report_cache (
             sha256 TEXT NOT NULL,
@@ -627,7 +632,8 @@ fn open_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
     )?;
     // Lookups are optional work and must never park an analysis worker.
     conn.busy_timeout(std::time::Duration::ZERO)?;
-    tracing::debug!(path = %path.display(), "Analysis cache connection opened");
+    tracing::debug!(path = %path.display(), open_ms = started.elapsed().as_millis() as u64,
+        "Analysis cache connection opened");
     Ok(conn)
 }
 
@@ -1022,10 +1028,15 @@ fn options_hash_with(
     // `af=`/`mm=`: `all_files` decides which archive members are analyzed and
     // `max_memory_file_size` which .NET bundle members are skipped, so a
     // report from a run with other values lists different members.
-    // `tools=`: which external extractors this host has (see `external_tools`).
+    // v=33: `tools=` is gone. Which extractors a host has mattered only to
+    // the few files that need one, yet finding out cost every process a
+    // `PATH` search (~40 ms where `PATH` crosses an automounted `/home`). A
+    // file that needed a missing tool now carries `AnalysisGap::ToolMissing`
+    // and is not cached, so every cached report was made with the tools it
+    // needed.
     let zip_passwords = Sha256::digest(options.zip_passwords.join("\0").as_bytes());
     let key = format!(
-        "v=32,cm={},3p={},yara={},yskip={},ybuiltin={},zpw={},upx={},plat={},hp={},sp={},ps={},fv={},af={},mm={},tools={},recovery={}",
+        "v=33,cm={},3p={},yara={},yskip={},ybuiltin={},zpw={},upx={},plat={},hp={},sp={},ps={},fv={},af={},mm={},recovery={}",
         settings.compact_members,
         settings.third_party_yara,
         settings.yara,
@@ -1040,43 +1051,11 @@ fn options_hash_with(
         settings.full_validation,
         options.all_files,
         options.max_memory_file_size,
-        external_tools(),
         filefacts::RECOVERY_FINGERPRINT,
     );
     let hash = Sha256::digest(key.as_bytes());
     // First 16 hex chars is plenty for a small option space
     hex::encode(hash)[..16].to_string()
-}
-
-/// The external extractors on this host's `PATH`, as a cache-key component.
-///
-/// UPX unpacks packed executables, 7-Zip opens NSIS, IExpress, VHD and DMG
-/// images, and innoextract opens Inno Setup installers. Without one, those
-/// payloads are not analyzed and the report says so only in metrics or
-/// extraction notes, so a report from a host without the tool must not be
-/// served on a host with it.
-///
-/// Presence is a `PATH` lookup, not a probe. Probing runs each tool, and the
-/// key is needed before every cache lookup: three probes cost ~150 ms of
-/// every process, cache hits included, for tools a hit never uses. A tool is
-/// still probed where it is used.
-fn external_tools() -> &'static str {
-    static TOOLS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TOOLS.get_or_init(|| {
-        let on_path = |names: &[&str]| {
-            names
-                .iter()
-                .any(|n| crate::tool_resolution::resolve(n).is_some())
-        };
-        let bit = |present: bool| if present { '1' } else { '0' };
-        [
-            bit(on_path(&["upx"])),
-            bit(on_path(&["7zz", "7z", "7za", "7zr"])),
-            bit(on_path(&["innoextract"])),
-        ]
-        .iter()
-        .collect()
-    })
 }
 
 /// Add the detected file type to the analysis key. Detection may depend on a
@@ -1488,12 +1467,13 @@ pub(crate) fn evaluation_incomplete(report: &AnalysisReport) -> bool {
 }
 
 /// The gaps [`evaluation_incomplete`] refuses to cache.
-const INCOMPLETE_GAPS: [crate::types::AnalysisGap; 5] = [
+const INCOMPLETE_GAPS: [crate::types::AnalysisGap; 6] = [
     crate::types::AnalysisGap::EvaluationDeadline,
     crate::types::AnalysisGap::SourceParseIncomplete,
     crate::types::AnalysisGap::NestingLimit,
     crate::types::AnalysisGap::YaraIncomplete,
     crate::types::AnalysisGap::IoFailure,
+    crate::types::AnalysisGap::ToolMissing,
 ];
 
 /// Record on `into` every cache-refusing gap `from` or its files carry.

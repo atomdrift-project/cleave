@@ -45,9 +45,14 @@ pub enum AnalysisGap {
     /// not be written, so that child is missing for this run only: the
     /// report is not cached.
     IoFailure,
+    /// An external extractor the file needed (UPX, 7-Zip, innoextract) is
+    /// not installed, so what it would have unpacked is missing. The report
+    /// is not cached: a host that installs the tool analyzes the file in
+    /// full, and no host pays to look for tools a file never needed.
+    ToolMissing,
 }
 
-const ALL: [AnalysisGap; 14] = [
+const ALL: [AnalysisGap; 15] = [
     AnalysisGap::FlowUnavailable,
     AnalysisGap::FlowSchemaUnsupported,
     AnalysisGap::FlowGraphLimited,
@@ -62,6 +67,7 @@ const ALL: [AnalysisGap; 14] = [
     AnalysisGap::NestingLimit,
     AnalysisGap::YaraIncomplete,
     AnalysisGap::IoFailure,
+    AnalysisGap::ToolMissing,
 ];
 
 impl AnalysisGap {
@@ -83,6 +89,7 @@ impl AnalysisGap {
             Self::NestingLimit => "nesting-limit",
             Self::YaraIncomplete => "yara-incomplete",
             Self::IoFailure => "io-failure",
+            Self::ToolMissing => "tool-missing",
         }
     }
 }

@@ -594,7 +594,7 @@ fn symbol_fallback_atom_gate_matches_full_sweep() {
         .enumerate()
         .map(|(i, p)| make_symbol_regex_trait(&format!("t{i}"), p))
         .collect();
-    let index = SymbolMatchIndex::build_filtered(&traits, &[Platform::All]);
+    let index = SymbolMatchIndex::build_filtered(&traits, &[Platform::All], &|_| true);
     assert_eq!(index.regex_fallback_patterns.len(), patterns.len());
     assert_eq!(
         index.regex_fallback_gated,

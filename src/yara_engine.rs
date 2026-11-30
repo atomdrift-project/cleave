@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 mod sources;
+mod warm;
 
 mod matches;
 
@@ -422,7 +423,8 @@ rule cleave_engine_probe {
                 // The serialized compiler format alone does not capture our
                 // namespace and filetype routing semantics. Invalidate older
                 // caches that used short IDs or unnormalized language labels.
-                bytes.extend_from_slice(b"cleave-yara-routing-canonical-labels-v4");
+                // v5: large buckets are sharded (`shard_large_buckets`).
+                bytes.extend_from_slice(b"cleave-yara-routing-canonical-labels-v5");
                 crate::cache::digest_bytes(&bytes)
             }
             Err(_) => u64::MAX,
@@ -545,7 +547,34 @@ pub(crate) struct YaraEngine {
     /// Used to split scan results: inline matches (keyed here) go to trait evaluation;
     /// all other matches are returned as regular YARA findings.
     compiled_inline_namespaces: Vec<String>,
+    /// Large buckets, held whole as well as sharded (see
+    /// [`sources::shard_large_buckets`]), by bucket.
+    wholes: HashMap<String, Whole>,
+    /// This engine, for the whole-bucket builds it starts on its own threads.
+    /// Unset for an engine nothing shares; it then always scans shards.
+    this: OnceLock<std::sync::Weak<YaraEngine>>,
 }
+
+/// A large bucket and its shards. The shards compile side by side, so a
+/// process that has nothing compiled scans with them at once; but each is
+/// another pass over the file, which a scan of many files pays for in wall
+/// time. So the whole bucket is used whenever it is ready, and a process
+/// scanning the shards often enough builds it (see [`WHOLE_AFTER_SHARD_SCANS`]).
+#[derive(Debug)]
+struct Whole {
+    shards: Vec<String>,
+    /// The whole bucket's compiled file was in the cache at load.
+    cached: bool,
+    /// Scans in this process that used the shards.
+    shard_scans: std::sync::atomic::AtomicUsize,
+}
+
+/// Shard scans after which a process builds the whole bucket in the
+/// background. Each shard-scanned PE costs ~0.13 CPU-s more than one whole
+/// scan; building the whole `pe` bucket costs ~2.3 s. A one-file run, or an
+/// archive with a few PEs, never pays for the build; a bulk scan pays once
+/// and caches it for every later run.
+const WHOLE_AFTER_SHARD_SCANS: usize = 8;
 
 /// Fan `f` out over `items` WITHOUT touching the shared rayon pool: on a
 /// rayon worker it runs inline; elsewhere it uses a few scoped plain threads.
@@ -650,8 +679,10 @@ impl YaraEngine {
             .as_ref()
     }
 
-    /// Compile or deserialize one bucket's rules. Single-bucket work only (no
-    /// inner rayon), so it is safe to call from a rayon worker during a scan.
+    /// Compile or deserialize one bucket's rules. Safe to call from a rayon
+    /// worker during a scan: a compile runs on a plain thread the caller joins
+    /// (on the YARA compile pool), so the caller never runs other jobs while
+    /// it holds the bucket's cell.
     fn build_tier(&self, bucket: &str) -> Option<yara_x::Rules> {
         let TierSource::Lazy {
             cache_dir,
@@ -703,18 +734,54 @@ impl YaraEngine {
         if bucket_sources.is_empty() {
             return None;
         }
-        let mut compiler = yara_x::Compiler::new();
-        let mut compile_errors = 0usize;
-        for (ns, src) in bucket_sources.iter() {
-            compiler.new_namespace(ns);
-            if let Err(e) = compiler.add_source(src.as_bytes()) {
-                compile_errors += 1;
-                YARA_RUNTIME_COMPILE_ERRORS.fetch_add(1, Ordering::Relaxed);
-                tracing::error!("Bucket {bucket}: YARA rule source failed to compile: {e}");
+        let started = std::time::Instant::now();
+        let source_count = bucket_sources.len();
+        let source_bytes: usize = bucket_sources.iter().map(|(_, src)| src.len()).sum();
+        let largest_source_bytes = bucket_sources.iter().map(|(_, src)| src.len()).max();
+        let compile = || {
+            let mut compiler = yara_x::Compiler::new();
+            let mut compile_errors = 0usize;
+            for (ns, src) in bucket_sources.iter() {
+                compiler.new_namespace(ns);
+                if let Err(e) = compiler.add_source(src.as_bytes()) {
+                    compile_errors += 1;
+                    YARA_RUNTIME_COMPILE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!("Bucket {bucket}: YARA rule source failed to compile: {e}");
+                }
             }
-        }
+            (compiler.build(), compile_errors)
+        };
+        // On a plain thread, which the caller joins. The caller is often a
+        // rayon worker inside this bucket's cell, and a worker waiting in
+        // `install` keeps busy with its own pool's other jobs, any of which
+        // can reach this cell again on the same thread and wait on itself.
+        // A join takes no jobs; the compile pool waits on nothing of ours.
+        let (rules, compile_errors) = std::thread::scope(|scope| {
+            let spawned = std::thread::Builder::new()
+                .name("yara-compile".into())
+                .spawn_scoped(scope, || match warm::compile_pool() {
+                    Some(pool) => pool.install(compile),
+                    None => compile(),
+                });
+            match spawned {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(error) => {
+                    tracing::debug!(%error, "no thread for the YARA compile; compiling in line");
+                    compile()
+                }
+            }
+        });
         drop(bucket_sources);
-        let rules = compiler.build();
+        tracing::debug!(
+            bucket = %bucket,
+            sources = source_count,
+            source_bytes,
+            largest_source_bytes,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "compiled YARA bucket from source"
+        );
 
         // A bucket can have source entries that compile successfully without
         // defining any rules. Keep that empty result uncached: there is no
@@ -862,7 +929,7 @@ impl YaraEngine {
         }
 
         (
-            tier_sources,
+            Self::shard_large_buckets(tier_sources),
             rule_contexts,
             inline_namespaces,
             builtin_count,
@@ -969,148 +1036,29 @@ impl YaraEngine {
     /// input, and the test path) loads every populated bucket — bucket-agnostic,
     /// so it does not depend on how rules are routed.
     fn buckets_to_scan(&self, file_type_filter: Option<&[&str]>) -> Vec<String> {
-        match file_type_filter {
-            Some(types) => {
-                let mut buckets: Vec<String> = types
-                    .iter()
-                    .map(|ft| ft.to_ascii_lowercase())
-                    .chain(std::iter::once(FALLBACK_BUCKET.to_string()))
-                    .filter(|b| self.populated_tiers.contains(b))
-                    .collect();
-                buckets.sort();
-                buckets.dedup();
-                buckets
-            }
-            None => self.populated_tiers.iter().cloned().collect(),
-        }
-    }
-
-    /// Eagerly materialize the buckets a scan with `file_type_filter` would use.
-    ///
-    /// This only fills cold `OnceLock`s; already-materialized buckets return
-    /// immediately. Callers use this to overlap cache deserialization with other
-    /// structural analysis before the actual YARA scan reaches the same buckets.
-    /// Build every populated bucket that is still cold, on `threads` plain
-    /// (non-rayon) threads, biggest buckets first. For a long-lived worker
-    /// this is the startup counterpart of lazy bucket loading: the buckets
-    /// get built either way, but here it happens on otherwise idle cores
-    /// while the first jobs are still being fetched, instead of inside the
-    /// first archive that needs them — where the `pe` bucket alone
-    /// (deserialize + wasmtime JIT, ~3 s) held one pool thread and every
-    /// member queued behind it.
-    ///
-    /// Plain threads, not the rayon pool: the pool is the analysis engine's
-    /// and a 77-job fan-out there would sit in front of the first jobs. A
-    /// member that needs a bucket mid-build parks on its `OnceLock` until the
-    /// builder thread finishes — bounded, and the same wait it would have had
-    /// behind a sibling member building it.
-    pub(crate) fn prewarm_all_cold_buckets(&self, threads: usize) {
-        let mut cold: Vec<&str> = self
-            .populated_tiers
-            .iter()
-            .map(String::as_str)
-            .filter(|bucket| {
-                self.tiers
-                    .get(*bucket)
-                    .is_some_and(|cell| cell.get().is_none())
-            })
-            .collect();
-        if cold.is_empty() {
-            return;
-        }
-        // The two giant buckets (`pe` ~21 MB, `elf` ~1.5 MB compiled) go on
-        // one dedicated thread; every other bucket is small (~30 ms) and the
-        // remaining threads sweep them alphabetically, so the buckets a
-        // typical first job needs (`py`, `js`, `json`, `txt`, ...) are ready
-        // within a few hundred ms instead of queueing behind `pe`.
-        const HEAVY: [&str; 2] = ["pe", "elf"];
-        cold.sort_unstable();
-        let (heavy, light): (Vec<&str>, Vec<&str>) = cold.iter().partition(|b| HEAVY.contains(b));
-        let started = std::time::Instant::now();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let threads = threads.clamp(1, cold.len());
-        std::thread::scope(|scope| {
-            // First the process-global scanner one-time init: `yara_x`'s
-            // first `Scanner` calibrates a `quanta` clock (~200 ms of
-            // spinning) — pay it here on the smallest bucket, before the
-            // heavy builds, instead of inside the first member that scans.
-            if let Some(first) = light.first().copied().or_else(|| heavy.first().copied()) {
-                let _ = self.tier_rules(first);
-                let _ = self.scan_bytes(b"prewarm", Some(&[first]));
-            }
-            if !heavy.is_empty() {
-                scope.spawn(|| {
-                    for bucket in &heavy {
-                        let _ = self.tier_rules(bucket);
-                    }
-                });
-            }
-            let light_threads = threads
-                .saturating_sub(usize::from(!heavy.is_empty()))
-                .max(1);
-            for _ in 0..light_threads {
-                scope.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(bucket) = light.get(i) else { break };
-                        let _ = self.tier_rules(bucket);
-                    }
-                });
-            }
+        let wanted: Option<Vec<String>> = file_type_filter.map(|types| {
+            types
+                .iter()
+                .map(|ft| ft.to_ascii_lowercase())
+                .chain(std::iter::once(FALLBACK_BUCKET.to_string()))
+                .collect()
         });
-        tracing::info!(
-            buckets = cold.len(),
-            threads,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "prewarmed all YARA buckets in the background"
-        );
-    }
-
-    pub(crate) fn prewarm_filetypes(&self, file_type_filter: Option<&[&str]>) {
-        let buckets_to_warm: Vec<String> = self
-            .buckets_to_scan(file_type_filter)
-            .into_iter()
-            .filter(|bucket| {
-                self.tiers
-                    .get(bucket)
-                    .is_some_and(|cell| cell.get().is_none())
-            })
-            .collect();
-        if buckets_to_warm.is_empty() {
-            return;
-        }
-
-        let started = std::time::Instant::now();
-        // Build the cold buckets SEQUENTIALLY when called from a rayon worker.
-        //
-        // `tier_rules` materializes a bucket through its `OnceLock::get_or_init`,
-        // which parks contending callers on a futex — OUTSIDE rayon's cooperative
-        // scheduler. A nested `par_iter` here spawns the per-bucket builds as
-        // separate rayon jobs, then blocks the caller in the par_iter join waiting
-        // for them; but archive-member analysis already calls in here from the
-        // pool, so under a cold-start burst every worker ends up parked on a cold
-        // cell or in a join, and the spawned builds have no thread left to run on
-        // — a permanent wedge. Sequential warming has no such jobs: each
-        // `get_or_init` winner builds inline on its own live thread and always
-        // completes, so waiters are guaranteed to be released. Lazy per-filetype
-        // loading is unchanged — only the buckets this scan needs are touched.
-        //
-        // Off the pool (no rayon worker context) the nested fan-out is safe, so a
-        // bulk warm there may still parallelize.
-        if buckets_to_warm.len() == 1 || rayon::current_thread_index().is_some() {
-            for bucket in &buckets_to_warm {
-                let _ = self.tier_rules(bucket);
+        let mut buckets = Vec::new();
+        for key in &self.populated_tiers {
+            // Shards come with their bucket, below.
+            if sources::bucket_base(key) != key || wanted.as_ref().is_some_and(|w| !w.contains(key))
+            {
+                continue;
             }
-        } else {
-            buckets_to_warm.par_iter().for_each(|bucket| {
-                let _ = self.tier_rules(bucket);
-            });
+            match self.wholes.get(key) {
+                Some(whole) if !self.whole_ready(key, whole) => {
+                    buckets.extend(whole.shards.iter().cloned());
+                }
+                _ => buckets.push(key.clone()),
+            }
         }
-        tracing::debug!(
-            buckets = ?buckets_to_warm,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "prewarmed YARA buckets"
-        );
+        buckets.sort();
+        buckets
     }
 
     /// Create a new YARA engine without rules loaded
@@ -1123,7 +1071,56 @@ impl YaraEngine {
             rule_counts: (0, 0),
             rule_contexts: HashMap::new(),
             compiled_inline_namespaces: Vec::new(),
+            wholes: HashMap::new(),
+            this: OnceLock::new(),
         }
+    }
+
+    /// Let this engine start builds on its own threads (see [`Whole`]).
+    pub(crate) fn share(self: &Arc<Self>) {
+        let _ = self.this.set(Arc::downgrade(self));
+    }
+
+    /// The large buckets populated in `populated`, each with its shards and
+    /// whether its whole compiled file is already in `cache_dir`.
+    fn wholes(
+        populated: &std::collections::HashSet<String>,
+        cache_dir: Option<&Path>,
+        bucket_tags: &std::collections::BTreeMap<String, String>,
+    ) -> HashMap<String, Whole> {
+        let mut wholes: HashMap<String, Whole> = HashMap::new();
+        for key in populated {
+            let base = sources::bucket_base(key);
+            if base == key || !populated.contains(base) {
+                continue;
+            }
+            let whole = wholes.entry(base.to_string()).or_insert_with(|| Whole {
+                shards: Vec::new(),
+                cached: cache_dir
+                    .zip(bucket_tags.get(base))
+                    .is_some_and(|(dir, tag)| {
+                        let path = compiled_path(dir, base, tag);
+                        path.exists() || path.with_extension("yrc.zst").exists()
+                    }),
+                shard_scans: std::sync::atomic::AtomicUsize::new(0),
+            });
+            whole.shards.push(key.clone());
+        }
+        for whole in wholes.values_mut() {
+            whole.shards.sort();
+        }
+        wholes
+    }
+
+    /// Whether `bucket`'s whole rules are built or cached, so a scan uses
+    /// them instead of its shards.
+    fn whole_ready(&self, bucket: &str, whole: &Whole) -> bool {
+        whole.cached
+            || self
+                .tiers
+                .get(bucket)
+                .and_then(OnceLock::get)
+                .is_some_and(Option::is_some)
     }
 
     /// Create a new YARA engine for testing (without validation)
@@ -1167,6 +1164,7 @@ impl YaraEngine {
         self.rule_counts = (0, 0);
         self.rule_contexts.clear();
         self.compiled_inline_namespaces.clear();
+        self.wholes.clear();
         YARA_SCANS_DISABLED_AFTER_PANIC.store(false, Ordering::Relaxed);
 
         tracing::info!("Loading YARA rules");
@@ -1207,6 +1205,11 @@ impl YaraEngine {
             self.compiled_inline_namespaces = manifest.inline_namespaces;
             self.tiers = Self::tier_cells(manifest.populated_tiers.iter().map(String::as_str));
             self.populated_tiers = manifest.populated_tiers.into_iter().collect();
+            self.wholes = Self::wholes(
+                &self.populated_tiers,
+                cache_dir.as_deref(),
+                &manifest.bucket_tags,
+            );
             self.source = TierSource::Lazy {
                 cache_dir,
                 bucket_tags: manifest.bucket_tags,
@@ -1275,6 +1278,7 @@ impl YaraEngine {
         // memory instead of re-reading the rule files.
         let sources = OnceLock::new();
         let _ = sources.set(tier_sources.into());
+        self.wholes = Self::wholes(&self.populated_tiers, cache_dir.as_deref(), &bucket_tags);
         self.source = TierSource::Lazy {
             cache_dir,
             bucket_tags,
@@ -1501,6 +1505,7 @@ impl YaraEngine {
         // scans every populated bucket — bucket-agnostic, so it does not depend
         // on how rules are routed.
         let buckets_to_scan = self.buckets_to_scan(file_type_filter);
+        self.note_shard_scans(&buckets_to_scan);
 
         let inline_ns_set: std::collections::HashSet<&str> = self
             .compiled_inline_namespaces

@@ -912,6 +912,14 @@ impl ArchiveAnalyzer {
         if let Err(e) = extraction_result {
             let mut preserved_7z_metadata = false;
             if matches!(file_type, FileType::SevenZ)
+                && crate::analyzers::sfx_detector::sevenzip_cmd().is_none()
+            {
+                // The directory listing below needs 7-Zip.
+                report
+                    .analysis_gaps
+                    .record(crate::types::AnalysisGap::ToolMissing);
+            }
+            if matches!(file_type, FileType::SevenZ)
                 && let Ok(entries) = system_packages::list_7z_entries(data)
                 && !entries.is_empty()
             {

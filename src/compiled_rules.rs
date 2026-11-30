@@ -374,6 +374,7 @@ impl CompiledRules {
         root: &Path,
         select: impl Fn(&[FileType]) -> bool,
     ) -> Result<RuleSet> {
+        let started = std::time::Instant::now();
         let mut file = std::fs::File::open(&self.path)
             .with_context(|| format!("opening {}", self.path.display()))?;
         let mut sections = Vec::new();
@@ -384,13 +385,22 @@ impl CompiledRules {
             };
             sections.push((group, self.section(&mut file, range)?));
         }
+        let read_ms = started.elapsed().as_millis() as u64;
 
-        type Lines<T> = Vec<(usize, PathBuf, T)>;
-        let parsed: Vec<(Lines<TraitDefinition>, Lines<CompositeTrait>)> = sections
+        // Decompress every section, then parse each rule line straight into
+        // its place in load order: the rules are large, and sorting or moving
+        // them after the fact cost more than parsing them.
+        let mut payloads: Vec<(&Group, Vec<u8>)> = sections
             .into_par_iter()
-            .map(|(group, compressed)| -> Result<_> {
-                let mut payload = crate::cache::decode_cached_zstd(&compressed[..])?;
-                let mut lines: Vec<&mut [u8]> = payload.split_mut(|&b| b == b'\n').collect();
+            .map(|(group, compressed)| {
+                crate::cache::decode_cached_zstd(&compressed[..]).map(|payload| (group, payload))
+            })
+            .collect::<std::io::Result<_>>()?;
+        type Lines<'a> = Vec<(usize, &'a mut [u8])>;
+        let split: Vec<(Lines<'_>, Lines<'_>)> = payloads
+            .par_iter_mut()
+            .map(|(group, payload)| -> Result<_> {
+                let mut lines = split_lines(payload);
                 if lines.len() != group.traits + group.composites {
                     bail!(
                         "{}: a section holds {} lines; its header says {} traits and {} composites",
@@ -400,39 +410,50 @@ impl CompiledRules {
                         group.composites
                     );
                 }
-                let (traits, composites) = lines.split_at_mut(group.traits);
-                Ok((parse_lines(traits)?, parse_lines(composites)?))
+                let composites = lines.split_off(group.traits);
+                Ok((numbered(lines)?, numbered(composites)?))
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<_>>()
+            .with_context(|| format!("reading {}", self.path.display()))?;
+        let (trait_parts, composite_parts): (Vec<_>, Vec<_>) = split.into_iter().unzip();
+        let mut trait_lines: Lines<'_> = trait_parts.into_iter().flatten().collect();
+        let mut composite_lines: Lines<'_> = composite_parts.into_iter().flatten().collect();
+        trait_lines.sort_unstable_by_key(|(seq, _)| *seq);
+        composite_lines.sort_unstable_by_key(|(seq, _)| *seq);
+        let order_ms = started.elapsed().as_millis() as u64 - read_ms;
 
-        let mut traits: Lines<TraitDefinition> = Vec::new();
-        let mut composites: Lines<CompositeTrait> = Vec::new();
-        for (t, c) in parsed {
-            traits.extend(t);
-            composites.extend(c);
-        }
-        traits.sort_unstable_by_key(|(seq, _, _)| *seq);
-        composites.sort_unstable_by_key(|(seq, _, _)| *seq);
-        let traits = traits
-            .into_par_iter()
-            .map(|(_, defined_in, mut t)| {
+        let failed = parking_lot::Mutex::new(None);
+        let traits: Vec<TraitDefinition> = parse_in_order(
+            trait_lines,
+            &failed,
+            |t: &mut TraitDefinition, defined_in| {
                 t.defined_in = root.join(defined_in);
                 // Runtime YARA bindings are not serialized; restore them as a
                 // YAML load would.
                 if matches!(t.r#if, Condition::Yara { .. }) {
                     t.set_yara_if_namespace();
                 }
-                t
-            })
-            .collect();
-        let composites = composites
-            .into_par_iter()
-            .map(|(_, defined_in, mut c)| {
+            },
+        );
+        let composites: Vec<CompositeTrait> = parse_in_order(
+            composite_lines,
+            &failed,
+            |c: &mut CompositeTrait, defined_in| {
                 c.defined_in = root.join(defined_in);
                 c.compile_yara();
-                c
-            })
-            .collect();
+            },
+        );
+        if let Some(error) = failed.into_inner() {
+            return Err(error).with_context(|| format!("reading {}", self.path.display()));
+        }
+        tracing::debug!(
+            read_ms,
+            order_ms,
+            parse_ms = started.elapsed().as_millis() as u64 - read_ms - order_ms,
+            traits = traits.len(),
+            composites = composites.len(),
+            "compiled rules decoded"
+        );
         Ok(RuleSet {
             traits,
             composites,
@@ -441,14 +462,66 @@ impl CompiledRules {
     }
 }
 
-fn parse_lines<T: serde::de::DeserializeOwned + Send>(
-    lines: &mut [&mut [u8]],
-) -> Result<Vec<(usize, PathBuf, T)>> {
+/// `payload` split at its newlines, found with `memchr`.
+fn split_lines(payload: &mut [u8]) -> Vec<&mut [u8]> {
+    let mut lines = Vec::new();
+    let mut rest = payload;
+    while let Some(at) = memchr::memchr(b'\n', rest) {
+        let (line, tail) = std::mem::take(&mut rest).split_at_mut(at);
+        lines.push(line);
+        rest = &mut tail[1..];
+    }
+    lines.push(rest);
     lines
-        .iter_mut()
+}
+
+/// `lines`, each with the load-order position it starts with.
+fn numbered(lines: Vec<&mut [u8]>) -> Result<Vec<(usize, &mut [u8])>> {
+    lines
+        .into_iter()
         .map(|line| {
-            simd_json::serde::from_slice::<(usize, PathBuf, T)>(line)
-                .map_err(|e| anyhow::anyhow!("unreadable compiled rule: {e}"))
+            line_seq(line)
+                .map(|seq| (seq, line))
+                .context("a rule line has no position")
+        })
+        .collect()
+}
+
+/// The load-order position a rule line starts with (`[seq, ...`), read
+/// without parsing the rest of the line.
+fn line_seq(line: &[u8]) -> Option<usize> {
+    let digits = line.strip_prefix(b"[")?;
+    let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
+/// Parse `lines`, already in load order, into rules in that order, each
+/// finished by `finish` with its stored `defined_in`. Collecting an indexed
+/// parallel iterator writes each rule straight into its slot. The first
+/// parse error is kept in `failed`, and its rule left as a default.
+fn parse_in_order<T>(
+    lines: Vec<(usize, &mut [u8])>,
+    failed: &parking_lot::Mutex<Option<anyhow::Error>>,
+    finish: impl Fn(&mut T, PathBuf) + Sync,
+) -> Vec<T>
+where
+    T: serde::de::DeserializeOwned + Default + Send,
+{
+    lines
+        .into_par_iter()
+        .map_init(simd_json::Buffers::default, |buffers, (_, line)| {
+            match simd_json::serde::from_slice_with_buffers::<(usize, PathBuf, T)>(line, buffers) {
+                Ok((_, defined_in, mut rule)) => {
+                    finish(&mut rule, defined_in);
+                    rule
+                }
+                Err(error) => {
+                    failed.lock().get_or_insert_with(|| {
+                        anyhow::anyhow!("unreadable compiled rule: {error}")
+                    });
+                    T::default()
+                }
+            }
         })
         .collect()
 }

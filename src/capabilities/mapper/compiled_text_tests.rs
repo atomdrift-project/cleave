@@ -179,7 +179,9 @@ fn compiled_text_prefilter_uses_stored_strings() {
     let bytes = compiled();
     let report = report(&bytes, true);
     let prefilter = build_string_prefilter(
-        &mapper.match_indexes().string_match_index,
+        &mapper
+            .text_indexes(RuleFileType::AppleScript)
+            .string_match_index,
         &RuleFileType::AppleScript,
         &bytes,
         &report,
@@ -197,7 +199,9 @@ fn compiled_text_prefilter_uses_stored_strings() {
     let source_report = self::report(source, false);
     assert!(
         !build_string_prefilter(
-            &mapper.match_indexes().string_match_index,
+            &mapper
+                .text_indexes(RuleFileType::AppleScript)
+                .string_match_index,
             &RuleFileType::AppleScript,
             source,
             &source_report,
@@ -209,7 +213,9 @@ fn compiled_text_prefilter_uses_stored_strings() {
     let source_report = self::report(&source, false);
     assert!(
         build_string_prefilter(
-            &mapper.match_indexes().string_match_index,
+            &mapper
+                .text_indexes(RuleFileType::AppleScript)
+                .string_match_index,
             &RuleFileType::AppleScript,
             &source,
             &source_report,

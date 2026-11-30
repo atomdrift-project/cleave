@@ -12,6 +12,11 @@ use super::*;
 /// is also the everyday shape of an interrupted download. It reports archive
 /// readability, not intent, so it is a state of the analysis, not a finding.
 pub(super) fn drain_extraction_notes(report: &mut AnalysisReport, guard: &ExtractionGuard) {
+    if guard.tool_missing() {
+        report
+            .analysis_gaps
+            .record(crate::types::AnalysisGap::ToolMissing);
+    }
     let notes = guard.take_extraction_notes();
     if notes.is_empty() {
         return;
@@ -211,6 +216,31 @@ pub(super) fn is_system_package(archive_type: FileType, contents: &[ArchiveEntry
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An archive that needed a missing extractor says so, and carries the
+    /// gap that keeps its report out of the cache.
+    #[test]
+    fn a_missing_extractor_is_a_note_and_a_gap() {
+        let guard = ExtractionGuard::new();
+        let mut report = AnalysisReport::new(crate::types::TargetInfo::default());
+        drain_extraction_notes(&mut report, &guard);
+        assert!(report.analysis_gaps.is_empty());
+        guard.note_tool_missing("7-Zip");
+        drain_extraction_notes(&mut report, &guard);
+        assert!(
+            report
+                .analysis_gaps
+                .contains(crate::types::AnalysisGap::ToolMissing)
+        );
+        assert!(
+            report
+                .metadata
+                .errors
+                .iter()
+                .any(|e| e.contains("7-Zip is not installed"))
+        );
+        assert!(crate::analysis_cache::evaluation_incomplete(&report));
+    }
 
     fn entries(paths: &[&str]) -> Vec<ArchiveEntry> {
         paths

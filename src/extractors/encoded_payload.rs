@@ -395,6 +395,11 @@ pub(crate) fn xor_encoded_pe(fileid: &filefacts::FileId, data: &[u8]) -> Option<
 const MAX_GGUF_TEMPLATE: u64 = 1 << 20;
 /// Chat templates analyzed per model.
 const MAX_GGUF_TEMPLATES: usize = 8;
+/// Bytes of one other metadata string analyzed, enough for a payload
+/// base64-encoded into a description field.
+const MAX_GGUF_METADATA: u64 = 16 << 20;
+/// Other metadata strings analyzed per model.
+const MAX_GGUF_METADATA_STRINGS: usize = 8;
 
 /// A GGUF model's chat templates and the bytes past its last tensor, at the
 /// offsets filefacts recorded. Each is analyzed as a file of its own, so a
@@ -425,6 +430,40 @@ pub(crate) fn gguf_layers(
         })
         .map(|(offset, bytes)| gguf_layer(bytes, "gguf-chat-template", offset, GGUF_TEMPLATE_NAME))
         .collect();
+    // Long strings in fields no runtime reads, such as a description, can
+    // carry a script or an encoded executable for a template to extract.
+    layers.extend(
+        values
+            .get("gguf.metadata_strings")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(MAX_GGUF_METADATA_STRINGS)
+            .filter_map(|s| {
+                let (offset, bytes) = slice(
+                    s["offset"].as_u64()?,
+                    s["length"].as_u64()?.min(MAX_GGUF_METADATA),
+                )?;
+                let name = gguf_metadata_name(s["key"].as_str()?);
+                Some((offset, bytes, name))
+            })
+            .flat_map(|(offset, bytes, name)| {
+                // An executable base64- or XOR-encoded whole into the field is
+                // one run no string pass splits out; recover it as images are.
+                let images = unpack::media_pe::base64_pes(bytes)
+                    .into_iter()
+                    .map(|image| (image, "media-base64-pe"))
+                    .chain(
+                        unpack::media_pe::xor_pes(bytes)
+                            .into_iter()
+                            .map(|image| (image, "media-xor-pe")),
+                    )
+                    .map(move |(image, encoding)| {
+                        unpacked(image.data, encoding, FileType::Pe, offset + image.offset)
+                    });
+                std::iter::once(gguf_layer(bytes, "gguf-metadata", offset, &name)).chain(images)
+            }),
+    );
     // Zero padding after the last tensor is a writer's alignment, not data.
     if parsed
         .metrics()
@@ -461,6 +500,22 @@ pub(crate) fn gguf_header<'a>(
 /// The name Hugging Face repositories give a chat template on disk. A
 /// template is plain text, which content alone does not type.
 pub(crate) const GGUF_TEMPLATE_NAME: &str = "chat_template.jinja";
+
+/// The name ending a metadata string's layer is analyzed under: text, and
+/// recognizably a model's metadata to rules that read the name.
+pub(crate) const GGUF_METADATA_SUFFIX: &str = "gguf-metadata.txt";
+
+/// The name a metadata string's layer is typed under: its key, kept to a
+/// filename's safe characters, as text. A binary value still types by its
+/// magic; prose or base64 would otherwise stay unidentified and unanalyzed.
+pub(crate) fn gguf_metadata_name(key: &str) -> String {
+    let stem: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    format!("{}.txt", stem.trim_start_matches('.'))
+}
 
 /// One model layer, typed as a file called `file_name` would be.
 fn gguf_layer(bytes: &[u8], encoding: &str, offset: usize, file_name: &str) -> ExtractedPayload {

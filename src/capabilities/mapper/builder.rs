@@ -54,6 +54,7 @@ impl super::CapabilityMapper {
             composite_rules: Vec::new(),
             indexes: std::sync::Arc::new(std::sync::OnceLock::new()),
             unless_index: std::sync::Arc::new(std::sync::OnceLock::new()),
+            text_indexes: std::sync::Arc::default(),
             composite_id_index: std::sync::Arc::new(std::sync::OnceLock::new()),
             kv_sibling_basenames: std::sync::Arc::default(),
             trait_ref_index: std::sync::Arc::default(),
@@ -133,6 +134,7 @@ impl super::CapabilityMapper {
         // These lists and their match indexes were filtered for the old
         // platforms. Other clones still own their original selections.
         self.indexes = Default::default();
+        self.text_indexes = Default::default();
         self.trait_worklists = Default::default();
         self.composite_worklists = Default::default();
         if self.platforms.contains(&Platform::All) {

@@ -10,56 +10,83 @@
 //! dominated cold-start for single-sample scans. With the memo warm the same
 //! work is a hash lookup.
 //!
-//! It also keeps the literals each tree-sitter query requires
-//! ([`ast_literals`]), so a later process can rule a query out for a file
-//! without compiling it.
+//! It also keeps what tree-sitter queries need ([`with_ast_literals`],
+//! [`with_ast_analysis`]), so a later process can rule a query out for a file
+//! without compiling it, and compile one without re-analyzing it.
+//!
+//! The two halves live in separate files, each read on first use: the index
+//! builds need only the regex half, and a file type with no tree-sitter
+//! queries never needs the other. Both are bincode, which reads several times
+//! faster than the JSON they replaced (one 17.5 MB file, ~36 ms of every run).
 //!
 //! Invalidation: an *algorithm* change to any derivation function must bump
-//! the version in [`FILE_NAME`]; stale files are simply abandoned. Corrupt or
-//! unreadable files degrade to an empty memo (everything recomputes, correctness
-//! unaffected). Writes are atomic (tempfile + rename); concurrent processes
-//! last-writer-wins over equivalent content.
+//! the version in that half's file name; stale files are simply abandoned.
+//! Corrupt or unreadable files degrade to an empty memo (everything
+//! recomputes, correctness unaffected). Writes are atomic (tempfile + rename);
+//! concurrent processes last-writer-wins over equivalent content.
 
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-// v2: mandatory_atom_set landed (any-of alternation atoms, CI runs,
-// anchored prefix composition, engine-mirrored parse mode). The v1 files
-// on disk hold atom_set entries computed by in-development revisions of
-// that algorithm; abandoning them recomputes everything once (~2.3 s).
-// v3: prefix literals stop at the last whole UTF-8 character; v2 files hold
-// U+FFFD-substituted prefixes for patterns whose common prefix split one.
-const FILE_NAME: &str = "regex-derivations-v3.json";
+// The regex half's history: v2 landed mandatory_atom_set (any-of alternation
+// atoms, CI runs, anchored prefix composition, engine-mirrored parse mode);
+// v3 stopped prefix literals at the last whole UTF-8 character; v4 is v3's
+// content as bincode, split from the tree-sitter half.
+const REGEX_FILE: &str = "regex-derivations-v4.bin";
+const AST_FILE: &str = "ast-derivations-v1.bin";
+/// The single JSON file both halves were read from before the split. Read
+/// once to migrate, then removed.
+const LEGACY_FILE: &str = "regex-derivations-v3.json";
+
+/// Largest memo file read back. The cache directory is writable by other
+/// processes, so a planted length prefix must not allocate without bound.
+const MAX_FILE_BYTES: usize = 512 << 20;
 
 type AtomSet = Arc<[(String, bool)]>;
 
+/// The regex half.
 #[derive(Default, Serialize, Deserialize)]
-struct MemoData {
+struct RegexData {
     /// pattern -> guaranteed match prefix (>= 3 chars), or None if inextractable.
     prefix: FxHashMap<String, Option<String>>,
     /// pattern -> longest mandatory UTF-8 literal atom, or None if inextractable.
     atom: FxHashMap<String, Option<String>>,
     /// pattern -> mandatory any-of atom set (atom, case_insensitive), or None.
-    /// Additive field: files written before it deserialize with an empty map
-    /// and recompute lazily.
-    #[serde(default)]
     atom_set: FxHashMap<String, Option<AtomSet>>,
+}
+
+/// The tree-sitter half.
+#[derive(Default, Serialize, Deserialize)]
+struct AstData {
     /// tree-sitter query text -> per pattern, the any-of literal sets every
     /// match contains (`ast_gate::RequiredLiterals`). A pure function of the
     /// query text: capture quantifiers come from the pattern's own structure,
     /// not the grammar. Only queries that compiled are recorded; a query that
-    /// did not is always compiled again. Additive, like `atom_set`.
-    #[serde(default)]
+    /// did not is always compiled again.
     ast_literals: FxHashMap<String, AstLiterals>,
     /// [`ast_analysis_key`] -> the pattern analysis tree-sitter computed when
     /// it compiled that query (`tree_sitter::Query::analysis`), which is most
     /// of what compiling it costs. Depends on the grammar as well as the
     /// query text, so unlike the rest of the memo it is keyed by both.
-    /// Hex, which a JSON reader takes several times faster than an array of
-    /// byte values. Additive, like `atom_set`.
+    ast_analysis: FxHashMap<String, Vec<u8>>,
+}
+
+/// The legacy JSON file's layout, both halves in one.
+#[derive(Default, Deserialize)]
+struct LegacyData {
+    #[serde(default)]
+    prefix: FxHashMap<String, Option<String>>,
+    #[serde(default)]
+    atom: FxHashMap<String, Option<String>>,
+    #[serde(default)]
+    atom_set: FxHashMap<String, Option<AtomSet>>,
+    #[serde(default)]
+    ast_literals: FxHashMap<String, AstLiterals>,
+    /// Hex in the JSON form.
     #[serde(default)]
     ast_analysis: FxHashMap<String, String>,
 }
@@ -67,60 +94,120 @@ struct MemoData {
 /// The stored form of `ast_gate::RequiredLiterals`.
 pub(crate) type AstLiterals = Vec<Vec<Vec<(Vec<u8>, bool)>>>;
 
-/// The memo: what was loaded from disk, which never changes afterwards and so
+/// One half: what was loaded from disk, which never changes afterwards and so
 /// is read without a lock, and what this process derived since, behind one.
 /// The index builds read it from every pool thread at once; a shared lock on
 /// the loaded entries measured ~5% of a small-archive run as reader contention.
-struct Memo {
-    loaded: MemoData,
-    added: RwLock<MemoData>,
+struct Memo<T> {
+    loaded: T,
+    added: RwLock<T>,
     dirty: AtomicBool,
 }
 
-static MEMO: OnceLock<Memo> = OnceLock::new();
+impl<T: Default> Memo<T> {
+    fn new(loaded: Option<T>, migrated: bool) -> Self {
+        Self {
+            loaded: loaded.unwrap_or_default(),
+            added: RwLock::new(T::default()),
+            // Migrated entries are owed to the new file.
+            dirty: AtomicBool::new(migrated),
+        }
+    }
+}
 
-fn memo() -> &'static Memo {
-    MEMO.get_or_init(|| Memo {
-        loaded: load().unwrap_or_default(),
-        added: RwLock::new(MemoData::default()),
-        dirty: AtomicBool::new(false),
+static REGEX: OnceLock<Memo<RegexData>> = OnceLock::new();
+static AST: OnceLock<Memo<AstData>> = OnceLock::new();
+static LEGACY: OnceLock<Option<LegacyData>> = OnceLock::new();
+
+fn regex_memo() -> &'static Memo<RegexData> {
+    REGEX.get_or_init(|| match load::<RegexData>(REGEX_FILE) {
+        Some(data) => Memo::new(Some(data), false),
+        None => {
+            let migrated = legacy().map(|old| RegexData {
+                prefix: old.prefix.clone(),
+                atom: old.atom.clone(),
+                atom_set: old.atom_set.clone(),
+            });
+            let had = migrated.is_some();
+            Memo::new(migrated, had)
+        }
     })
 }
 
-fn memo_path() -> Option<std::path::PathBuf> {
+fn ast_memo() -> &'static Memo<AstData> {
+    AST.get_or_init(|| match load::<AstData>(AST_FILE) {
+        Some(data) => Memo::new(Some(data), false),
+        None => {
+            let migrated = legacy().map(|old| AstData {
+                ast_literals: old.ast_literals.clone(),
+                ast_analysis: old
+                    .ast_analysis
+                    .iter()
+                    .filter_map(|(key, hex)| Some((key.clone(), hex::decode(hex).ok()?)))
+                    .collect(),
+            });
+            let had = migrated.is_some();
+            Memo::new(migrated, had)
+        }
+    })
+}
+
+/// Load both halves now, ahead of their first use.
+pub(crate) fn preload() {
+    rayon::join(
+        || {
+            regex_memo();
+        },
+        || {
+            ast_memo();
+        },
+    );
+}
+
+fn memo_path(name: &str) -> Option<std::path::PathBuf> {
     if crate::cache::skip_mapper_cache() {
         return None;
     }
-    crate::cache::cache_dir().ok().map(|d| d.join(FILE_NAME))
+    crate::cache::cache_dir().ok().map(|d| d.join(name))
 }
 
-fn load() -> Option<MemoData> {
-    let mut bytes = std::fs::read(memo_path()?).ok()?;
-    match simd_json::from_slice::<MemoData>(&mut bytes) {
-        Ok(data) => {
-            tracing::debug!(
-                prefixes = data.prefix.len(),
-                atoms = data.atom.len(),
-                "loaded regex derivation memo"
-            );
+fn bincode_config() -> impl bincode::config::Config {
+    bincode::config::standard().with_limit::<MAX_FILE_BYTES>()
+}
+
+fn load<T: DeserializeOwned>(name: &str) -> Option<T> {
+    let bytes = std::fs::read(memo_path(name)?).ok()?;
+    match bincode::serde::decode_from_slice::<T, _>(&bytes, bincode_config()) {
+        Ok((data, _)) => {
+            tracing::debug!(file = name, bytes = bytes.len(), "loaded derivation memo");
             Some(data)
         }
         Err(e) => {
-            tracing::debug!(error = %e, "regex derivation memo unreadable; recomputing");
+            tracing::debug!(file = name, error = %e, "derivation memo unreadable; recomputing");
             None
         }
     }
+}
+
+/// The pre-split JSON memo, read at most once per process.
+fn legacy() -> Option<&'static LegacyData> {
+    LEGACY
+        .get_or_init(|| {
+            let mut bytes = std::fs::read(memo_path(LEGACY_FILE)?).ok()?;
+            simd_json::from_slice::<LegacyData>(&mut bytes).ok()
+        })
+        .as_ref()
 }
 
 /// The memoized value of `pattern` in `field`, computing and recording it with
 /// `compute` on a miss.
 fn memoized<T: Clone>(
     pattern: &str,
-    field: fn(&MemoData) -> &FxHashMap<String, T>,
-    field_mut: fn(&mut MemoData) -> &mut FxHashMap<String, T>,
+    field: fn(&RegexData) -> &FxHashMap<String, T>,
+    field_mut: fn(&mut RegexData) -> &mut FxHashMap<String, T>,
     compute: impl FnOnce() -> T,
 ) -> T {
-    let memo = memo();
+    let memo = regex_memo();
     if let Some(hit) = field(&memo.loaded).get(pattern) {
         return hit.clone();
     }
@@ -200,7 +287,7 @@ pub(crate) fn with_mandatory_atom_set<R>(
 /// Run `f` over the literals `query` requires, if a process that compiled it
 /// recorded them.
 pub(crate) fn with_ast_literals<R>(query: &str, f: impl FnOnce(&AstLiterals) -> R) -> Option<R> {
-    let memo = memo();
+    let memo = ast_memo();
     if let Some(hit) = memo.loaded.ast_literals.get(query) {
         return Some(f(hit));
     }
@@ -209,7 +296,7 @@ pub(crate) fn with_ast_literals<R>(query: &str, f: impl FnOnce(&AstLiterals) -> 
 
 /// Record the literals `query` requires, derived from its compiled form.
 pub(crate) fn record_ast_literals(query: &str, literals: AstLiterals) {
-    let memo = memo();
+    let memo = ast_memo();
     if memo.loaded.ast_literals.contains_key(query)
         || memo.added.read().ast_literals.contains_key(query)
     {
@@ -241,75 +328,192 @@ pub(crate) fn with_ast_analysis(
     query: &str,
     compile: impl FnOnce(&[u8]) -> Option<tree_sitter::Query>,
 ) -> Option<tree_sitter::Query> {
-    let memo = memo();
+    let memo = ast_memo();
     let key = ast_analysis_key(grammar, query);
+    if let Some(analysis) = memo.loaded.ast_analysis.get(&key) {
+        return compile(analysis);
+    }
     // Cloned out so the compile does not run under the lock.
-    let recorded = match memo.loaded.ast_analysis.get(&key) {
-        Some(analysis) => Some(analysis.clone()),
-        None => memo.added.read().ast_analysis.get(&key).cloned(),
-    };
+    let recorded = memo.added.read().ast_analysis.get(&key).cloned();
     if let Some(analysis) = recorded {
-        // An entry that is not hex decodes to nothing, and tree-sitter
-        // analyzes a query handed an analysis that does not fit it.
-        return compile(&hex::decode(analysis).unwrap_or_default());
+        // tree-sitter analyzes a query handed an analysis that does not fit it.
+        return compile(&analysis);
     }
     let compiled = compile(&[])?;
     memo.added
         .write()
         .ast_analysis
-        .insert(key, hex::encode(compiled.analysis()));
+        .insert(key, compiled.analysis().to_vec());
     memo.dirty.store(true, Ordering::Relaxed);
     Some(compiled)
 }
 
-/// Flush the memo to disk if any entry was added since load. Called after the
-/// match indexes finish building, and after each top-level analysis, which is
-/// when tree-sitter queries first compile.
-pub(crate) fn persist() {
-    let memo = memo();
-    if !memo.dirty.swap(false, Ordering::Relaxed) {
-        return;
+/// A map serialized as the union of what was loaded and what was added since,
+/// without cloning the loaded one: entries are only ever added, so a key in
+/// both carries the same value. bincode needs the length up front.
+struct Merged<'a, T>(&'a FxHashMap<String, T>, &'a FxHashMap<String, T>);
+
+impl<T: Serialize> Serialize for Merged<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let extra: Vec<_> = self
+            .1
+            .iter()
+            .filter(|(k, _)| !self.0.contains_key(*k))
+            .collect();
+        let mut map = s.serialize_map(Some(self.0.len() + extra.len()))?;
+        for (k, v) in self.0.iter().chain(extra) {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
     }
-    let Some(path) = memo_path() else { return };
-    let bytes = {
-        let added = memo.added.read();
-        // Serialize the union without cloning the loaded maps: entries are
-        // only ever added, so a key in both carries the same value.
+}
+
+/// Write `bytes` to the memo file `name`, atomically. False when it failed.
+fn write_file(name: &str, bytes: &[u8]) -> bool {
+    let Some(path) = memo_path(name) else {
+        return true;
+    };
+    // pid-suffixed so two cold processes never interleave writes into one tmp.
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let written = std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok();
+    if written {
+        tracing::debug!(
+            file = name,
+            bytes = bytes.len(),
+            "persisted derivation memo"
+        );
+    }
+    written
+}
+
+/// Flush each half to disk if an entry was added since it was loaded. Called
+/// after the match indexes finish building, and after each top-level
+/// analysis, which is when tree-sitter queries first compile.
+pub(crate) fn persist() {
+    if let Some(memo) = REGEX.get()
+        && memo.dirty.swap(false, Ordering::Relaxed)
+    {
         #[derive(Serialize)]
         struct Union<'a> {
             prefix: Merged<'a, Option<String>>,
             atom: Merged<'a, Option<String>>,
             atom_set: Merged<'a, Option<AtomSet>>,
+        }
+        // Serialized under the lock; written without it.
+        let encoded = {
+            let added = memo.added.read();
+            bincode::serde::encode_to_vec(
+                &Union {
+                    prefix: Merged(&memo.loaded.prefix, &added.prefix),
+                    atom: Merged(&memo.loaded.atom, &added.atom),
+                    atom_set: Merged(&memo.loaded.atom_set, &added.atom_set),
+                },
+                bincode_config(),
+            )
+        };
+        let written = encoded.is_ok_and(|bytes| write_file(REGEX_FILE, &bytes));
+        if !written {
+            // Keep the entries owed to disk for the next flush.
+            memo.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+    if let Some(memo) = AST.get()
+        && memo.dirty.swap(false, Ordering::Relaxed)
+    {
+        #[derive(Serialize)]
+        struct Union<'a> {
             ast_literals: Merged<'a, AstLiterals>,
-            ast_analysis: Merged<'a, String>,
+            ast_analysis: Merged<'a, Vec<u8>>,
         }
-        struct Merged<'a, T>(&'a FxHashMap<String, T>, &'a FxHashMap<String, T>);
-        impl<T: Serialize> Serialize for Merged<'_, T> {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                s.collect_map(
-                    self.0
-                        .iter()
-                        .chain(self.1.iter().filter(|(k, _)| !self.0.contains_key(*k))),
-                )
-            }
+        let encoded = {
+            let added = memo.added.read();
+            bincode::serde::encode_to_vec(
+                &Union {
+                    ast_literals: Merged(&memo.loaded.ast_literals, &added.ast_literals),
+                    ast_analysis: Merged(&memo.loaded.ast_analysis, &added.ast_analysis),
+                },
+                bincode_config(),
+            )
+        };
+        let written = encoded.is_ok_and(|bytes| write_file(AST_FILE, &bytes));
+        if !written {
+            memo.dirty.store(true, Ordering::Relaxed);
         }
-        serde_json::to_vec(&Union {
-            prefix: Merged(&memo.loaded.prefix, &added.prefix),
-            atom: Merged(&memo.loaded.atom, &added.atom),
-            atom_set: Merged(&memo.loaded.atom_set, &added.atom_set),
-            ast_literals: Merged(&memo.loaded.ast_literals, &added.ast_literals),
-            ast_analysis: Merged(&memo.loaded.ast_analysis, &added.ast_analysis),
-        })
-    };
-    // pid-suffixed so two cold processes never interleave writes into one tmp.
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    match bytes {
-        Ok(bytes)
-            if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() =>
-        {
-            tracing::debug!(bytes = bytes.len(), "persisted regex derivation memo");
+    }
+    // Once both halves have their own files, the JSON they came from is spent.
+    if LEGACY.get().is_some_and(Option::is_some)
+        && memo_path(REGEX_FILE).is_some_and(|p| p.is_file())
+        && memo_path(AST_FILE).is_some_and(|p| p.is_file())
+        && let Some(legacy) = memo_path(LEGACY_FILE)
+    {
+        let _ = std::fs::remove_file(legacy);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map<T>(entries: impl IntoIterator<Item = (&'static str, T)>) -> FxHashMap<String, T> {
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect()
+    }
+
+    /// What `persist` writes reads back as the union of what was loaded and
+    /// what was added, each key once.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn persisted_union_reads_back() {
+        let loaded = RegexData {
+            prefix: map([("a+", Some("aaa".to_owned())), ("b", None)]),
+            atom: map([("x", Some("xyz".to_owned()))]),
+            atom_set: map([("c|d", Some(Arc::from(vec![("c".to_owned(), false)])))]),
+        };
+        let added = RegexData {
+            prefix: map([("b", None), ("new", Some("new".to_owned()))]),
+            atom: FxHashMap::default(),
+            atom_set: map([("e", None)]),
+        };
+        #[derive(Serialize)]
+        struct Union<'a> {
+            prefix: Merged<'a, Option<String>>,
+            atom: Merged<'a, Option<String>>,
+            atom_set: Merged<'a, Option<AtomSet>>,
         }
-        // Keep the entries owed to disk for the next flush.
-        _ => memo.dirty.store(true, Ordering::Relaxed),
+        let bytes = bincode::serde::encode_to_vec(
+            &Union {
+                prefix: Merged(&loaded.prefix, &added.prefix),
+                atom: Merged(&loaded.atom, &added.atom),
+                atom_set: Merged(&loaded.atom_set, &added.atom_set),
+            },
+            bincode_config(),
+        )
+        .unwrap_or_default();
+        let (back, _) = bincode::serde::decode_from_slice::<RegexData, _>(&bytes, bincode_config())
+            .expect("persisted memo reads back");
+        assert_eq!(back.prefix.len(), 3);
+        assert_eq!(back.prefix.get("new"), Some(&Some("new".to_owned())));
+        assert_eq!(back.prefix.get("b"), Some(&None));
+        assert_eq!(back.atom.get("x"), Some(&Some("xyz".to_owned())));
+        assert_eq!(back.atom_set.len(), 2);
+        assert_eq!(
+            back.atom_set
+                .get("c|d")
+                .and_then(|s| s.as_deref().map(<[_]>::to_vec)),
+            Some(vec![("c".to_owned(), false)])
+        );
+    }
+
+    /// A planted length prefix fails to decode instead of allocating it.
+    #[test]
+    fn oversized_length_prefix_is_refused() {
+        let mut bytes = vec![0xFD];
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(
+            bincode::serde::decode_from_slice::<RegexData, _>(&bytes, bincode_config()).is_err()
+        );
     }
 }

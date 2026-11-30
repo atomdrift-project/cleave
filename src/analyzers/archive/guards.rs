@@ -133,6 +133,9 @@ pub(crate) struct ExtractionGuard {
     extraction_notes: Mutex<Vec<String>>,
     /// Count of notes beyond [`MAX_EXTRACTION_NOTES`], summarized on drain.
     dropped_notes: AtomicUsize,
+    /// An external extractor this archive needed is not installed (see
+    /// [`ExtractionGuard::note_tool_missing`]).
+    tool_missing: std::sync::atomic::AtomicBool,
     /// Per-request cancellation flag from the caller. When set, extraction
     /// stops at the next entry boundary via `check_file_count()`.
     cancellation: Option<Arc<AtomicBool>>,
@@ -167,6 +170,7 @@ impl ExtractionGuard {
             member_metadata: Mutex::new(Vec::new()),
             extraction_notes: Mutex::new(Vec::new()),
             dropped_notes: AtomicUsize::new(0),
+            tool_missing: std::sync::atomic::AtomicBool::new(false),
             cancellation: flag,
             claimed_paths: Mutex::new(std::collections::HashSet::new()),
         }
@@ -205,6 +209,21 @@ impl ExtractionGuard {
     /// Record a non-fatal extraction problem — a member skipped, a stream that
     /// ended early. The caller has already recovered; this only makes the gap
     /// visible in `report.metadata.errors`.
+    /// Record that `tool`, an external extractor this archive needs, is not
+    /// installed: a note for the report, and `AnalysisGap::ToolMissing` once
+    /// the notes are drained, which keeps the report out of the cache.
+    pub(crate) fn note_tool_missing(&self, tool: &str) {
+        self.tool_missing.store(true, Ordering::Relaxed);
+        self.add_extraction_note(format!(
+            "{tool} is not installed; contents it extracts were not analyzed"
+        ));
+    }
+
+    /// Whether [`Self::note_tool_missing`] was called.
+    pub(crate) fn tool_missing(&self) -> bool {
+        self.tool_missing.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn add_extraction_note(&self, note: String) {
         let mut notes = self
             .extraction_notes

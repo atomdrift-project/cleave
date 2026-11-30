@@ -525,6 +525,11 @@ impl ElfAnalyzer {
         // unpacked image was not analyzed.
         if !self.engine.upx() || !UPXDecompressor::is_available() {
             crate::upx::record_tool_missing(&mut report);
+            if self.engine.upx() {
+                report
+                    .analysis_gaps
+                    .record(crate::types::AnalysisGap::ToolMissing);
+            }
             return report;
         }
 

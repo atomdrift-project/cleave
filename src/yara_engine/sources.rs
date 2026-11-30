@@ -4,7 +4,120 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// Bucket source above which a bucket is split into shards, and roughly the
+/// source each shard gets. A bucket compiles on one thread (yara-x parses and
+/// compiles a ruleset serially), and the `pe` bucket's ~19 MB made a first PE
+/// scan ~3.5 s; shards compile side by side. Each shard is also another scan
+/// of the file, so smaller is not free. Swept on 12 cores (first PE run /
+/// warm CPU on an 8.5 MB PE): unsharded 3.5 s / 3.20 s, 8 MB 1.40 / 3.35,
+/// 4 MB 1.07 / 3.44, 2 MB 0.85 / 3.70, 1 MB 1.02 / 3.94; RSS and warm wall
+/// unchanged. 2 MB has the best wall, which this project puts ahead of CPU.
+/// Independent of the host, so a cache's shard files stay the same.
+const SHARD_BYTES: usize = 2 << 20;
+/// Most shards one bucket is split into.
+const MAX_SHARDS: usize = 16;
+
+/// A stable 64-bit FNV-1a over `parts`: shard assignment must not change
+/// between runs or hosts, or every run would recompile every shard.
+fn stable_hash(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.bytes().chain(std::iter::once(0)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// The bucket a shard key belongs to: `pe#3` → `pe`.
+pub(super) fn bucket_base(key: &str) -> &str {
+    key.split_once('#').map_or(key, |(base, _)| base)
+}
+
 impl YaraEngine {
+    /// Split every bucket with more than [`SHARD_BYTES`] of source into
+    /// `bucket#0`..`bucket#k` as well, each compiled, cached and scanned as a
+    /// bucket of its own; a scan of the bucket scans all of them until the
+    /// whole bucket is built (see `Whole` and `buckets_to_scan`). Each public rule goes to the shard its namespace
+    /// and name hash to, carrying its source's header (imports) and every
+    /// private or global rule, exactly as bucket routing already splits one
+    /// file across buckets: public rules never reference each other. Stable
+    /// assignment also means a rule update recompiles only the shards whose
+    /// rules it changed.
+    pub(super) fn shard_large_buckets(
+        tiers: HashMap<String, Vec<(String, String)>>,
+    ) -> HashMap<String, Vec<(String, String)>> {
+        let Some(rule_re) = rule_start_re() else {
+            return tiers;
+        };
+        let mut out = HashMap::with_capacity(tiers.len());
+        for (bucket, sources) in tiers {
+            let bytes: usize = sources.iter().map(|(_, src)| src.len()).sum();
+            let shards = bytes.div_ceil(SHARD_BYTES).min(MAX_SHARDS);
+            if shards < 2 {
+                out.insert(bucket, sources);
+                continue;
+            }
+            let mut sharded: Vec<Vec<(String, String)>> = vec![Vec::new(); shards];
+            for (namespace, source) in &sources {
+                let (namespace, source) = (namespace.clone(), source.as_str());
+                let heads: Vec<_> = rule_re.captures_iter(source).collect();
+                let Some(first) = heads.first().and_then(|cap| cap.get(0)) else {
+                    let shard = stable_hash(&[&namespace]) as usize % shards;
+                    sharded[shard].push((namespace, source.to_owned()));
+                    continue;
+                };
+                // Everything a public rule may need from its source: every
+                // import (concatenated files import mid-file, in the tail of
+                // whatever rule precedes them), the header before the first
+                // rule, and each private or global rule. Repeated imports
+                // compile.
+                let mut preamble: String = source
+                    .lines()
+                    .filter(|line| line.trim_start().starts_with("import "))
+                    .flat_map(|line| [line, "\n"])
+                    .collect();
+                preamble.push_str(&source[..first.start()]);
+                let mut public: Vec<Vec<&str>> = vec![Vec::new(); shards];
+                for (i, cap) in heads.iter().enumerate() {
+                    let (Some(start), Some(name)) = (cap.get(0), cap.get(3)) else {
+                        continue;
+                    };
+                    let end = heads
+                        .get(i + 1)
+                        .and_then(|next| next.get(0))
+                        .map_or(source.len(), |next| next.start());
+                    let text = &source[start.start()..end];
+                    if cap.get(2).is_some_and(|m| !m.as_str().trim().is_empty()) {
+                        preamble.push_str(text);
+                    } else {
+                        let shard = stable_hash(&[&namespace, name.as_str()]) as usize % shards;
+                        public[shard].push(text);
+                    }
+                }
+                for (shard, texts) in public.into_iter().enumerate() {
+                    if texts.is_empty() {
+                        continue;
+                    }
+                    let mut text = preamble.clone();
+                    text.push('\n');
+                    for rule in texts {
+                        text.push_str(rule);
+                    }
+                    sharded[shard].push((namespace.clone(), text));
+                }
+            }
+            for (i, shard) in sharded.into_iter().enumerate() {
+                if !shard.is_empty() {
+                    out.insert(format!("{bucket}#{i}"), shard);
+                }
+            }
+            out.insert(bucket, sources);
+        }
+        out
+    }
+
     /// Collect built-in YARA rule sources from the traits directory, bucketing
     /// each rule by filetype with the same splitter used for third-party
     /// collections.

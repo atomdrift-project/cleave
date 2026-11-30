@@ -3097,3 +3097,102 @@ fn stringless_inline_rule_match_is_recorded() {
     let evidence = crate::composite_rules::evaluators::yara::collect_yara_evidence(&results, data);
     assert_eq!(evidence.len(), 1);
 }
+
+/// A bucket with this much padded source in `count` public rules, a private
+/// rule, an import at the top and another mid-file (as concatenated files
+/// have), every public rule needing both imports and the private rule.
+fn padded_bucket_source(count: usize, pad: usize) -> String {
+    let mut src = String::from("import \"pe\"\nprivate rule helper { condition: filesize > 0 }\n");
+    let padding = "x".repeat(pad);
+    for i in 0..count {
+        if i == count / 2 {
+            src.push_str("import \"dotnet\"\n");
+        }
+        src.push_str(&format!(
+            "rule public_{i} {{\n  // {padding}\n  condition: helper and (pe.is_pe or dotnet.is_dotnet)\n}}\n"
+        ));
+    }
+    src
+}
+
+#[test]
+fn small_buckets_are_not_sharded() {
+    let tiers = HashMap::from([(
+        "powershell".to_string(),
+        vec![("ns".to_string(), padded_bucket_source(10, 10))],
+    )]);
+    let out = YaraEngine::shard_large_buckets(tiers.clone());
+    assert_eq!(out, tiers);
+}
+
+/// Every public rule lands in exactly one shard, each shard compiles on its
+/// own (imports from anywhere in the source and the private rule come
+/// along), the assignment is the same every time, and the whole bucket is
+/// kept beside its shards.
+#[test]
+fn large_buckets_shard_into_self_contained_rulesets() {
+    let source = padded_bucket_source(600, 12 * 1024);
+    let tiers = HashMap::from([("pe".to_string(), vec![("ns".to_string(), source)])]);
+    let out = YaraEngine::shard_large_buckets(tiers.clone());
+    assert!(out.len() > 2, "a ~7 MB bucket is sharded");
+    assert!(out.keys().all(|key| sources::bucket_base(key) == "pe"));
+    assert_eq!(out.get("pe"), tiers.get("pe"), "the whole bucket is kept");
+    assert_eq!(
+        out,
+        YaraEngine::shard_large_buckets(tiers),
+        "stable assignment"
+    );
+
+    let mut seen = std::collections::BTreeSet::new();
+    for (_, sources) in out.iter().filter(|(key, _)| key.contains('#')) {
+        let mut compiler = yara_x::Compiler::new();
+        for (namespace, text) in sources {
+            compiler.new_namespace(namespace);
+            assert!(
+                compiler.add_source(text.as_str()).is_ok(),
+                "a shard compiles alone"
+            );
+        }
+        for rule in compiler.build().iter() {
+            if rule.identifier().starts_with("public_") {
+                assert!(
+                    seen.insert(rule.identifier().to_string()),
+                    "{} twice",
+                    rule.identifier()
+                );
+            }
+        }
+    }
+    assert_eq!(seen.len(), 600);
+}
+
+/// A large bucket scans as its shards until the whole bucket is ready, then
+/// as the whole bucket, never as both.
+#[test]
+fn a_bucket_scans_whole_once_ready_else_its_shards() {
+    let mut engine = YaraEngine::new();
+    for key in ["pe", "pe#0", "pe#1", "pe.extra", "fallback", "elf"] {
+        engine.populated_tiers.insert(key.to_string());
+    }
+    engine.wholes = YaraEngine::wholes(&engine.populated_tiers, None, &Default::default());
+    assert_eq!(
+        engine.buckets_to_scan(Some(&["pe"])),
+        ["fallback", "pe#0", "pe#1"]
+    );
+    assert_eq!(
+        engine.buckets_to_scan(None),
+        ["elf", "fallback", "pe#0", "pe#1", "pe.extra"]
+    );
+
+    let mut compiler = yara_x::Compiler::new();
+    compiler
+        .add_source("rule whole { condition: true }")
+        .unwrap();
+    engine
+        .tiers
+        .entry("pe".to_string())
+        .or_default()
+        .set(Some(Arc::new(compiler.build())))
+        .unwrap();
+    assert_eq!(engine.buckets_to_scan(Some(&["pe"])), ["fallback", "pe"]);
+}

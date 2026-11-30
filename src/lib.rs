@@ -967,6 +967,26 @@ impl EngineFor<'_> {
             Self::Options => load_scan_resources(options),
         }
     }
+
+    /// [`Self::engine`] for one analysis: rules not loaded yet load while it
+    /// starts, with what `file_type` needs built beside them (see
+    /// `shared_resources::engine_for_options_overlapped`).
+    fn engine_for_one(
+        &self,
+        options: &AnalysisOptions,
+        file_type: Option<composite_rules::FileType>,
+    ) -> Result<Engine> {
+        match self {
+            Self::Given(engine) => {
+                match file_type {
+                    Some(file_type) => engine.rules().warm_for_file(file_type),
+                    None => engine.rules().warm_for_analysis(),
+                }
+                Ok((*engine).clone())
+            }
+            Self::Options => shared_resources::engine_for_options_overlapped(options, file_type),
+        }
+    }
 }
 
 /// Analyze the file at `path`: a cache lookup on its bytes first, then the
@@ -981,7 +1001,10 @@ pub(crate) fn analyze_path_under(
     // Keep the pre-read data to pass through on cache miss, avoiding a second read.
     let (preloaded, precomputed_sha) = if path.is_file() {
         let file_data = file_io::read_file_smart(path)?;
-        let sha256 = analyzers::utils::calculate_sha256(file_data.as_slice());
+        let sha256 = file_data.sha256().map_or_else(
+            || analyzers::utils::calculate_sha256(file_data.as_slice()),
+            str::to_owned,
+        );
         let label = path.display().to_string();
         if let Some(mut report) =
             source.cached(file_data.as_slice(), &sha256, path, &label, options)
@@ -994,9 +1017,24 @@ pub(crate) fn analyze_path_under(
     } else {
         (None, None)
     };
-    let engine = source.engine(options)?;
-    engine.rules().warm_for_analysis();
-    analyze_file_with_engine(path, options, &engine, preloaded, precomputed_sha)
+    // The detected type tells the rule loader which indexes to build first,
+    // and YARA which buckets to compile while the analysis runs.
+    let detected = preloaded
+        .as_ref()
+        .map(|data| analyzers::detect_file_type_from_data(path, data.as_slice()));
+    let engine = source.engine_for_one(options, detected.map(composite_rules::FileType::from))?;
+    if let (Some(detected), Some(yara)) = (detected, engine.yara()) {
+        use analyzers::FileTypeExt as _;
+        let buckets = detected.yara_filetypes();
+        if !buckets.is_empty() {
+            yara.warm_in_background(&buckets);
+        }
+    }
+    let report = analyze_file_with_engine(path, options, &engine, preloaded, precomputed_sha);
+    if let Some(error) = engine.rules_error() {
+        anyhow::bail!("failed to initialize capability mapper: {error}");
+    }
+    report
 }
 
 /// Analyze in-memory `data` labeled `filename` (used for extension-based type

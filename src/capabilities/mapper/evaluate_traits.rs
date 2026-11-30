@@ -712,8 +712,9 @@ impl super::CapabilityMapper {
         // Pre-filter using batched Aho-Corasick string matching WITH evidence
         // caching. Source files scan the raw bytes; PE still uses extracted
         // strings plus import/export pseudo-entries.
+        let text = self.text_indexes(file_type);
         let string_prefilter = super::build_string_prefilter(
-            &self.match_indexes().string_match_index,
+            &text.string_match_index,
             &file_type,
             binary_data,
             report,
@@ -730,8 +731,7 @@ impl super::CapabilityMapper {
         // haystack spans imports/exports plus filefacts call/member/bind/
         // identifier names (see `build_all_symbols`).
         let all_symbols = super::build_all_symbols(report);
-        let (symbol_matched_traits, symbol_evidence) = self
-            .match_indexes()
+        let (symbol_matched_traits, symbol_evidence) = text
             .symbol_match_index
             .find_matches_with_evidence(&all_symbols);
         let symbol_offsets = super::build_symbol_offset_map(report);
@@ -894,8 +894,9 @@ impl super::CapabilityMapper {
             SectionMap::empty(binary_data.len() as u64)
         };
 
+        let text = self.text_indexes(file_type);
         let string_prefilter = super::build_string_prefilter(
-            &self.match_indexes().string_match_index,
+            &text.string_match_index,
             &file_type,
             binary_data,
             report,
@@ -909,8 +910,7 @@ impl super::CapabilityMapper {
         // Haystack spans imports/exports plus filefacts call/member/bind/
         // identifier names (see `build_all_symbols`).
         let all_symbols = super::build_all_symbols(report);
-        let (symbol_matched_traits, symbol_evidence) = self
-            .match_indexes()
+        let (symbol_matched_traits, symbol_evidence) = text
             .symbol_match_index
             .find_matches_with_evidence(&all_symbols);
         let symbol_offsets = super::build_symbol_offset_map(report);
@@ -1125,11 +1125,8 @@ impl super::CapabilityMapper {
         let (doomed_indices, rest_indices): (Vec<usize>, Vec<usize>) = filtered_indices
             .into_iter()
             .filter(|&idx| {
-                indexes.signatures[idx].accepts(
-                    signature.as_ref(),
-                    path.as_ref(),
-                    literals.as_ref(),
-                )
+                self.signature(idx)
+                    .accepts(signature.as_ref(), path.as_ref(), literals.as_ref())
             })
             .partition(|&idx| {
                 doomed_index.should_skip(

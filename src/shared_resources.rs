@@ -191,6 +191,59 @@ pub(crate) fn engine_for_options(
     Ok(engine_with_rules(options, rules))
 }
 
+/// [`engine_for_options`] for one analysis that can start before its rules
+/// are ready: when they are not loaded yet, they load on a thread of their
+/// own while the analysis reads, parses and extracts strings, none of which
+/// needs them. A process scanning one file saves the shorter of the two.
+///
+/// The loader runs in a rayon pool of its own: analysis workers that reach
+/// the rules early block until they are ready, and must not be the threads
+/// the loader needs to finish.
+pub(crate) fn engine_for_options_overlapped(
+    options: &crate::AnalysisOptions,
+    file_type: Option<crate::composite_rules::FileType>,
+) -> anyhow::Result<crate::Engine> {
+    if loaded_capability_mapper().is_some() || skip_traits_requested() {
+        return engine_for_options(options).inspect(|e| e.rules().warm_for_analysis());
+    }
+    if let Some(ref tracker) = options.phase {
+        tracker.set("cleave:resources");
+    }
+    let yara = options.yara.then(|| yara_engine(options.third_party_yara));
+    let settings = settings_for_options(options);
+    let load_options = options.clone();
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let spawned = std::thread::Builder::new().name("rules-load".into()).spawn(
+        move || -> anyhow::Result<Arc<CapabilityMapper>> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("rules-load-{i}"))
+                .build()?;
+            pool.install(|| {
+                // The derivation memo depends on no rule, and every index
+                // build reads it: load it while the rules decode.
+                let (rules, ()) = rayon::join(
+                    || capability_mapper_with_options(&load_options),
+                    crate::capabilities::derivation_memo::preload,
+                );
+                let rules = rules?;
+                match file_type {
+                    Some(file_type) => rules.warm_for_file(file_type),
+                    None => rules.warm_for_analysis(),
+                }
+                Ok(rules)
+            })
+        },
+    );
+    match spawned {
+        Ok(load) => Ok(crate::Engine::loading(load, yara, settings)),
+        Err(error) => {
+            tracing::debug!(%error, "could not spawn the rule loader; loading in line");
+            engine_for_options(options)
+        }
+    }
+}
+
 /// [`engine_for_options`] over rules the caller already holds.
 pub(crate) fn engine_with_rules(
     options: &crate::AnalysisOptions,
@@ -453,7 +506,9 @@ pub(crate) fn yara_engine(enable_third_party: bool) -> Arc<YaraEngine> {
         // Tiers materialize lazily per file type on first scan (see
         // `prewarm_filetypes`), so there is nothing to warm up front — there is
         // no shared cross-format tier any more.
-        Arc::new(engine)
+        let engine = Arc::new(engine);
+        engine.share();
+        engine
     })
     .clone()
 }

@@ -316,10 +316,15 @@ pub(crate) fn process_encoded_payloads(
                 .preview
                 .to_ascii_lowercase()
                 .starts_with("untrusted comment: signature");
-        // Every model carries a chat template; its findings come from its own
-        // analysis, so its presence alone is baseline.
+        // Every model carries a chat template, and many a description; their
+        // findings come from their own analysis, so presence alone is baseline.
         let is_chat_template = payload.encoding_chain.as_slice() == ["gguf-chat-template"];
-        let crit = if is_unknown_unicode_escape || is_detached_signature_data || is_chat_template {
+        let is_model_metadata = payload.encoding_chain.as_slice() == ["gguf-metadata"];
+        let crit = if is_unknown_unicode_escape
+            || is_detached_signature_data
+            || is_chat_template
+            || is_model_metadata
+        {
             types::Criticality::Baseline
         } else if payload.encoding_chain.as_slice() == ["nrv2b-8"] {
             // Static decompression is neutral; infer intent from child analysis.
@@ -358,6 +363,8 @@ pub(crate) fn process_encoded_payloads(
             "Percent-encoded content decoded".to_string()
         } else if is_chat_template {
             "GGUF model chat template".to_string()
+        } else if is_model_metadata {
+            "GGUF model metadata string".to_string()
         } else if payload.encoding_chain.as_slice() == ["gguf-trailing-data"] {
             "Data past a GGUF model's last tensor".to_string()
         } else if payload.detected_type == FileType::Unknown {
@@ -458,10 +465,15 @@ pub(crate) fn process_encoded_payloads(
         }
         // A chat template has no content signature; its conventional name
         // types it, as it did when the layer was extracted.
-        let suffix = if payload.encoding_chain.as_slice() == ["gguf-chat-template"] {
-            extractors::encoded_payload::GGUF_TEMPLATE_NAME
-        } else {
-            ""
+        let suffix = match payload.encoding_chain.as_slice() {
+            [only] if only == "gguf-chat-template" => {
+                extractors::encoded_payload::GGUF_TEMPLATE_NAME
+            }
+            // Text by extension, and named so rules know where it came from.
+            [only] if only == "gguf-metadata" => extractors::encoded_payload::GGUF_METADATA_SUFFIX,
+            // No extension, so content alone types it; the name says where it hid.
+            [only] if only == "gguf-trailing-data" => "gguf-trailing-data",
+            _ => "",
         };
         let temp_file =
             tempfile::Builder::new()
@@ -666,7 +678,12 @@ fn is_child_file(chain: &[String]) -> bool {
         chain,
         [only] if matches!(
             only.as_str(),
-            "mime-base64" | "media-base64-pe" | "media-xor-pe" | "gguf-chat-template" | "gguf-trailing-data"
+            "mime-base64"
+                | "media-base64-pe"
+                | "media-xor-pe"
+                | "gguf-chat-template"
+                | "gguf-metadata"
+                | "gguf-trailing-data"
         )
     )
 }
@@ -714,7 +731,9 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     precomputed_sha256: Option<String>,
     analysis_depth: u32,
 ) -> Result<AnalysisReport> {
-    let capability_mapper = engine.rules();
+    // The rules are taken where they are first needed, not here: an engine
+    // whose rules are still loading lets detection and string extraction run
+    // meanwhile (see `shared_resources::engine_for_options_overlapped`).
     let yara_engine = engine.yara();
     // Every file this analysis parses goes through these: the engine's cache
     // settings, and the request's cancellation flag.
@@ -800,8 +819,9 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     // Reuse a precomputed hash when the caller already hashed these bytes for a
     // fast-path cache lookup; otherwise compute it here. Skipping the recompute
     // matters for large inputs — SHA256 of a 100 MB archive is ~200 ms.
-    let sha256_hex =
-        precomputed_sha256.unwrap_or_else(|| analyzers::utils::calculate_sha256(file_data));
+    let sha256_hex = precomputed_sha256
+        .or_else(|| file_data_wrapper.sha256().map(str::to_owned))
+        .unwrap_or_else(|| analyzers::utils::calculate_sha256(file_data));
 
     // Caller skip hook: consulted with the sha256 right after hashing, before any
     // analysis. A `true` short-circuits to a minimal target-only report — the
@@ -1257,7 +1277,8 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             None,
             options.cancellation.as_deref(),
         );
-        capability_mapper
+        engine
+            .rules()
             .apply_retroactive_unless_suppression_to_findings(&mut report.findings, None);
     }
     let stage_yara_ms = yara_start.elapsed().as_millis() as u64;
@@ -1277,13 +1298,13 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     // Parent-scoped downgrades use each child's exact immediate parent. This
     // also covers nested decoded/container files without admitting siblings or
     // more distant ancestors as context.
-    capability_mapper.reeval_parent_scope_in_file_tree(
+    engine.rules().reeval_parent_scope_in_file_tree(
         &mut report,
         rule_data,
         crate::composite_rules::FileType::from(file_type),
     );
 
-    let removed = capability_mapper.filter_low_value(&mut report);
+    let removed = engine.rules().filter_low_value(&mut report);
     if removed > 0 {
         tracing::debug!("Filtered {} low-value composite 'any' rules", removed);
     }
@@ -1376,7 +1397,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
         engine,
         path,
         &report,
-        capability_mapper.traits_revision(),
+        engine.rules().traits_revision(),
     );
 
     // Store result in analysis cache for future lookups
@@ -1393,7 +1414,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             options,
             engine.settings(),
             &report,
-            capability_mapper.traits_revision(),
+            engine.rules().traits_revision(),
         );
     }
     if let Some(flight) = flight {

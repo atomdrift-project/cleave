@@ -1388,6 +1388,7 @@ impl super::CapabilityMapper {
             composite_rules,
             indexes: std::sync::Arc::new(std::sync::OnceLock::new()),
             unless_index: std::sync::Arc::new(std::sync::OnceLock::new()),
+            text_indexes: std::sync::Arc::default(),
             kv_sibling_basenames: std::sync::Arc::default(),
             trait_ref_index: std::sync::Arc::default(),
             path_inputs: std::sync::Arc::default(),

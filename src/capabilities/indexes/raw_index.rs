@@ -1084,6 +1084,11 @@ impl RawContentRegexIndex {
         });
     }
 
+    /// Build `file_type`'s set now, ahead of the analysis that will need it.
+    pub(crate) fn warm_type(&self, file_type: &RuleFileType) {
+        let _ = self.set(file_type);
+    }
+
     pub(super) fn build_regex_set(
         patterns: &[(String, usize)],
         words: &[WordPattern],
@@ -1094,182 +1099,86 @@ impl RawContentRegexIndex {
         }
 
         // Group traits by unique pattern to avoid redundancy
-        let mut pattern_map: FxHashMap<String, Vec<usize>> = FxHashMap::default();
-        for (pattern, trait_idx) in patterns {
-            pattern_map
-                .entry(pattern.clone())
-                .or_default()
-                .push(*trait_idx);
-        }
+        let (pattern_strs, pattern_to_traits) = group_by_key(
+            patterns
+                .iter()
+                .map(|(pattern, idx)| (pattern.clone(), *idx)),
+        );
 
-        let pattern_strs: Vec<String> = pattern_map.keys().cloned().collect();
-        let pattern_to_traits: Vec<Vec<usize>> = pattern_strs
-            .iter()
-            .filter_map(|p| pattern_map.get(p).cloned())
-            .collect();
-
-        // Extract literal prefixes for Aho-Corasick pre-filtering
-        // Separate case-sensitive and case-insensitive patterns
-        let mut cs_literal_prefixes: Vec<String> = Vec::new();
-        let mut cs_literal_to_patterns: Vec<Vec<usize>> = Vec::new();
-        let mut cs_literal_map: FxHashMap<String, usize> = FxHashMap::default();
-        let mut ci_literal_prefixes: Vec<String> = Vec::new();
-        let mut ci_literal_to_patterns: Vec<Vec<usize>> = Vec::new();
-        let mut ci_literal_map: FxHashMap<String, usize> = FxHashMap::default();
+        // Literal prefixes for Aho-Corasick pre-filtering, case-sensitive and
+        // case-insensitive (lowercased) apart; a pattern without one must
+        // always run.
+        let mut cs_literals = Vec::new();
+        let mut ci_literals = Vec::new();
         let mut patterns_without_literals: Vec<usize> = Vec::new();
-
         for (pattern_idx, pattern) in pattern_strs.iter().enumerate() {
-            // Check if pattern is case-insensitive (starts with (?i))
-            let is_case_insensitive = pattern.starts_with("(?i)");
-
-            if let Some(literal) = super::super::derivation_memo::prefix_literal(pattern) {
-                if is_case_insensitive {
-                    // Case-insensitive: lowercase the literal for matching
-                    let lower_literal = literal.to_lowercase();
-                    if let Some(&literal_idx) = ci_literal_map.get(&lower_literal) {
-                        ci_literal_to_patterns[literal_idx].push(pattern_idx);
-                    } else {
-                        let literal_idx = ci_literal_prefixes.len();
-                        ci_literal_map.insert(lower_literal.clone(), literal_idx);
-                        ci_literal_prefixes.push(lower_literal);
-                        ci_literal_to_patterns.push(vec![pattern_idx]);
-                    }
-                } else {
-                    // Case-sensitive: use literal as-is
-                    if let Some(&literal_idx) = cs_literal_map.get(&literal) {
-                        cs_literal_to_patterns[literal_idx].push(pattern_idx);
-                    } else {
-                        let literal_idx = cs_literal_prefixes.len();
-                        cs_literal_map.insert(literal.clone(), literal_idx);
-                        cs_literal_prefixes.push(literal);
-                        cs_literal_to_patterns.push(vec![pattern_idx]);
-                    }
+            match super::super::derivation_memo::prefix_literal(pattern) {
+                Some(literal) if pattern.starts_with("(?i)") => {
+                    ci_literals.push((literal.to_lowercase(), pattern_idx));
                 }
-            } else {
-                // No extractable literal - must always run this pattern
-                patterns_without_literals.push(pattern_idx);
+                Some(literal) => cs_literals.push((literal, pattern_idx)),
+                None => patterns_without_literals.push(pattern_idx),
             }
         }
+        let (cs_literal_prefixes, cs_literal_to_patterns) = group_by_key(cs_literals);
+        let (ci_literal_prefixes, ci_literal_to_patterns) = group_by_key(ci_literals);
+        let (cs_words, cs_word_to_traits) = group_by_case(words, false);
+        let (ci_words, ci_word_to_traits) = group_by_case(words, true);
+        let (cs_substr, cs_substr_to_traits) = group_by_case(substr, false);
+        let (ci_substr, ci_substr_to_traits) = group_by_case(substr, true);
 
-        // Build case-sensitive Aho-Corasick automaton
-        let cs_literal_prefilter = if !cs_literal_prefixes.is_empty() {
-            build_index_automaton(&cs_literal_prefixes, false)
-        } else {
-            None
-        };
-
-        // Build case-insensitive Aho-Corasick automaton
-        let ci_literal_prefilter = if !ci_literal_prefixes.is_empty() {
-            build_index_automaton(&ci_literal_prefixes, true)
-        } else {
-            None
-        };
+        // The six automata and the no-literal regexes are independent, and on
+        // a single-file run the analysis waits for this set: build them all
+        // at once.
+        let (automata, no_literal) = rayon::join(
+            || {
+                [
+                    (&cs_literal_prefixes, false),
+                    (&ci_literal_prefixes, true),
+                    (&cs_words, false),
+                    (&ci_words, true),
+                    (&cs_substr, false),
+                    (&ci_substr, true),
+                ]
+                .into_par_iter()
+                .map(|(keys, ci)| build_index_automaton(keys, ci))
+                .collect::<Vec<_>>()
+            },
+            || {
+                // Compiled individually (see `no_literal_pass`): a
+                // pattern that fails to compile is dropped with a
+                // warning, where one bad pattern in a single RegexSet
+                // discarded every no-literal pattern.
+                patterns_without_literals
+                    .par_iter()
+                    .filter_map(|&idx| {
+                        let pattern = pattern_strs.get(idx)?;
+                        match compile_engine_mirrored(pattern) {
+                            Ok(re) => Some((re, idx)),
+                            Err(e) => {
+                                tracing::warn!(pattern, error = %e, "no-literal pattern failed to compile; skipping");
+                                None
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        let [
+            cs_literal_prefilter,
+            ci_literal_prefilter,
+            cs_word_automaton,
+            ci_word_automaton,
+            cs_substr_automaton,
+            ci_substr_automaton,
+        ]: [Option<AhoCorasick>; 6] = automata.try_into().ok()?;
+        let (no_literal_regexes, no_literal_to_original): (Vec<GateRegex>, Vec<usize>) =
+            no_literal.into_iter().unzip();
 
         // Verifier regexes compile lazily on first atom hit (see
         // `verify_literal_candidates`); allocate the empty slots.
         let individual_regexes: Vec<OnceLock<Option<GateRegex>>> =
             (0..pattern_strs.len()).map(|_| OnceLock::new()).collect();
-
-        // Compile the no-extractable-literal patterns individually (see
-        // `no_literal_pass`). A pattern that fails to compile is dropped with
-        // a warning — strictly better than the old single-RegexSet build,
-        // where one bad pattern discarded every no-literal pattern.
-        let mut no_literal_regexes: Vec<GateRegex> = Vec::new();
-        let mut no_literal_to_original: Vec<usize> = Vec::new();
-        for &idx in &patterns_without_literals {
-            let Some(pattern) = pattern_strs.get(idx) else {
-                continue;
-            };
-            match compile_engine_mirrored(pattern) {
-                Ok(re) => {
-                    no_literal_regexes.push(re);
-                    no_literal_to_original.push(idx);
-                }
-                Err(e) => {
-                    tracing::warn!(pattern, error = %e, "no-literal pattern failed to compile; skipping");
-                }
-            }
-        }
-
-        // Build word boundary Aho-Corasick automatons
-        // Separate case-sensitive and case-insensitive words
-        let mut cs_words: Vec<String> = Vec::new();
-        let mut cs_word_to_traits: Vec<Vec<usize>> = Vec::new();
-        let mut cs_word_map: FxHashMap<String, usize> = FxHashMap::default();
-        let mut ci_words: Vec<String> = Vec::new();
-        let mut ci_word_to_traits: Vec<Vec<usize>> = Vec::new();
-        let mut ci_word_map: FxHashMap<String, usize> = FxHashMap::default();
-
-        for wp in words {
-            if wp.case_insensitive {
-                let lower = wp.word.to_lowercase();
-                if let Some(&idx) = ci_word_map.get(&lower) {
-                    ci_word_to_traits[idx].push(wp.trait_idx);
-                } else {
-                    let idx = ci_words.len();
-                    ci_word_map.insert(lower.clone(), idx);
-                    ci_words.push(lower);
-                    ci_word_to_traits.push(vec![wp.trait_idx]);
-                }
-            } else if let Some(&idx) = cs_word_map.get(&wp.word) {
-                cs_word_to_traits[idx].push(wp.trait_idx);
-            } else {
-                let idx = cs_words.len();
-                cs_word_map.insert(wp.word.clone(), idx);
-                cs_words.push(wp.word.clone());
-                cs_word_to_traits.push(vec![wp.trait_idx]);
-            }
-        }
-
-        let cs_word_automaton = if !cs_words.is_empty() {
-            build_index_automaton(&cs_words, false)
-        } else {
-            None
-        };
-
-        let ci_word_automaton = if !ci_words.is_empty() {
-            build_index_automaton(&ci_words, true)
-        } else {
-            None
-        };
-
-        // Substring-atom automata (candidate-only, no boundary check) for text traits.
-        let mut cs_substr: Vec<String> = Vec::new();
-        let mut cs_substr_to_traits: Vec<Vec<usize>> = Vec::new();
-        let mut cs_substr_map: FxHashMap<String, usize> = FxHashMap::default();
-        let mut ci_substr: Vec<String> = Vec::new();
-        let mut ci_substr_to_traits: Vec<Vec<usize>> = Vec::new();
-        let mut ci_substr_map: FxHashMap<String, usize> = FxHashMap::default();
-        for sp in substr {
-            if sp.case_insensitive {
-                let lower = sp.word.to_lowercase();
-                if let Some(&idx) = ci_substr_map.get(&lower) {
-                    ci_substr_to_traits[idx].push(sp.trait_idx);
-                } else {
-                    let idx = ci_substr.len();
-                    ci_substr_map.insert(lower.clone(), idx);
-                    ci_substr.push(lower);
-                    ci_substr_to_traits.push(vec![sp.trait_idx]);
-                }
-            } else if let Some(&idx) = cs_substr_map.get(&sp.word) {
-                cs_substr_to_traits[idx].push(sp.trait_idx);
-            } else {
-                let idx = cs_substr.len();
-                cs_substr_map.insert(sp.word.clone(), idx);
-                cs_substr.push(sp.word.clone());
-                cs_substr_to_traits.push(vec![sp.trait_idx]);
-            }
-        }
-        let cs_substr_automaton = if !cs_substr.is_empty() {
-            build_index_automaton(&cs_substr, false)
-        } else {
-            None
-        };
-        let ci_substr_automaton = if !ci_substr.is_empty() {
-            build_index_automaton(&ci_substr, true)
-        } else {
-            None
-        };
 
         // If there are no regex patterns (only word/substr patterns), build a minimal set
         if pattern_strs.is_empty() {
@@ -1459,5 +1368,62 @@ impl RawContentRegexIndex {
             out.extend(set.find_candidates(content));
         }
         out
+    }
+}
+
+/// `items` grouped by key: the distinct keys in first-seen order, and each
+/// key's values.
+fn group_by_key(
+    items: impl IntoIterator<Item = (String, usize)>,
+) -> (Vec<String>, Vec<Vec<usize>>) {
+    let mut keys = Vec::new();
+    let mut values: Vec<Vec<usize>> = Vec::new();
+    let mut index: FxHashMap<String, usize> = FxHashMap::default();
+    for (key, value) in items {
+        if let Some(&at) = index.get(&key) {
+            values[at].push(value);
+        } else {
+            index.insert(key.clone(), keys.len());
+            keys.push(key);
+            values.push(vec![value]);
+        }
+    }
+    (keys, values)
+}
+
+/// The words of `patterns` with the given case sensitivity (case-insensitive
+/// ones lowercased), grouped to the traits that use each.
+fn group_by_case(
+    patterns: &[WordPattern],
+    case_insensitive: bool,
+) -> (Vec<String>, Vec<Vec<usize>>) {
+    group_by_key(
+        patterns
+            .iter()
+            .filter(|p| p.case_insensitive == case_insensitive)
+            .map(|p| {
+                let word = if case_insensitive {
+                    p.word.to_lowercase()
+                } else {
+                    p.word.clone()
+                };
+                (word, p.trait_idx)
+            }),
+    )
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn group_by_key_keeps_first_seen_order() {
+        let (keys, values) = group_by_key(
+            [("b", 1), ("a", 2), ("b", 3), ("c", 4), ("a", 5)]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v)),
+        );
+        assert_eq!(keys, ["b", "a", "c"]);
+        assert_eq!(values, [vec![1, 3], vec![2, 5], vec![4]]);
     }
 }

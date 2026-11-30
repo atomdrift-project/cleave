@@ -64,6 +64,9 @@ pub(crate) struct SfxResult {
     pub extraction_findings: Vec<Finding>,
     /// Analysis report from extracted contents, if extraction succeeded.
     pub archive_report: Option<AnalysisReport>,
+    /// The extractor this installer needs (7-Zip, innoextract) is not
+    /// installed; the caller records `AnalysisGap::ToolMissing`.
+    pub tool_missing: bool,
 }
 
 pub(crate) const UNEXPECTED_LOADER_REVISION_ID: &str =
@@ -131,12 +134,14 @@ pub(crate) fn analyze_sfx(
     SfxResult {
         extraction_findings,
         archive_report: extraction.archive_report,
+        tool_missing: extraction.tool_missing,
     }
 }
 
 struct SfxExtraction {
     archive_report: Option<AnalysisReport>,
     inno_diagnostics: Vec<InnoExtractDiagnostic>,
+    tool_missing: bool,
 }
 
 fn build_innoextract_finding(diagnostic: &InnoExtractDiagnostic) -> Finding {
@@ -181,6 +186,7 @@ fn try_extract(
         return SfxExtraction {
             archive_report: None,
             inno_diagnostics: vec![],
+            tool_missing: false,
         };
     }
     // PyInstaller path: extract + analyze entirely in memory, no tmpdir.
@@ -194,6 +200,7 @@ fn try_extract(
                 archive_config,
             ),
             inno_diagnostics: vec![],
+            tool_missing: false,
         };
     }
 
@@ -208,6 +215,7 @@ fn try_extract(
         return SfxExtraction {
             archive_report: None,
             inno_diagnostics: vec![],
+            tool_missing: false,
         };
     };
 
@@ -224,6 +232,7 @@ fn try_extract(
                     return SfxExtraction {
                         archive_report: None,
                         inno_diagnostics: vec![],
+                        tool_missing: false,
                     };
                 }
             }
@@ -233,6 +242,13 @@ fn try_extract(
     let extraction_path = materialized_input
         .as_ref()
         .map(tempfile::NamedTempFile::path);
+    // The external extractor this kind needs, when it is not installed: the
+    // report then lacks the installer's contents and must not be cached.
+    let tool_missing = match kind {
+        SfxKind::Nsis | SfxKind::IExpress => sevenzip_cmd().is_none(),
+        SfxKind::InnoSetup => innoextract_cmd().is_none(),
+        SfxKind::Nuitka | SfxKind::InstallShield | SfxKind::PyInstaller => false,
+    };
 
     let mut inno_diagnostics = vec![];
     let extracted = match kind {
@@ -267,6 +283,7 @@ fn try_extract(
             return SfxExtraction {
                 archive_report: None,
                 inno_diagnostics: vec![],
+                tool_missing: false,
             };
         }
     };
@@ -275,12 +292,14 @@ fn try_extract(
         return SfxExtraction {
             archive_report: None,
             inno_diagnostics,
+            tool_missing,
         };
     }
 
     SfxExtraction {
         archive_report: analyze_dir(tmp.path(), file_path, engine, yara_engine, archive_config),
         inno_diagnostics,
+        tool_missing,
     }
 }
 

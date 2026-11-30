@@ -21,11 +21,32 @@ use std::path::Path;
 /// Files larger than this are copied into a read-only mapped snapshot.
 const MMAP_THRESHOLD: u64 = 10 * 1024 * 1024; // 10 MB
 
+/// Header bytes read before a GGUF model's layout is known. Vocabularies make
+/// headers a few MiB; one past this is snapshotted whole.
+const GGUF_HEADER_MAX: usize = 64 << 20;
+
+/// Bytes past a GGUF model's last tensor kept in its snapshot: more than the
+/// trailing-data layer analyzes (50 MB); the rest stay zero.
+const GGUF_TAIL_MAX: u64 = 64 << 20;
+
+/// Read size while streaming a large model through the hasher.
+const STREAM_CHUNK: usize = 8 << 20;
+
 /// File data that can be anonymously mapped, owned, or a shared refcounted buffer.
 #[derive(Debug)]
 pub enum FileData {
     /// Read-only anonymous snapshot (for large files)
     Mapped(Mmap),
+    /// A GGUF model's snapshot holding only what analysis reads: its header
+    /// and the bytes past its last tensor. The weights between are never
+    /// loaded, so those pages stay zero and unbacked. `sha256` is the hash of
+    /// the whole file, taken while it streamed, since these bytes are not it.
+    Sparse {
+        /// Full-length snapshot; only the header and tail are filled in.
+        map: Mmap,
+        /// Hex SHA-256 of the file as read.
+        sha256: String,
+    },
     /// Owned data (for small files)
     Owned(Vec<u8>),
     /// Refcounted buffer adopted without a copy (e.g. a downloaded sample)
@@ -37,9 +58,19 @@ impl FileData {
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         match self {
-            FileData::Mapped(mmap) => mmap,
+            FileData::Mapped(mmap) | FileData::Sparse { map: mmap, .. } => mmap,
             FileData::Owned(vec) => vec,
             FileData::Shared(bytes) => bytes,
+        }
+    }
+
+    /// The hash of the file these bytes were read from, when they are not the
+    /// whole file and so cannot be hashed themselves.
+    #[must_use]
+    pub fn sha256(&self) -> Option<&str> {
+        match self {
+            FileData::Sparse { sha256, .. } => Some(sha256),
+            _ => None,
         }
     }
 
@@ -250,7 +281,15 @@ pub fn read_file_smart(path: &Path) -> Result<FileData> {
     if file_size > MMAP_THRESHOLD {
         let map_len = usize::try_from(file_size)?;
         let mut snapshot = MmapMut::map_anon(map_len)?;
-        file.read_exact(&mut snapshot)?;
+        if let Some(sha256) = read_gguf_sparse(&mut file, &mut snapshot)? {
+            tracing::debug!(
+                "Snapshotted GGUF header and tail ({:.2} MB file): {}",
+                file_size as f64 / 1024.0 / 1024.0,
+                path.display()
+            );
+            let map = snapshot.make_read_only()?;
+            return Ok(FileData::Sparse { map, sha256 });
+        }
         let mmap = snapshot.make_read_only()?;
         tracing::debug!(
             "Snapshotted large file ({:.2} MB): {}",
@@ -264,6 +303,63 @@ pub fn read_file_smart(path: &Path) -> Result<FileData> {
         file.read_to_end(&mut data)?;
         Ok(FileData::Owned(data))
     }
+}
+
+/// Fill `snapshot` from a GGUF model in `file` with only its header and the
+/// bytes past its last tensor, hashing every byte on the way through, and
+/// return the hash. A file that is not a GGUF this can lay out (a header past
+/// [`GGUF_HEADER_MAX`], an unknown tensor type) is read into `snapshot` whole,
+/// and the result is `None`.
+///
+/// One sequential pass, so the snapshot and its hash are of the same bytes
+/// even if the file changes while it is read.
+fn read_gguf_sparse(file: &mut File, snapshot: &mut [u8]) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+
+    let len = snapshot.len();
+    let head = len.min(GGUF_HEADER_MAX);
+    file.read_exact(&mut snapshot[..4.min(len)])?;
+    if !snapshot.starts_with(b"GGUF") {
+        file.read_exact(&mut snapshot[4.min(len)..])?;
+        return Ok(None);
+    }
+    file.read_exact(&mut snapshot[4..head])?;
+    let regions = filefacts::gguf::layout(&snapshot[..head]).and_then(|layout| {
+        let data_end = usize::try_from(layout.data_end?).ok()?.min(len);
+        let header_end = usize::try_from(layout.data_offset).ok()?.min(len).max(head);
+        let tail_end = usize::try_from(GGUF_TAIL_MAX)
+            .ok()
+            .and_then(|max| data_end.checked_add(max))
+            .map_or(len, |end| end.min(len));
+        Some([(0, header_end), (data_end, tail_end)])
+    });
+    let Some(regions) = regions else {
+        file.read_exact(&mut snapshot[head..])?;
+        return Ok(None);
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(&snapshot[..head]);
+    let mut chunk = vec![0; STREAM_CHUNK];
+    let mut pos = head;
+    while pos < len {
+        let n = (len - pos).min(STREAM_CHUNK);
+        file.read_exact(&mut chunk[..n])?;
+        hasher.update(&chunk[..n]);
+        for (start, end) in regions {
+            let from = start.max(pos);
+            let to = end.min(pos + n);
+            if from >= to {
+                continue;
+            }
+            let bytes = &chunk[from - pos..to - pos];
+            // The snapshot is already zero; writing zeros would only commit pages.
+            if bytes.iter().any(|&b| b != 0) {
+                snapshot[from..to].copy_from_slice(bytes);
+            }
+        }
+        pos += n;
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
 }
 
 /// Read a file with automatic UTF-16 to UTF-8 conversion.
@@ -317,6 +413,71 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// A GGUF v3 file with one F32 tensor of `weights` bytes, then `tail`.
+    fn gguf_with(weights: usize, tail: &[u8]) -> (Vec<u8>, usize, usize) {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes()); // tensors
+        b.extend_from_slice(&1u64.to_le_bytes()); // metadata
+        let (key, value) = ("tokenizer.chat_template", "{{ messages }}");
+        b.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        b.extend_from_slice(key.as_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        b.extend_from_slice(value.as_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.push(b'w');
+        b.extend_from_slice(&1u32.to_le_bytes()); // dims
+        b.extend_from_slice(&((weights / 4) as u64).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // F32
+        b.extend_from_slice(&0u64.to_le_bytes()); // offset
+        while !b.len().is_multiple_of(32) {
+            b.push(0);
+        }
+        let header = b.len();
+        b.resize(header + weights, 0x11);
+        let data_end = b.len();
+        b.extend_from_slice(tail);
+        (b, header, data_end)
+    }
+
+    #[test]
+    fn large_gguf_snapshot_keeps_header_and_tail_and_hashes_the_file() {
+        let tail = b"MZ\x90\x00 payload past the last tensor";
+        // Past the header window, so some weights fall outside both regions.
+        let weights = GGUF_HEADER_MAX + (8 << 20);
+        let (file, header, data_end) = gguf_with(weights, tail);
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(&file).unwrap();
+        temp_file.flush().unwrap();
+
+        let data = read_file_smart(temp_file.path()).unwrap();
+        let got = data.as_slice();
+        assert!(matches!(data, FileData::Sparse { .. }));
+        assert_eq!(got.len(), file.len());
+        assert_eq!(&got[..header], &file[..header]);
+        assert_eq!(&got[data_end..], tail);
+        // The weights were never loaded: past the first header window they
+        // are zero, while the hash is still the whole file's.
+        assert!(got[GGUF_HEADER_MAX..data_end].iter().all(|&b| b == 0));
+        assert_eq!(
+            data.sha256(),
+            Some(crate::analyzers::utils::calculate_sha256(&file).as_str())
+        );
+    }
+
+    #[test]
+    fn large_non_gguf_snapshot_is_whole() {
+        let file = vec![0x5au8; usize::try_from(MMAP_THRESHOLD).unwrap() + 1];
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(&file).unwrap();
+        temp_file.flush().unwrap();
+        let data = read_file_smart(temp_file.path()).unwrap();
+        assert!(matches!(data, FileData::Mapped(_)));
+        assert_eq!(data.as_slice(), &file[..]);
+        assert_eq!(data.sha256(), None);
+    }
 
     #[test]
     fn test_read_small_file() {

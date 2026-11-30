@@ -22,7 +22,9 @@ use crate::composite_rules::{
     CompositeTrait, Condition, FileType, Platform, RawQuery, Scope, TextQuery, TraitDefinition,
     platforms_intersect,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 
 use super::MatchIndexes;
 use super::evaluate_traits::TraitEvalCache;
@@ -40,12 +42,79 @@ pub(crate) struct DoomedSkipIndex {
 }
 
 impl DoomedSkipIndex {
+    /// Built across the pool: each rule's references are read on its own,
+    /// and only marking and the consumer lists are joined serially. One
+    /// thread over ~170k rules was the longest leg of a one-file run's
+    /// rule warm-up.
     pub(super) fn build(
         traits: &[TraitDefinition],
         composites: &[CompositeTrait],
         trait_id_map: &super::TraitIdMap,
     ) -> Self {
         let n = traits.len();
+        let mut leaf_hits: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        for (idx, def) in traits.iter().enumerate() {
+            leaf_hits.entry(trait_leaf(&def.id)).or_default().push(idx);
+        }
+        let (sorted, (trait_refs, composite_parts)) = rayon::join(
+            || {
+                let mut sorted: Vec<(&str, usize)> = traits
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, def)| (def.id.as_str(), idx))
+                    .collect();
+                sorted.par_sort_unstable();
+                sorted
+            },
+            || {
+                rayon::join(
+                    || {
+                        traits
+                            .par_iter()
+                            .flat_map_iter(|def| {
+                                let mut refs = Vec::new();
+                                suppressor_refs(&def.unless, &def.downgrade, &mut refs);
+                                refs
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    || {
+                        composites
+                            .par_iter()
+                            .map(|rule| composite_refs(rule, trait_id_map, &leaf_hits))
+                            .collect::<Vec<_>>()
+                    },
+                )
+            },
+        );
+        let ids = IdIndex {
+            sorted,
+            leaf_hits: &leaf_hits,
+        };
+
+        // Rules name the same refs over and over, many of them whole
+        // directories, and marking is idempotent: each distinct ref is
+        // resolved once. Resolving every occurrence walked ~5M trait slots.
+        let mut consumers = vec![Vec::new(); n];
+        let mut refs = trait_refs;
+        for (composite_idx, (rule_refs, required)) in composite_parts.into_iter().enumerate() {
+            refs.extend(rule_refs);
+            for &t_idx in &required {
+                let other_partners: Vec<usize> =
+                    required.iter().copied().filter(|&p| p != t_idx).collect();
+                consumers[t_idx].push(AllConsumer {
+                    composite_idx,
+                    other_partners,
+                });
+            }
+        }
+        refs.par_sort_unstable();
+        refs.dedup();
+        let never: Vec<usize> = refs
+            .par_iter()
+            .flat_map_iter(|raw| ids.resolve_all(raw, trait_id_map))
+            .collect();
+
         let mut never_skip: Vec<_> = traits
             .iter()
             .map(|def| {
@@ -55,130 +124,11 @@ impl DoomedSkipIndex {
                 )
             })
             .collect();
-        let mut consumers = vec![Vec::new(); n];
-
-        let mut leaf_hits: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-        for (idx, def) in traits.iter().enumerate() {
-            leaf_hits.entry(trait_leaf(&def.id)).or_default().push(idx);
-        }
-        let ids = IdIndex::new(traits, &leaf_hits);
-
-        // Rules name the same refs over and over, many of them whole
-        // directories, and marking is idempotent: each distinct ref is
-        // resolved once. Resolving every occurrence walked ~5M trait slots.
-        let mut marked: FxHashSet<String> = FxHashSet::default();
-        let mut mark_never = |raw: &str| {
-            if marked.contains(raw) {
-                return;
-            }
-            marked.insert(raw.to_owned());
-            for idx in ids.resolve_all(raw, trait_id_map) {
-                if idx < n {
-                    never_skip[idx] = true;
-                }
-            }
-        };
-
-        for def in traits {
-            if let Some(unless) = &def.unless {
-                for cond in unless {
-                    collect_top_trait_ids(cond, &mut mark_never);
-                }
-            }
-            if let Some(downgrade) = &def.downgrade {
-                let mut ids = std::collections::BTreeSet::new();
-                downgrade.collect_trait_refs(&mut ids);
-                for id in ids {
-                    mark_never(&id);
-                }
+        for idx in never {
+            if idx < n {
+                never_skip[idx] = true;
             }
         }
-
-        for (composite_idx, rule) in composites.iter().enumerate() {
-            if let Some(unless) = &rule.unless {
-                for cond in unless {
-                    collect_top_trait_ids(cond, &mut mark_never);
-                }
-            }
-            if let Some(downgrade) = &rule.downgrade {
-                let mut ids = std::collections::BTreeSet::new();
-                downgrade.collect_trait_refs(&mut ids);
-                for id in ids {
-                    mark_never(&id);
-                }
-            }
-
-            // A directory can contribute multiple matches, so its peers are
-            // not necessarily mandatory even when needs equals the leg count.
-            let multi_any = rule.any.as_ref().is_some_and(|conds| {
-                conds.iter().any(|c| {
-                    matches!(c,
-                    Condition::Trait { id } if id.contains('/') && !id.contains("::"))
-                })
-            });
-            for cond in rule.all.iter().flatten().chain(rule.any.iter().flatten()) {
-                if multi_any {
-                    for id in cond.trait_references() {
-                        mark_never(id);
-                    }
-                }
-            }
-            let pools_across_members = rule.scope.is_some_and(Scope::pools_members);
-            if pools_across_members {
-                for id in all_trait_ids_in_all_any(rule) {
-                    mark_never(&id);
-                }
-                continue;
-            }
-
-            if let Some(conds) = &rule.any {
-                let required_from_any = rule.needs.unwrap_or(1);
-                if required_from_any < conds.len() {
-                    for cond in conds {
-                        if let Condition::Trait { id } = cond {
-                            mark_never(id);
-                        }
-                    }
-                }
-            }
-
-            let mut required: Vec<usize> = Vec::new();
-            if let Some(conds) = &rule.all {
-                for cond in conds {
-                    if let Condition::Trait { id } = cond
-                        && let Some(idx) = resolve_unique(id, trait_id_map, &leaf_hits)
-                    {
-                        required.push(idx);
-                    }
-                }
-            }
-            if let Some(conds) = &rule.any {
-                let required_from_any = rule.needs.unwrap_or(1);
-                if required_from_any >= conds.len() && !multi_any {
-                    for cond in conds {
-                        if let Condition::Trait { id } = cond
-                            && let Some(idx) = resolve_unique(id, trait_id_map, &leaf_hits)
-                        {
-                            required.push(idx);
-                        }
-                    }
-                }
-            }
-
-            let partner_idxs = required;
-            for &t_idx in &partner_idxs {
-                let other_partners: Vec<usize> = partner_idxs
-                    .iter()
-                    .copied()
-                    .filter(|&p| p != t_idx)
-                    .collect();
-                consumers[t_idx].push(AllConsumer {
-                    composite_idx,
-                    other_partners,
-                });
-            }
-        }
-
         Self {
             consumers,
             never_skip,
@@ -231,25 +181,85 @@ impl DoomedSkipIndex {
     }
 }
 
-fn collect_top_trait_ids(cond: &Condition, mark: &mut impl FnMut(&str)) {
-    for id in cond.trait_references() {
-        mark(id);
+/// The references an `unless:` or `downgrade:` clause makes: what they name
+/// is never skipped.
+fn suppressor_refs<'a>(
+    unless: &'a Option<Vec<Condition>>,
+    downgrade: &Option<crate::composite_rules::DowngradeConditions>,
+    out: &mut Vec<Cow<'a, str>>,
+) {
+    for cond in unless.iter().flatten() {
+        out.extend(
+            cond.trait_references()
+                .iter()
+                .map(|id| Cow::Borrowed(id.as_str())),
+        );
+    }
+    if let Some(downgrade) = downgrade {
+        let mut ids = std::collections::BTreeSet::new();
+        downgrade.collect_trait_refs(&mut ids);
+        out.extend(ids.into_iter().map(Cow::Owned));
     }
 }
 
-fn all_trait_ids_in_all_any(rule: &CompositeTrait) -> Vec<String> {
-    let mut ids = Vec::new();
-    for conds in [rule.all.as_deref(), rule.any.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        for cond in conds {
-            for id in cond.trait_references() {
-                ids.push(id.clone());
-            }
-        }
+/// What `rule` contributes: the references whose targets are never skipped,
+/// and the traits it cannot match without (each the others' partner).
+fn composite_refs<'a>(
+    rule: &'a CompositeTrait,
+    trait_id_map: &super::TraitIdMap,
+    leaf_hits: &FxHashMap<&str, Vec<usize>>,
+) -> (Vec<Cow<'a, str>>, Vec<usize>) {
+    let mut refs = Vec::new();
+    suppressor_refs(&rule.unless, &rule.downgrade, &mut refs);
+    let legs = || rule.all.iter().flatten().chain(rule.any.iter().flatten());
+    let borrowed = |cond: &'a Condition| {
+        cond.trait_references()
+            .iter()
+            .map(|id| Cow::Borrowed(id.as_str()))
+    };
+
+    // A directory can contribute multiple matches, so its peers are not
+    // necessarily mandatory even when needs equals the leg count.
+    let multi_any = rule.any.as_ref().is_some_and(|conds| {
+        conds.iter().any(|c| {
+            matches!(c,
+            Condition::Trait { id } if id.contains('/') && !id.contains("::"))
+        })
+    });
+    // Rules pooling matches across archive members need every leg.
+    if multi_any || rule.scope.is_some_and(Scope::pools_members) {
+        refs.extend(legs().flat_map(borrowed));
     }
-    ids
+    if rule.scope.is_some_and(Scope::pools_members) {
+        return (refs, Vec::new());
+    }
+
+    let any_trait_ids = || {
+        rule.any.iter().flatten().filter_map(|cond| match cond {
+            Condition::Trait { id } => Some(id.as_str()),
+            _ => None,
+        })
+    };
+    let any_len = rule.any.as_ref().map_or(0, Vec::len);
+    let required_from_any = rule.needs.unwrap_or(1);
+    if rule.any.is_some() && required_from_any < any_len {
+        refs.extend(any_trait_ids().map(Cow::Borrowed));
+    }
+
+    let leaf_unique = |id: &str| resolve_unique(id, trait_id_map, leaf_hits);
+    let mut required: Vec<usize> = rule
+        .all
+        .iter()
+        .flatten()
+        .filter_map(|cond| match cond {
+            Condition::Trait { id } => leaf_unique(id),
+            _ => None,
+        })
+        .collect();
+    if rule.any.is_some() && required_from_any >= any_len && !multi_any {
+        required.extend(any_trait_ids().filter_map(leaf_unique));
+    }
+    (refs, required)
 }
 
 fn trait_leaf(id: &str) -> &str {
@@ -294,17 +304,6 @@ struct IdIndex<'a> {
 }
 
 impl<'a> IdIndex<'a> {
-    fn new(traits: &'a [TraitDefinition], leaf_hits: &'a FxHashMap<&'a str, Vec<usize>>) -> Self {
-        let mut sorted: Vec<(&str, usize)> = traits
-            .iter()
-            .enumerate()
-            .map(|(idx, def)| (def.id.as_str(), idx))
-            .collect();
-        sorted.sort_unstable();
-        Self { sorted, leaf_hits }
-    }
-
-    /// Indices of every id that starts with `prefix`, in id order.
     fn with_prefix<'p>(&'p self, prefix: &'p str) -> impl Iterator<Item = usize> + 'p {
         let start = self.sorted.partition_point(|(id, _)| *id < prefix);
         self.sorted[start..]
@@ -374,7 +373,10 @@ fn partner_cannot_match(
     if !trait_applies_to_file(def, mapper_platforms, file_type) {
         return true;
     }
-    if indexes.symbol_match_index.is_symbol_trait(partner_idx)
+    if indexes
+        .kinds
+        .symbol_match_index
+        .is_symbol_trait(partner_idx)
         && !cache.symbol_matched_traits.contains(&partner_idx)
     {
         return true;
@@ -399,13 +401,16 @@ fn partner_cannot_match(
     }
     let use_string_index = cache.source_text_prefiltered || !raw_text;
     if use_string_index
-        && indexes.string_match_index.is_exact_trait(partner_idx)
+        && indexes.kinds.string_match_index.is_exact_trait(partner_idx)
         && !cache.string_matched_traits.contains(&partner_idx)
     {
         return true;
     }
     if !raw_text
-        && indexes.string_match_index.is_substr_trait(partner_idx)
+        && indexes
+            .kinds
+            .string_match_index
+            .is_substr_trait(partner_idx)
         && !cache.string_matched_traits.contains(&partner_idx)
     {
         return true;

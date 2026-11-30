@@ -273,7 +273,8 @@ fn byte_identical_twins_keep_their_own_rows() {
 #[test]
 fn incomplete_reports_are_not_cached() {
     use crate::types::AnalysisGap::{
-        EvaluationDeadline, IoFailure, NestingLimit, SourceParseIncomplete, YaraIncomplete,
+        EvaluationDeadline, IoFailure, NestingLimit, SourceParseIncomplete, ToolMissing,
+        YaraIncomplete,
     };
     let opts = AnalysisOptions::default();
     let settings = settings_of(&opts);
@@ -288,6 +289,7 @@ fn incomplete_reports_are_not_cached() {
         NestingLimit,
         YaraIncomplete,
         IoFailure,
+        ToolMissing,
     ]
     .into_iter()
     .enumerate()

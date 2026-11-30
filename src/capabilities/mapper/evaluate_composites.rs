@@ -164,7 +164,7 @@ pub(super) struct CompositeRefGate {
 }
 
 impl CompositeRefGate {
-    fn build(rules: &[crate::composite_rules::CompositeTrait]) -> Self {
+    pub(super) fn build(rules: &[crate::composite_rules::CompositeTrait]) -> Self {
         use crate::composite_rules::Condition;
         let mut gate = Self {
             by_reference: Default::default(),
@@ -1510,10 +1510,13 @@ impl super::CapabilityMapper {
         // trait for each archive; retain index order and the dynamic gates.
         let indexes = self.match_indexes();
         let raw_text = rule_file_type.uses_raw_text_search_in(container_report);
-        let absent = indexes.string_match_index.absent_container_atoms(
-            raw_text.then_some(container_bytes),
-            &container_report.strings,
-        );
+        let absent = self
+            .text_indexes(rule_file_type)
+            .string_match_index
+            .absent_container_atoms(
+                raw_text.then_some(container_bytes),
+                &container_report.strings,
+            );
         // Where each indexed regex's atoms sit in the container's bytes, as the
         // atomic pass over a file has them: a raw regex then searches windows
         // around its own atoms instead of the whole container, once per trait.

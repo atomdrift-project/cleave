@@ -458,8 +458,9 @@ impl super::CapabilityMapper {
         // Source files use the raw file as the haystack (see `build_string_prefilter`).
         let t_strings = std::time::Instant::now();
 
+        let text = self.text_indexes(file_type);
         let string_prefilter = super::build_string_prefilter(
-            &self.match_indexes().string_match_index,
+            &text.string_match_index,
             &file_type,
             binary_data,
             report,
@@ -478,9 +479,7 @@ impl super::CapabilityMapper {
         let symbol_matched_traits = if all_symbols.is_empty() {
             FxHashSet::default()
         } else {
-            self.match_indexes()
-                .symbol_match_index
-                .find_matches(&all_symbols)
+            text.symbol_match_index.find_matches(&all_symbols)
         };
 
         let _d_strings = t_strings.elapsed();

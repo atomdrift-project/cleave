@@ -24,9 +24,72 @@ use std::sync::{Arc, LazyLock};
 pub struct Engine(Arc<Inner>);
 
 struct Inner {
-    rules: Arc<CapabilityMapper>,
+    rules: Rules,
     yara: Option<Arc<YaraEngine>>,
     settings: Settings,
+}
+
+/// What a thread loading trait rules hands back.
+pub(crate) type RulesLoad = std::thread::JoinHandle<anyhow::Result<Arc<CapabilityMapper>>>;
+
+/// An engine's trait rules: ready, or still loading on another thread while
+/// the analysis does the work that needs none (reading, parsing, extracting
+/// strings). The first use waits for them.
+struct Rules {
+    ready: std::sync::OnceLock<Arc<CapabilityMapper>>,
+    loading: parking_lot::Mutex<Option<RulesLoad>>,
+    /// Why loading failed; the analysis ran with no rules and must not be
+    /// reported as if it had them (see [`Engine::rules_error`]).
+    failed: std::sync::OnceLock<String>,
+}
+
+impl Rules {
+    fn ready(rules: Arc<CapabilityMapper>) -> Self {
+        Self {
+            ready: std::sync::OnceLock::from(rules),
+            loading: parking_lot::Mutex::new(None),
+            failed: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn loading(load: RulesLoad) -> Self {
+        Self {
+            ready: std::sync::OnceLock::new(),
+            loading: parking_lot::Mutex::new(Some(load)),
+            failed: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The rules, waiting for the loader on first use. The loader runs in a
+    /// rayon pool of its own, so analysis workers blocked here cannot starve
+    /// it. Concurrent first users wait inside `get_or_init` for one join.
+    fn get(&self) -> &Arc<CapabilityMapper> {
+        self.ready.get_or_init(|| {
+            let started = std::time::Instant::now();
+            let joined = self
+                .loading
+                .lock()
+                .take()
+                .map(std::thread::JoinHandle::join);
+            let rules = match joined {
+                Some(Ok(Ok(rules))) => rules,
+                Some(Ok(Err(error))) => {
+                    let _ = self.failed.set(format!("{error:#}"));
+                    Arc::new(CapabilityMapper::empty())
+                }
+                Some(Err(_)) => {
+                    let _ = self.failed.set("the rule loading thread panicked".into());
+                    Arc::new(CapabilityMapper::empty())
+                }
+                None => Arc::new(CapabilityMapper::empty()),
+            };
+            tracing::debug!(
+                waited_ms = started.elapsed().as_millis() as u64,
+                "trait rules ready"
+            );
+            rules
+        })
+    }
 }
 
 /// Everything an engine was built for that changes a result: the inputs the
@@ -90,10 +153,35 @@ impl Engine {
     ) -> Self {
         settings.yara = yara.is_some();
         Self(Arc::new(Inner {
-            rules,
+            rules: Rules::ready(rules),
             yara,
             settings,
         }))
+    }
+
+    /// An engine whose trait rules `load` is still loading. Analysis can start
+    /// at once; the first use of the rules waits for them.
+    #[must_use]
+    pub(crate) fn loading(
+        load: RulesLoad,
+        yara: Option<Arc<YaraEngine>>,
+        mut settings: Settings,
+    ) -> Self {
+        settings.yara = yara.is_some();
+        Self(Arc::new(Inner {
+            rules: Rules::loading(load),
+            yara,
+            settings,
+        }))
+    }
+
+    /// Why this engine's rules failed to load, if they did. Such an engine
+    /// analyzed with no rules, so its caller must report the failure rather
+    /// than the result.
+    #[must_use]
+    pub(crate) fn rules_error(&self) -> Option<&str> {
+        self.0.rules.get();
+        self.0.rules.failed.get().map(String::as_str)
     }
 
     /// An engine over `rules` with no YARA and default settings.
@@ -111,7 +199,7 @@ impl Engine {
     /// The trait rules.
     #[must_use]
     pub fn rules(&self) -> &Arc<CapabilityMapper> {
-        &self.0.rules
+        self.0.rules.get()
     }
 
     /// The YARA rules the top-level pipeline scans with; `None` when YARA is off.
@@ -211,7 +299,7 @@ impl Engine {
         if settings == self.0.settings {
             return self.clone();
         }
-        Self::new(self.0.rules.clone(), self.0.yara.clone(), settings)
+        Self::new(self.rules().clone(), self.0.yara.clone(), settings)
     }
 
     /// This engine, folding archive members into the compact projection or not.
@@ -298,8 +386,8 @@ impl Engine {
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
-            .field("traits", &self.0.rules.trait_definitions_count())
-            .field("composites", &self.0.rules.composite_rules_count())
+            .field("traits", &self.rules().trait_definitions_count())
+            .field("composites", &self.rules().composite_rules_count())
             .field("yara", &self.0.yara.is_some())
             .field("settings", &self.0.settings)
             .finish()
@@ -376,6 +464,39 @@ pub(crate) fn yara_skip_reason(
 mod tests {
     use super::*;
     use crate::types::TargetInfo;
+
+    /// Rules still loading are waited for once, and every first user, on any
+    /// thread, gets the same rules.
+    #[test]
+    fn rules_still_loading_are_shared_once_ready() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let load = std::thread::spawn(move || {
+            wait.recv().ok();
+            Ok(Arc::new(CapabilityMapper::empty()))
+        });
+        let engine = Engine::loading(load, None, Settings::default());
+        let users: Vec<_> = (0..4)
+            .map(|_| {
+                let engine = engine.clone();
+                std::thread::spawn(move || Arc::as_ptr(engine.rules()) as usize)
+            })
+            .collect();
+        go.send(()).unwrap();
+        let seen: std::collections::BTreeSet<_> =
+            users.into_iter().map(|u| u.join().unwrap()).collect();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(engine.rules_error(), None);
+    }
+
+    /// A load that failed leaves the analysis without rules, and says so, so
+    /// the caller reports the failure instead of a rule-less result.
+    #[test]
+    fn rules_that_failed_to_load_are_reported() {
+        let load = std::thread::spawn(|| Err(anyhow::anyhow!("no rules here")));
+        let engine = Engine::loading(load, None, Settings::default());
+        assert_eq!(engine.rules().trait_definitions_count(), 0);
+        assert_eq!(engine.rules_error(), Some("no rules here"));
+    }
 
     fn member_report(path: &str) -> AnalysisReport {
         let mut report = AnalysisReport::new(TargetInfo {

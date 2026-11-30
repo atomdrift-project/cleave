@@ -198,3 +198,78 @@ fn default_for_resolving_to_nothing_is_empty_file_type() {
         crate::validation_controls::Severity::Hard
     );
 }
+
+/// A load of one file type's rules holds exactly the rules that type can
+/// use, each at its load-order index and equal to a full load's, with the
+/// full set's counts and trait ids; work for another type marks it
+/// incomplete.
+#[test]
+#[allow(clippy::expect_used)]
+fn a_one_type_load_holds_that_types_rules_at_their_indices() {
+    use crate::capabilities::CapabilityMapper;
+    use crate::composite_rules::FileType;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compiled_rules");
+    let set = CapabilityMapper::compile(&root).expect("fixture compiles");
+    let tables =
+        crate::capabilities::RuleTables::of(&CapabilityMapper::from_rule_set(set.clone(), &root))
+            .expect("tables")
+            .encode()
+            .expect("encode");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("rules.compiled");
+    crate::compiled_rules::write(
+        &path,
+        &root,
+        &set,
+        "abc123",
+        None,
+        Some(&tables),
+        None,
+        crate::source_pack::LOCAL_LEVEL,
+    )
+    .expect("write");
+    let compiled = crate::compiled_rules::CompiledRules::open(&path).expect("open");
+    // Compared with every rule loaded from the same file.
+    let full = CapabilityMapper::from_compiled(&compiled, &root).expect("every rule loads");
+
+    for file_type in [FileType::Python, FileType::Elf, FileType::JavaScript] {
+        let one = CapabilityMapper::from_compiled_subset(
+            &compiled,
+            &root,
+            file_type,
+            std::sync::Arc::default(),
+        )
+        .expect("one type's rules load");
+        assert!(one.is_subset());
+        assert_eq!(one.rules.trait_count(), full.rules.trait_count());
+        assert_eq!(one.rules.composite_count(), full.rules.composite_count());
+        assert_eq!(one.trait_id_map, full.trait_id_map);
+        let applies = |r#for: &[FileType]| FileType::rule_applies_to(r#for, file_type);
+        let held: Vec<usize> = one.rules.loaded_traits().map(|(idx, _)| idx).collect();
+        let wanted: Vec<usize> = (0..full.rules.trait_count())
+            .filter(|&idx| applies(&full.rules.trait_def(idx).r#for))
+            .collect();
+        assert!(!wanted.is_empty(), "{file_type:?} has rules in the fixture");
+        assert_eq!(held, wanted, "{file_type:?} traits");
+        for idx in held {
+            assert_eq!(
+                format!("{:?}", one.rules.trait_def(idx)),
+                format!("{:?}", full.rules.trait_def(idx))
+            );
+        }
+        let held: Vec<usize> = one.rules.loaded_composites().map(|(idx, _)| idx).collect();
+        let wanted: Vec<usize> = (0..full.rules.composite_count())
+            .filter(|&idx| applies(&full.rules.composite(idx).r#for))
+            .collect();
+        assert_eq!(held, wanted, "{file_type:?} composites");
+        for idx in held {
+            assert_eq!(
+                format!("{:?}", one.rules.composite(idx)),
+                format!("{:?}", full.rules.composite(idx))
+            );
+        }
+        assert!(!one.subset_incomplete());
+        one.warm_for_file(FileType::Macho);
+        assert!(one.subset_incomplete(), "another type needs every rule");
+    }
+}

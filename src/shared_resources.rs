@@ -199,13 +199,57 @@ pub(crate) fn engine_for_options(
 /// The loader runs in a rayon pool of its own: analysis workers that reach
 /// the rules early block until they are ready, and must not be the threads
 /// the loader needs to finish.
+///
+/// With `speculate`, the loader first tries the rules of `file_type` alone
+/// (see [`one_type_mapper`]), which set that flag when the analysis needs
+/// more (`CapabilityMapper::subset_incomplete`); the caller then runs again
+/// with every rule.
 pub(crate) fn engine_for_options_overlapped(
     options: &crate::AnalysisOptions,
     file_type: Option<crate::composite_rules::FileType>,
+    speculate: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> anyhow::Result<crate::Engine> {
     if loaded_capability_mapper().is_some() || skip_traits_requested() {
         return engine_for_options(options).inspect(|e| e.rules().warm_for_analysis());
     }
+    let one_type = file_type.zip(speculate);
+    start_loading(options, move |load_options| {
+        let rules = match one_type.and_then(|(file_type, incomplete)| {
+            one_type_mapper(load_options, file_type, incomplete)
+        }) {
+            Some(rules) => Arc::new(rules),
+            None => capability_mapper_with_options(load_options)?,
+        };
+        match file_type {
+            Some(file_type) => rules.warm_for_file(file_type),
+            None => rules.warm_for_analysis(),
+        }
+        Ok(rules)
+    })
+}
+
+/// [`engine_for_options`] for a scan of many files: rules not loaded yet
+/// load on a thread of their own while the scan walks, reads and parses, and
+/// workers wait at their first use of them. Nothing is warmed: a scan builds
+/// each file type's indexes as it meets the type. A caller must check
+/// [`crate::Engine::rules_error`] before trusting what it analyzed.
+pub(crate) fn engine_for_scan_overlapped(
+    options: &crate::AnalysisOptions,
+) -> anyhow::Result<crate::Engine> {
+    if loaded_capability_mapper().is_some() || skip_traits_requested() {
+        return engine_for_options(options);
+    }
+    start_loading(options, capability_mapper_with_options)
+}
+
+/// An engine whose rules `load` builds on a rules-load thread, with the
+/// derivation memo read beside them (every index build reads it), while YARA
+/// loads on the caller: on a first run each takes ~0.2 s. The caller is never
+/// the rule loader's pool.
+fn start_loading(
+    options: &crate::AnalysisOptions,
+    load: impl FnOnce(&crate::AnalysisOptions) -> anyhow::Result<Arc<CapabilityMapper>> + Send + 'static,
+) -> anyhow::Result<crate::Engine> {
     if let Some(ref tracker) = options.phase {
         tracker.set("cleave:resources");
     }
@@ -217,21 +261,12 @@ pub(crate) fn engine_for_options_overlapped(
     let settings = settings_for_options(options);
     let load_options = options.clone();
     let spawned = spawn_loader(move || {
-        // The derivation memo depends on no rule, and every index build
-        // reads it: load it while the rules decode.
         let (rules, ()) = rayon::join(
-            || capability_mapper_with_options(&load_options),
+            || load(&load_options),
             crate::capabilities::derivation_memo::preload,
         );
-        let rules = rules?;
-        match file_type {
-            Some(file_type) => rules.warm_for_file(file_type),
-            None => rules.warm_for_analysis(),
-        }
-        Ok(rules)
+        rules
     });
-    // YARA loads here, on the caller, while the rules load beside it: on a
-    // first run each takes ~0.2 s. The caller is never the rule loader's pool.
     let yara = options.yara.then(|| yara_engine(options.third_party_yara));
     match spawned {
         Ok(load) => Ok(crate::Engine::loading(load, yara, settings)),
@@ -240,6 +275,32 @@ pub(crate) fn engine_for_options_overlapped(
             engine_for_options(options)
         }
     }
+}
+
+/// The installed compiled rules for `file_type` alone, when a one-file
+/// analysis may start on them: the load would otherwise be the default one
+/// (no option changes which rules apply or how), the installed rules are
+/// compiled with tables this build trusts, and `CLEAVE_RULE_SUBSET` is not
+/// 0. Decoding and indexing one type's rules is a fraction of every rule's.
+/// Never installed as the process's mapper: it serves one analysis.
+fn one_type_mapper(
+    options: &crate::AnalysisOptions,
+    file_type: crate::composite_rules::FileType,
+    incomplete: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<CapabilityMapper> {
+    if !default_load(options)
+        || skip_traits_requested()
+        || crate::env::bool_var("CLEAVE_RULE_SUBSET") == Some(false)
+    {
+        return None;
+    }
+    let dir = crate::traits_repo::resolve_and_ensure().ok()?;
+    let compiled = crate::compiled_rules::shipped(&dir)?;
+    CapabilityMapper::from_compiled_subset(&compiled, &dir, file_type, incomplete)
+        .inspect_err(|error| {
+            tracing::debug!(%error, ?file_type, "one type's rules unavailable; loading every rule");
+        })
+        .ok()
 }
 
 /// Run `load` on a `rules-load` thread, inside a rayon pool of its own: the
@@ -345,16 +406,7 @@ static YARA_ENGINE_BUILTIN_ONLY: OnceLock<Arc<YaraEngine>> = OnceLock::new();
 pub(crate) fn capability_mapper_with_options(
     options: &crate::AnalysisOptions,
 ) -> anyhow::Result<Arc<CapabilityMapper>> {
-    let is_default = options.min_hostile_precision
-        == CapabilityMapper::DEFAULT_MIN_HOSTILE_PRECISION
-        && options.min_suspicious_precision == CapabilityMapper::DEFAULT_MIN_SUSPICIOUS_PRECISION
-        && !options.precision_scoring
-        && !options.full_validation
-        && options.platforms.len() == 1
-        && options.platforms[0] == crate::composite_rules::Platform::All
-        && options.slow_rule_ms == CapabilityMapper::DEFAULT_SLOW_RULE_MS;
-
-    if is_default {
+    if default_load(options) {
         return capability_mapper();
     }
 
@@ -373,6 +425,17 @@ pub(crate) fn capability_mapper_with_options(
         .with_platforms(options.platforms.clone())
         .with_slow_rule_ms(options.slow_rule_ms),
     ))
+}
+
+/// Whether `options` load the rules as the process-global mapper does.
+fn default_load(options: &crate::AnalysisOptions) -> bool {
+    options.min_hostile_precision == CapabilityMapper::DEFAULT_MIN_HOSTILE_PRECISION
+        && options.min_suspicious_precision == CapabilityMapper::DEFAULT_MIN_SUSPICIOUS_PRECISION
+        && !options.precision_scoring
+        && !options.full_validation
+        && options.platforms.len() == 1
+        && options.platforms[0] == crate::composite_rules::Platform::All
+        && options.slow_rule_ms == CapabilityMapper::DEFAULT_SLOW_RULE_MS
 }
 
 /// Return (trait_count, composite_count) if the global CapabilityMapper is already loaded.

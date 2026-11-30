@@ -56,6 +56,22 @@ pub(super) fn load_scan_resources(options: &AnalysisOptions) -> Result<Engine> {
     shared_resources::engine_for_options(options)
 }
 
+/// [`analyze_file_with_engine`], failing when the engine's rules did not
+/// load: a scan's rules load while it starts, and a report made without
+/// them must not pass for one made with them.
+fn analyze_with_rules(
+    path: &std::path::Path,
+    options: &AnalysisOptions,
+    engine: &Engine,
+    data: Option<file_io::FileData>,
+) -> Result<AnalysisReport> {
+    let report = analyze_file_with_engine(path, options, engine, data, None);
+    if let Some(error) = engine.rules_error() {
+        anyhow::bail!("failed to initialize capability mapper: {error}");
+    }
+    report
+}
+
 /// Above this file count the work-list is left in directory order and the
 /// largest-first sort is skipped: the sort needs one upfront `stat` per file
 /// (the walk only yields `d_type`, not size), and on huge trees that serial
@@ -265,8 +281,7 @@ pub(super) fn analyze_one_path<F>(
                 skipped.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let result =
-                analyze_file_with_engine(file_path, options, engine, Some(file_data), None);
+            let result = analyze_with_rules(file_path, options, engine, Some(file_data));
             match &result {
                 Ok(_) => {
                     analyzed.fetch_add(1, Ordering::Relaxed);
@@ -286,7 +301,7 @@ pub(super) fn analyze_one_path<F>(
             return;
         }
 
-        let result = analyze_file_with_engine(file_path, options, engine, None, None);
+        let result = analyze_with_rules(file_path, options, engine, None);
         match &result {
             Ok(_) => {
                 analyzed.fetch_add(1, Ordering::Relaxed);
@@ -366,8 +381,10 @@ where
     // startup.
     cache::maintain_filefacts_cache();
 
-    // Load shared resources once; all rayon workers share them via cheap Arc clones.
-    let engine = load_scan_resources(options)?;
+    // Load shared resources once; all rayon workers share them via cheap Arc
+    // clones. The rules load while the walk starts (see
+    // `engine_for_scan_overlapped`).
+    let engine = shared_resources::engine_for_scan_overlapped(options)?;
 
     let all_files_flag = options.all_files;
 
@@ -477,6 +494,9 @@ where
         errors = final_errors,
         "Directory scan complete"
     );
+    if let Some(error) = engine.rules_error() {
+        anyhow::bail!("failed to initialize capability mapper: {error}");
+    }
 
     Ok(ScanSummary {
         total,
@@ -568,7 +588,7 @@ where
     // scan_directory does.
     cache::maintain_filefacts_cache();
 
-    let engine = load_scan_resources(options)?;
+    let engine = shared_resources::engine_for_scan_overlapped(options)?;
 
     let total = paths.len();
     // Total is known upfront here (the caller already enumerated the paths), so
@@ -617,6 +637,9 @@ where
         errors = final_errors,
         "Path-list scan complete"
     );
+    if let Some(error) = engine.rules_error() {
+        anyhow::bail!("failed to initialize capability mapper: {error}");
+    }
 
     Ok(ScanSummary {
         total,

@@ -713,7 +713,7 @@ pub(crate) fn rule_source_file(path: &std::path::Path) -> Option<String> {
 /// For now this only logs an error (one line per offending evidence item) so
 /// the responsible trait and evaluator can be found. The intent is to promote
 /// it to a hard/fatal error once every evaluator populates a location.
-fn report_locationless_evidence(trait_id: &str, evidence: &[crate::types::Evidence]) {
+fn report_locationless_evidence(trait_id: &str, path: &str, evidence: &[crate::types::Evidence]) {
     for ev in evidence {
         if ev.location.is_none() {
             let content_match = matches!(
@@ -734,13 +734,16 @@ fn report_locationless_evidence(trait_id: &str, evidence: &[crate::types::Eviden
             if content_match {
                 tracing::error!(
                     trait_id,
+                    path,
                     method = %ev.method,
+                    value = %ev.value,
                     source = %ev.source,
                     "content match has no file offset — evaluator should record its byte span"
                 );
             } else {
                 tracing::debug!(
                     trait_id,
+                    path,
                     method = %ev.method,
                     source = %ev.source,
                     "file-global evidence has no single byte offset"

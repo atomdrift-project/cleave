@@ -36,13 +36,18 @@ struct Strings {
     ends: Vec<u32>,
 }
 
+/// String `sym` of the table `blob` and `ends` describe.
+fn string_at<'a>(blob: &'a [u8], ends: &[u32], sym: Sym) -> Result<&'a str> {
+    let i = sym as usize;
+    let end = *ends.get(i).context("string number out of range")? as usize;
+    let start = if i == 0 { 0 } else { ends[i - 1] as usize };
+    let bytes = blob.get(start..end).context("string out of range")?;
+    std::str::from_utf8(bytes).context("string is not UTF-8")
+}
+
 impl Strings {
     fn get(&self, sym: Sym) -> Result<&str> {
-        let i = sym as usize;
-        let end = *self.ends.get(i).context("string number out of range")? as usize;
-        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
-        let bytes = self.blob.get(start..end).context("string out of range")?;
-        std::str::from_utf8(bytes).context("string is not UTF-8")
+        string_at(&self.blob, &self.ends, sym)
     }
 
     fn owned(&self, syms: &[Sym]) -> Result<Vec<String>> {
@@ -121,6 +126,8 @@ struct Body {
     unless: Vec<(Sym, bool, usize)>,
     /// Every composite's id, by index.
     composite_ids: Vec<Sym>,
+    /// Every trait's id, by index: a subset load's `TraitIdMap`.
+    trait_ids: Vec<Sym>,
     gate_by_reference: Vec<(Sym, Vec<usize>)>,
     gate_unconditional: Vec<u64>,
     kv_siblings: Vec<String>,
@@ -163,12 +170,19 @@ impl Tables {
             .iter()
             .map(|rule| rule.id.clone())
             .collect();
+        let trait_ids: Vec<String> = mapper
+            .rules
+            .all_traits()
+            .iter()
+            .map(|rule| rule.id.clone())
+            .collect();
         let interner = Interner::new(
             [&proximity, &trait_refs, &container_refs]
                 .into_iter()
                 .flat_map(|t| t.exact.iter().chain(&t.short).chain(&t.dirs))
                 .chain(unless.iter().map(|(id, _, _)| id))
                 .chain(&composite_ids)
+                .chain(&trait_ids)
                 .chain(gate.by_reference.iter().map(|(id, _)| id)),
         );
         let mut body = Body {
@@ -182,6 +196,7 @@ impl Tables {
                 .map(|(id, composite, idx)| (interner.sym(id), *composite, *idx))
                 .collect(),
             composite_ids: interner.syms(&composite_ids),
+            trait_ids: interner.syms(&trait_ids),
             gate_by_reference: gate
                 .by_reference
                 .iter()
@@ -272,6 +287,17 @@ impl Tables {
             .set(body.kv_siblings.into_iter().collect());
         let _ = mapper.path_inputs.set(path_inputs);
         Ok(())
+    }
+
+    /// Every trait's id mapped to its load-order index, as a load of every
+    /// rule builds it, for a load of some.
+    pub(crate) fn trait_id_map(&self) -> Result<super::TraitIdMap> {
+        self.body
+            .trait_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &sym)| Ok((string_at(&self.blob, &self.body.ends, sym)?.into(), idx)))
+            .collect()
     }
 
     /// The strings' length, the strings, then the rest.

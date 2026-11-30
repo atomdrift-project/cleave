@@ -1021,7 +1021,7 @@ impl TraitDefinition {
             // missing location is therefore an evaluator bug, not a valid state.
             // For now we log; this is slated to become a hard error once every
             // evaluator populates a location.
-            report_locationless_evidence(&self.id, &result.evidence);
+            report_locationless_evidence(&self.id, &ctx.report.target.path, &result.evidence);
 
             Some(Finding {
                 precomputed_spans: None,

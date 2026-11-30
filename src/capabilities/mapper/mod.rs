@@ -527,6 +527,7 @@ impl CapabilityMapper {
     /// same matches and evidence: searches are overlapping and caps are per
     /// trait, so no pattern shadows another.
     pub(super) fn text_indexes(&self, file_type: RuleFileType) -> Arc<TextIndexes> {
+        self.rules.note_file_type(file_type);
         if let Some(all) = self.text_indexes.all.get() {
             return Arc::clone(all);
         }
@@ -710,11 +711,25 @@ impl CapabilityMapper {
     /// reference gate, all built beside the rest. The rule loader runs this
     /// while the analysis reads and parses, so the analysis does not build
     /// them itself once the rules arrive.
+    /// Whether this mapper holds one file type's rules only (see `store`).
+    pub(crate) fn is_subset(&self) -> bool {
+        self.rules.is_subset()
+    }
+
+    /// Whether a run on this one-type mapper reached past it, so that its
+    /// results must be discarded and computed again with every rule.
+    pub(crate) fn subset_incomplete(&self) -> bool {
+        self.rules.is_subset() && self.rules.incomplete()
+    }
+
     pub(crate) fn warm_for_file(&self, file_type: RuleFileType) {
         self.warm(Some(file_type));
     }
 
     fn warm(&self, file_type: Option<RuleFileType>) {
+        if let Some(file_type) = file_type {
+            self.rules.note_file_type(file_type);
+        }
         let started = std::time::Instant::now();
         let ((), proximity) = rayon::join(
             || {
@@ -887,6 +902,7 @@ impl CapabilityMapper {
         file_type: RuleFileType,
         dependent_only: bool,
     ) -> Arc<Vec<usize>> {
+        self.rules.note_file_type(file_type);
         let key = (file_type, dependent_only);
         if let Some(hit) = self.trait_worklists.read().get(&key) {
             return Arc::clone(hit);
@@ -938,6 +954,7 @@ impl CapabilityMapper {
     /// gates stay dynamic in `CompositeTrait::evaluate`. Must mirror the
     /// gates at the top of `CompositeTrait::evaluate` exactly.
     pub(super) fn composite_worklists(&self, file_type: RuleFileType) -> Arc<CompositeTypeLists> {
+        self.rules.note_file_type(file_type);
         if let Some(hit) = self.composite_worklists.read().get(&file_type) {
             return Arc::clone(hit);
         }

@@ -1389,16 +1389,24 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             .record(types::AnalysisGap::EvaluationDeadline);
     }
 
+    // A run on one file type's rules can still prove to need others (see
+    // `mapper::store`): nothing it computed is kept until it has finished
+    // complete, so a nested analysis inside it keeps nothing at all.
+    let rules = engine.rules();
+    let keep = !rules.subset_incomplete() && (analysis_depth == 0 || !rules.is_subset());
+
     // Store result in per-file cache (cross-context: shared with archive member analysis)
-    analysis_cache::file_analysis_cache_store(
-        &sha256_hex,
-        file_type_key,
-        options,
-        engine,
-        path,
-        &report,
-        engine.rules().traits_revision(),
-    );
+    if keep {
+        analysis_cache::file_analysis_cache_store(
+            &sha256_hex,
+            file_type_key,
+            options,
+            engine,
+            path,
+            &report,
+            rules.traits_revision(),
+        );
+    }
 
     // Store result in analysis cache for future lookups
     // Key on the mapper this analysis ran with, not on the process-global
@@ -1407,19 +1415,19 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     //
     // A decoded payload (depth > 0) is reused through the per-file store
     // above; its whole report would only repeat what its parent's holds.
-    if analysis_depth == 0 {
+    if analysis_depth == 0 && keep {
         analysis_cache::report_cache_store(
             &sha256_hex,
             file_type_key,
             options,
             engine.settings(),
             &mut report,
-            engine.rules().traits_revision(),
+            rules.traits_revision(),
         );
     }
     if let Some(flight) = flight {
         // Shared only when the persistent cache would keep it too.
-        if analysis_cache::evaluation_incomplete(&report) {
+        if !keep || analysis_cache::evaluation_incomplete(&report) {
             flight.complete(None);
         } else {
             flight.complete(Some(&report));

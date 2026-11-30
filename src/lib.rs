@@ -973,6 +973,7 @@ impl EngineFor<'_> {
         &self,
         options: &AnalysisOptions,
         file_type: Option<composite_rules::FileType>,
+        speculate: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Engine> {
         match self {
             Self::Given(engine) => {
@@ -982,7 +983,9 @@ impl EngineFor<'_> {
                 }
                 Ok((*engine).clone())
             }
-            Self::Options => shared_resources::engine_for_options_overlapped(options, file_type),
+            Self::Options => {
+                shared_resources::engine_for_options_overlapped(options, file_type, speculate)
+            }
         }
     }
 }
@@ -1020,7 +1023,30 @@ pub(crate) fn analyze_path_under(
     let detected = preloaded
         .as_ref()
         .map(|data| analyzers::detect_file_type_from_data(path, data.as_slice()));
-    let engine = source.engine_for_one(options, detected.map(composite_rules::FileType::from))?;
+    // A file that is not an archive starts on its type's rules alone, and is
+    // analyzed again with every rule if it turns out to need more: the rules
+    // trip the flag, which cancels the first run at once. An archive reaches
+    // its members' types, so it loads every rule from the start, as does a
+    // caller with a cancellation flag of its own.
+    let speculate = (detected.is_some_and(|file_type| !file_type.is_archive())
+        && options.cancellation.is_none())
+    .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let speculative_options;
+    let first_options = match &speculate {
+        Some(flag) => {
+            speculative_options = AnalysisOptions {
+                cancellation: Some(Arc::clone(flag)),
+                ..options.clone()
+            };
+            &speculative_options
+        }
+        None => options,
+    };
+    let engine = source.engine_for_one(
+        first_options,
+        detected.map(composite_rules::FileType::from),
+        speculate,
+    )?;
     if let (Some(detected), Some(yara)) = (detected, engine.yara()) {
         use analyzers::FileTypeExt as _;
         let buckets = detected.yara_filetypes();
@@ -1028,9 +1054,20 @@ pub(crate) fn analyze_path_under(
             yara.warm_in_background(&buckets);
         }
     }
-    let report = analyze_file_with_engine(path, options, &engine, preloaded, precomputed_sha);
+    let rerun_sha = precomputed_sha.clone();
+    let report = analyze_file_with_engine(path, first_options, &engine, preloaded, precomputed_sha);
     if let Some(error) = engine.rules_error() {
         anyhow::bail!("failed to initialize capability mapper: {error}");
+    }
+    if engine.rules().subset_incomplete() {
+        tracing::info!(path = %path.display(), "file needs rules beyond its type's; analyzing again with every rule");
+        let engine = source.engine(options)?;
+        if let Some(file_type) = detected {
+            engine
+                .rules()
+                .warm_for_file(composite_rules::FileType::from(file_type));
+        }
+        return analyze_file_with_engine(path, options, &engine, None, rerun_sha);
     }
     report
 }

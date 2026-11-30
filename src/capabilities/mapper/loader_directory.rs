@@ -1401,21 +1401,99 @@ impl super::CapabilityMapper {
         mut composite_rules: Vec<CompositeTrait>,
         dir_path: &Path,
     ) -> Self {
-        // Populate trait_id_map
         let trait_id_map: super::TraitIdMap = trait_definitions
             .iter()
             .enumerate()
             .map(|(idx, trait_def)| (trait_def.id.clone(), idx))
             .collect();
+        link_composites(&mut composite_rules, &trait_id_map);
+        Self::from_store(
+            super::store::RuleStore::new(trait_definitions, composite_rules),
+            trait_id_map,
+            dir_path,
+        )
+    }
 
-        // Initialize composite rule dependencies: ~50k independent lookups
-        // into the finished map, ~15 ms of every warm load done serially.
-        composite_rules
-            .par_iter_mut()
-            .for_each(|rule| rule.populate_required_traits(&trait_id_map));
+    /// The mapper over `compiled`'s rules for `file_type` alone, each at its
+    /// load-order index: the groups whose `for:` admits it (the exact gate
+    /// traits and composites evaluate under), with every whole-set structure
+    /// from the compiled tables, which a subset cannot build. A run that
+    /// needs more marks the store incomplete (see `store`).
+    pub(crate) fn from_compiled_subset(
+        compiled: &crate::compiled_rules::CompiledRules,
+        dir_path: &Path,
+        file_type: crate::composite_rules::FileType,
+        incomplete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        let started = std::time::Instant::now();
+        let (selected, tables) = rayon::join(
+            || {
+                compiled.load_selected(dir_path, |types| {
+                    crate::composite_rules::FileType::rule_applies_to(types, file_type)
+                })
+            },
+            || {
+                compiled
+                    .tables()
+                    .and_then(|bytes| bytes.map(|b| super::tables::Tables::decode(&b)).transpose())
+            },
+        );
+        let selected = selected?;
+        let tables = tables?.context("compiled rules carry no tables")?;
+        let trait_id_map = tables.trait_id_map()?;
+        anyhow::ensure!(
+            trait_id_map.len() <= selected.trait_count,
+            "compiled rule tables name more traits than the rules hold"
+        );
+        let crate::compiled_rules::Selected {
+            set,
+            trait_index,
+            trait_count,
+            composite_index,
+            composite_count,
+        } = selected;
+        warn_unparseable_traits(&set.parse_errors);
+        let mut traits = set.traits;
+        let mut composites = set.composites;
+        for trait_def in &mut traits {
+            if let Some(ref mut exceptions) = trait_def.not {
+                for exc in exceptions.iter_mut() {
+                    exc.precompile();
+                }
+            }
+        }
+        link_composites(&mut composites, &trait_id_map);
+        let (held_traits, held_composites) = (traits.len(), composites.len());
+        let mapper = Self::from_store(
+            super::store::RuleStore::subset(
+                file_type,
+                (traits, trait_index, trait_count),
+                (composites, composite_index, composite_count),
+                incomplete,
+            ),
+            trait_id_map,
+            dir_path,
+        );
+        tables.seed(&mapper)?;
+        tracing::info!(
+            ?file_type,
+            traits = held_traits,
+            of_traits = trait_count,
+            composites = held_composites,
+            of_composites = composite_count,
+            load_ms = started.elapsed().as_millis(),
+            "loaded one file type's compiled rules"
+        );
+        Ok(mapper)
+    }
 
+    fn from_store(
+        rules: super::store::RuleStore,
+        trait_id_map: super::TraitIdMap,
+        dir_path: &Path,
+    ) -> Self {
         Self {
-            rules: super::store::RuleStore::new(trait_definitions, composite_rules),
+            rules,
             indexes: std::sync::Arc::new(std::sync::OnceLock::new()),
             unless_index: std::sync::Arc::new(std::sync::OnceLock::new()),
             text_indexes: std::sync::Arc::default(),
@@ -1443,6 +1521,15 @@ impl super::CapabilityMapper {
             measured_ast_queries: None,
         }
     }
+}
+
+/// Resolve each composite's trait references against `trait_id_map`: ~50k
+/// independent lookups into the finished map, ~15 ms of every warm load done
+/// serially.
+fn link_composites(composites: &mut [CompositeTrait], trait_id_map: &super::TraitIdMap) {
+    composites
+        .par_iter_mut()
+        .for_each(|rule| rule.populate_required_traits(trait_id_map));
 }
 
 #[cfg(test)]

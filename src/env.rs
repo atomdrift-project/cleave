@@ -94,6 +94,11 @@ pub const VARIABLES: &[Variable] = &[
         "Set to 0 to compile rules.source instead of loading published compiled rules.",
     ),
     var(
+        "CLEAVE_RULE_SUBSET",
+        Configuration,
+        "Set to 0 to load every rule for a one-file analysis instead of its file type's first.",
+    ),
+    var(
         "CLEAVE_SKIP_CACHE",
         Configuration,
         "Analyze afresh, ignoring cached results.",

@@ -40,8 +40,9 @@ use std::path::{Path, PathBuf};
 /// every semantic the loader applies before serializing them. Bump it whenever
 /// compiling the same rules would give different output; the golden test in
 /// `tests/fixtures/compiled_rules.sha256` fails until you do.
-// 2: the `tables` section.
-pub(crate) const COMPILED_VERSION: u32 = 2;
+// 2: the `tables` section. 3: every trait's id in the tables, so a load of
+// one file type's groups has the whole `TraitIdMap`.
+pub(crate) const COMPILED_VERSION: u32 = 3;
 
 /// The compiled rules inside an installed feed directory.
 pub(crate) const COMPILED_FILE: &str = "rules.compiled";
@@ -491,6 +492,17 @@ impl CompiledRules {
         root: &Path,
         select: impl Fn(&[FileType]) -> bool,
     ) -> Result<RuleSet> {
+        self.load_selected(root, select)
+            .map(|selected| selected.set)
+    }
+
+    /// [`Self::load`], with each loaded rule's load-order index and how many
+    /// rules the file holds in all.
+    pub(crate) fn load_selected(
+        &self,
+        root: &Path,
+        select: impl Fn(&[FileType]) -> bool,
+    ) -> Result<Selected> {
         let started = std::time::Instant::now();
         let mut file = std::fs::File::open(&self.path)
             .with_context(|| format!("opening {}", self.path.display()))?;
@@ -537,6 +549,28 @@ impl CompiledRules {
         let mut composite_lines: Lines<'_> = composite_parts.into_iter().flatten().collect();
         trait_lines.sort_unstable_by_key(|(seq, _)| *seq);
         composite_lines.sort_unstable_by_key(|(seq, _)| *seq);
+        let positions = |lines: &Lines<'_>| -> Result<Vec<u32>> {
+            lines
+                .iter()
+                .map(|(seq, _)| u32::try_from(*seq).context("rule position out of range"))
+                .collect()
+        };
+        let (trait_index, composite_index) =
+            (positions(&trait_lines)?, positions(&composite_lines)?);
+        let trait_count: usize = self.header.groups.iter().map(|g| g.traits).sum();
+        let composite_count: usize = self.header.groups.iter().map(|g| g.composites).sum();
+        if trait_index
+            .last()
+            .is_some_and(|&i| i as usize >= trait_count)
+            || composite_index
+                .last()
+                .is_some_and(|&i| i as usize >= composite_count)
+        {
+            bail!(
+                "{}: a rule position is past the rules the header counts",
+                self.path.display()
+            );
+        }
         let order_ms = started.elapsed().as_millis() as u64 - read_ms;
 
         let failed = parking_lot::Mutex::new(None);
@@ -571,12 +605,29 @@ impl CompiledRules {
             composites = composites.len(),
             "compiled rules decoded"
         );
-        Ok(RuleSet {
-            traits,
-            composites,
-            parse_errors: self.header.parse_errors.clone(),
+        Ok(Selected {
+            set: RuleSet {
+                traits,
+                composites,
+                parse_errors: self.header.parse_errors.clone(),
+            },
+            trait_index,
+            trait_count,
+            composite_index,
+            composite_count,
         })
     }
+}
+
+/// The rules of the groups a load selected, by load-order index.
+pub(crate) struct Selected {
+    pub set: RuleSet,
+    /// Each of `set.traits`' load-order index, ascending.
+    pub trait_index: Vec<u32>,
+    /// How many traits the file holds, selected or not.
+    pub trait_count: usize,
+    pub composite_index: Vec<u32>,
+    pub composite_count: usize,
 }
 
 /// `payload` split at its newlines, found with `memchr`.

@@ -198,6 +198,15 @@ pub(super) fn retained_dependency_values(tree: &serde_json::Value) -> serde_json
     if !npm.is_empty() {
         retained.insert("npm".into(), serde_json::Value::Object(npm));
     }
+    // A manifest over filefacts' size cap is left unparsed and says so;
+    // discovery reports it as cut off, so padding cannot pass for a
+    // manifest that names nothing.
+    if let Some(skipped) = tree.pointer("/json/parse/skipped") {
+        retained.insert(
+            "json".into(),
+            serde_json::json!({"parse": {"skipped": skipped}}),
+        );
+    }
     if let Some(imports) = tree.pointer("/source/js/runtime_imports") {
         retained.insert(
             "source".into(),
@@ -264,8 +273,7 @@ fn retained_symbols(parsed: &filefacts::ParsedFile<'_>) -> Vec<filefacts::Symbol
                     | filefacts::Symbol::Member { .. }
                     | filefacts::Symbol::Bind { .. }
                     | filefacts::Symbol::Identifier { .. }
-            ) || (file_type == filefacts::FileType::Python && matches!(s, filefacts::Symbol::Import { .. }))
-                || (file_type == filefacts::FileType::Ruby && matches!(s, filefacts::Symbol::Function { name, .. } if matches!(name.as_str(), "system" | "exec")))
+            ) || super::core::is_dependency_symbol(s, file_type.label())
         })
         .cloned()
         .collect()

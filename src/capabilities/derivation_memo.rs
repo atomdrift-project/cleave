@@ -35,11 +35,12 @@ use std::sync::{Arc, OnceLock};
 // The regex half's history: v2 landed mandatory_atom_set (any-of alternation
 // atoms, CI runs, anchored prefix composition, engine-mirrored parse mode);
 // v3 stopped prefix literals at the last whole UTF-8 character; v4 is v3's
-// content as bincode, split from the tree-sitter half.
-const REGEX_FILE: &str = "regex-derivations-v4.bin";
+// content as bincode, split from the tree-sitter half; v5 picks atom sets by
+// expected hit rate.
+const REGEX_FILE: &str = "regex-derivations-v5.bin";
 /// The regex half's version, which derivations shipped in `rules.compiled`
 /// carry: a build reads only its own. Bump it with [`REGEX_FILE`].
-pub(crate) const REGEX_VERSION: &str = "regex-derivations-v4";
+pub(crate) const REGEX_VERSION: &str = "regex-derivations-v5";
 const AST_FILE: &str = "ast-derivations-v1.bin";
 /// The single JSON file both halves were read from before the split. Read
 /// once to migrate, then removed.

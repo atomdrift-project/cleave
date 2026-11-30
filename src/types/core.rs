@@ -870,6 +870,12 @@ impl AnalysisReport {
             retain_cargo_context_values(&file.path, tree, &mut file.kv);
         }
         drop_unread_folded_fields(&mut file, engine);
+        // Nested files only: dependency discovery reads more of a top-level
+        // file's symbols than `retain_folded_symbols` keeps whole, and a
+        // file cache entry (`to_file_analysis`) can be replayed as one.
+        if let Some(view) = file.filefacts.as_mut() {
+            retain_folded_symbols(&mut view.symbols, &file.file_type);
+        }
         precompact_member_facts(&mut file, engine);
         early_strip_member_findings(&mut file, engine);
         shrink_member_capacity(&mut file, engine);
@@ -1116,51 +1122,109 @@ fn precompact_member_facts(file: &mut FileAnalysis, engine: &crate::Engine) {
     }
 }
 
+/// Keep the symbols something reads once a nested file's own rules have run:
+/// the call targets and member paths of the compact `tgt`/`mbr` facts (which
+/// the model trains on), and whole the calls dependency discovery reads of a
+/// member (see `retain_dependency_symbols`). A call's arguments, identifiers
+/// and binds are read only during evaluation.
+fn retain_folded_symbols(symbols: &mut Vec<filefacts::Symbol>, file_type: &str) {
+    symbols.retain_mut(|symbol| {
+        if is_dependency_symbol(symbol, file_type) {
+            return true;
+        }
+        match symbol {
+            filefacts::Symbol::Call {
+                target: Some(_),
+                args,
+                ..
+            } => {
+                *args = Vec::new();
+                true
+            }
+            filefacts::Symbol::Member { .. } => true,
+            _ => false,
+        }
+    });
+    symbols.shrink_to_fit();
+}
+
 /// Keep the load and downloader calls the dependency hunter can use, without
 /// retaining the full AST symbol table for every archive member.
 fn retain_dependency_symbols(symbols: &mut Vec<filefacts::Symbol>, file_type: &str) {
-    symbols.retain(|symbol| match symbol {
-        filefacts::Symbol::Call {
+    symbols.retain(|symbol| is_dependency_symbol(symbol, file_type));
+    symbols.shrink_to_fit();
+}
+
+/// Whether dependency discovery reads `symbol` from a compact report.
+///
+/// scan hands a folded file's retained symbols to fletch's `find`, which
+/// reads exactly these, so this mirrors it — change the two together:
+/// - `import_calls` (find/source.rs): `require`/`import`, `__import__`,
+///   `import_module`, `importlib.import_module` with a literal first argument;
+/// - `python_imports`: every Python `Import`;
+/// - `fetch_calls` (find/urls.rs): every `curl`/`wget` call, named however a
+///   shell names it (`tool_name`);
+/// - `glib::discover`: every `GLib.file_set_contents` call, its body read
+///   whole — a length cap would only let padding hide an import — and a
+///   non-literal body reported as an unresolved write;
+/// - `ruby::discover`: every `system`/`exec` call on any receiver, the member
+///   paths that name such a receiver, the `def`s that shadow them, and
+///   rebinding `Kernel`.
+pub(crate) fn is_dependency_symbol(symbol: &filefacts::Symbol, file_type: &str) -> bool {
+    use filefacts::Symbol;
+    fn last(name: &str) -> &str {
+        name.rsplit('.').next().unwrap_or(name)
+    }
+    let ruby = file_type == "ruby";
+    match symbol {
+        Symbol::Call {
             target: Some(name),
             args,
             ..
         } => {
             (matches!(
                 name.as_str(),
-                "require" | "import" | "__import__" | "importlib.import_module"
+                "require" | "import" | "__import__" | "import_module" | "importlib.import_module"
             ) && matches!(args.first(), Some(filefacts::Arg::String { .. })))
-                || matches!(
-                    name.rsplit(['/', '\\']).next(),
-                    Some("curl" | "wget" | "curl.exe" | "wget.exe")
-                )
-                // GLib can write a stylesheet that imports an external asset.
-                // The dependency reader needs the complete body argument after
-                // archive folding; unrelated writes need no retained symbols.
+                || matches!(tool_name(name), "curl" | "wget")
                 || (matches!(file_type, "javascript" | "typescript")
-                    && name == "GLib.file_set_contents"
-                    && matches!(args.get(1), Some(filefacts::Arg::String { value })
-                        if value.len() <= 16_384 && value.contains("@import")))
-                || (file_type == "ruby"
-                    && matches!(
-                        name.as_str(),
-                        "system"
-                            | "exec"
-                            | "Kernel.system"
-                            | "Kernel.exec"
-                            | "::Kernel.system"
-                            | "::Kernel.exec"
-                    ))
+                    && name == "GLib.file_set_contents")
+                || (ruby && matches!(last(name), "system" | "exec"))
         }
-        filefacts::Symbol::Import { .. } => file_type == "python",
-        filefacts::Symbol::Function { name, .. } => {
-            file_type == "ruby" && matches!(name.as_str(), "system" | "exec")
-        }
-        filefacts::Symbol::Bind { target, .. } => {
-            file_type == "ruby" && target.strip_prefix("::").unwrap_or(target) == "Kernel"
+        Symbol::Import { .. } => file_type == "python",
+        Symbol::Function { name, .. } => ruby && matches!(last(name), "system" | "exec"),
+        Symbol::Member {
+            path,
+            offset: Some(_),
+        } => ruby && (path.ends_with(".system") || path.ends_with(".exec")),
+        Symbol::Bind { target, .. } => {
+            ruby && target.strip_prefix("::").unwrap_or(target) == "Kernel"
         }
         _ => false,
-    });
-    symbols.shrink_to_fit();
+    }
+}
+
+/// The program a shell command word runs, as fletch's `find::shell::tool_name`
+/// reads it: past a subshell or substitution opener and any directory, and
+/// without a Windows launcher extension (`curl.exe`, `wget.CMD`).
+fn tool_name(token: &str) -> &str {
+    if token.contains("://") {
+        return token;
+    }
+    let token = token
+        .rsplit_once("$(")
+        .map_or(token, |(_, command)| command)
+        .trim_start_matches(['(', '`']);
+    let name = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    name.len()
+        .checked_sub(4)
+        .and_then(|stem| Some((name.get(..stem)?, name.get(stem..)?)))
+        .filter(|(_, ext)| {
+            [".exe", ".cmd", ".bat", ".ps1"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+        .map_or(name, |(stem, _)| stem)
 }
 
 /// Drop folded-file payloads that have no reader in compact-member mode.
@@ -1169,12 +1233,19 @@ fn retain_dependency_symbols(symbols: &mut Vec<filefacts::Symbol>, file_type: &s
 /// identity and lifecycle scripts needed by dependency discovery after archive
 /// members fold. No-op in full-retention mode: the v3 schema serializes it.
 fn drop_unread_folded_fields(file: &mut FileAnalysis, engine: &crate::Engine) {
+    if let Some(view) = file.filefacts.as_mut() {
+        // Value flow is read only while the file's own rules run (`calls`
+        // provenance, the symbol prefilter); nothing after reads it, not
+        // finalize, not the outputs, not the model, not a cache replay, which
+        // never evaluates rules again. On an npm package it was a third of
+        // the archive report, and so of every cache write and read.
+        view.flow = None;
+    }
     if !engine.compact_members() {
         return;
     }
     if let Some(view) = file.filefacts.as_mut() {
         view.retain_compact_values();
-        view.flow = None;
     }
     // Sub-notable findings never render as finding rows on any compact-path
     // surface (terminal focus starts at notable; compact traits carry no

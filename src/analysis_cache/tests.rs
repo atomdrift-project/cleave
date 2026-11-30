@@ -228,7 +228,7 @@ fn byte_identical_twins_keep_their_own_rows() {
         &key_cmd,
         &opts,
         &settings_of(&opts),
-        &for_cmd,
+        &mut for_cmd,
         revision,
     );
     report_cache_store(
@@ -236,7 +236,7 @@ fn byte_identical_twins_keep_their_own_rows() {
         &key_bat,
         &opts,
         &settings_of(&opts),
-        &for_bat,
+        &mut for_bat,
         revision,
     );
 
@@ -295,9 +295,9 @@ fn incomplete_reports_are_not_cached() {
     .enumerate()
     {
         let sha = format!("6e1d00de{:056x}", 2 * n + 1);
-        let cut_short = test_report(&sha);
+        let mut cut_short = test_report(&sha);
         cut_short.analysis_gaps.record(gap);
-        report_cache_store(&sha, "elf", &opts, &settings, &cut_short, revision);
+        report_cache_store(&sha, "elf", &opts, &settings, &mut cut_short, revision);
         assert!(lookup(&sha, &cut_short).is_none(), "{gap:?}");
 
         let sha = format!("6e1d00de{:056x}", 2 * n + 2);
@@ -305,14 +305,14 @@ fn incomplete_reports_are_not_cached() {
         let member = FileAnalysis::new(1, "a.zip!!x.so".into(), "elf".into(), sha.clone(), 1);
         member.analysis_gaps.record(gap);
         container.files.push(member);
-        report_cache_store(&sha, "elf", &opts, &settings, &container, revision);
+        report_cache_store(&sha, "elf", &opts, &settings, &mut container, revision);
         assert!(lookup(&sha, &container).is_none(), "member {gap:?}");
     }
 
     // Control: the same report without a gap is cached.
     let sha = format!("6e1d00de{:056x}", 99);
-    let complete = test_report(&sha);
-    report_cache_store(&sha, "elf", &opts, &settings, &complete, revision);
+    let mut complete = test_report(&sha);
+    report_cache_store(&sha, "elf", &opts, &settings, &mut complete, revision);
     assert!(lookup(&sha, &complete).is_some());
 }
 
@@ -329,7 +329,7 @@ fn store_keys_on_the_traits_the_analysis_ran_under() {
         "elf",
         &opts,
         &settings_of(&opts),
-        &test_report(sha),
+        &mut test_report(sha),
         ran_under,
     );
 
@@ -514,7 +514,7 @@ fn a_named_file_shares_its_report_with_its_copies() {
         "dmg",
         &opts,
         &settings,
-        &report,
+        &mut report,
         ambient_traits_revision(),
     );
 
@@ -549,7 +549,7 @@ fn a_named_file_shares_its_report_with_its_copies() {
         "dmg",
         &opts,
         &settings,
-        &nameless,
+        &mut nameless,
         ambient_traits_revision(),
     );
     assert!(lookup(other, "dmg", first).is_none());
@@ -1448,4 +1448,31 @@ fn concurrent_opens_of_an_idle_cache_all_succeed() {
         });
         assert!(failures.is_empty(), "round {round}: {failures:?}");
     }
+}
+
+/// A large report's JSON, its files serialized across the pool, reads back
+/// as the report serialized whole; the report keeps its files.
+#[test]
+fn parallel_report_json_reads_back_as_the_report() {
+    let sha = "8a1c0f3e00000000000000000000000000000000000000000000000000000000";
+    let mut report = test_report(sha);
+    for i in 0..super::PARALLEL_JSON_FILES as u32 + 3 {
+        report.files.push(FileAnalysis::new(
+            i + 1,
+            format!("/test/sample.zip!!m{i}.js"),
+            "javascript".into(),
+            sha.into(),
+            u64::from(i),
+        ));
+    }
+    let whole: serde_json::Value =
+        serde_json::from_slice(&serde_json::to_vec(&report).unwrap()).unwrap();
+    let spliced = super::report_json(&mut report).unwrap();
+    assert_eq!(report.files.len(), super::PARALLEL_JSON_FILES + 3);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&spliced).unwrap(),
+        whole
+    );
+    let read: AnalysisReport = serde_json::from_slice(&spliced).unwrap();
+    assert_eq!(read.files.len(), report.files.len());
 }

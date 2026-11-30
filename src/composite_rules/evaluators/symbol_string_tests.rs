@@ -3408,12 +3408,14 @@ fn test_eval_raw_window_finds_bounded_match() {
 /// pattern atom (so windowing is allowed) but must not full-scan.
 #[test]
 fn test_eval_raw_windows_small_js_haystack() {
-    let mut content = b"PING".to_vec();
+    // A decoy of each atom (`PONG` before `PING` cannot match), and hits on
+    // both atoms of the match: the test holds whichever one the gate picks.
+    let mut content = b"PONGPING".to_vec();
     content.extend_from_slice(&vec![b'x'; 4000]);
     let hit = content.len() as u32;
     content.extend_from_slice(b"PING----PONG");
     let mut offsets = rustc_hash::FxHashMap::default();
-    offsets.insert(0, vec![hit]);
+    offsets.insert(0, vec![hit, hit + 8]);
     let hit_result = eval_raw_regex_on(
         r"PING.{0,120}PONG",
         &content,
@@ -3424,7 +3426,7 @@ fn test_eval_raw_windows_small_js_haystack() {
     assert!(hit_result.matched, "atom at the match must window-hit");
 
     let mut decoy = rustc_hash::FxHashMap::default();
-    decoy.insert(0, vec![0]);
+    decoy.insert(0, vec![0, 4]);
     let miss = eval_raw_regex_on(
         r"PING.{0,120}PONG",
         &content,
@@ -3464,13 +3466,15 @@ fn test_eval_raw_tiny_haystack_still_full_scans() {
 /// must window. A decoy `PING` far from `PONG` must not full-scan.
 #[test]
 fn test_eval_raw_windows_sub_1kib_haystack() {
-    let mut content = b"PING".to_vec();
+    // A decoy of each atom (`PONG` before `PING` cannot match), and hits on
+    // both atoms of the match: the test holds whichever one the gate picks.
+    let mut content = b"PONGPING".to_vec();
     content.extend_from_slice(&vec![b'x'; 300]);
     let hit = content.len() as u32;
     content.extend_from_slice(b"PING----PONG");
     assert!(content.len() > 256 && content.len() < 1024);
     let mut offsets = rustc_hash::FxHashMap::default();
-    offsets.insert(0, vec![hit]);
+    offsets.insert(0, vec![hit, hit + 8]);
     let hit_result = eval_raw_regex_on(
         r"PING.{0,120}PONG",
         &content,
@@ -3481,7 +3485,7 @@ fn test_eval_raw_windows_sub_1kib_haystack() {
     assert!(hit_result.matched, "atom at the match must window-hit");
 
     let mut decoy = rustc_hash::FxHashMap::default();
-    decoy.insert(0, vec![0]);
+    decoy.insert(0, vec![0, 4]);
     let miss = eval_raw_regex_on(
         r"PING.{0,120}PONG",
         &content,

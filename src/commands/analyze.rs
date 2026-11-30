@@ -264,7 +264,14 @@ fn analyze_and_format(
 
     let mut report = prepare_output_report(lib_report);
 
-    format_report_output(&mut report, out)
+    let output = format_report_output(&mut report, out);
+    // Freeing a whole archive's report takes tens of milliseconds, and its
+    // output waits to be written; nothing waits for the memory. If the thread
+    // cannot start, the report is freed here as before.
+    let _ = std::thread::Builder::new()
+        .name("cleave-report-drop".into())
+        .spawn(move || drop(report));
+    output
 }
 
 fn format_report_output(report: &mut types::AnalysisReport, out: &Output) -> Result<String> {

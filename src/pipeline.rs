@@ -1413,7 +1413,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             file_type_key,
             options,
             engine.settings(),
-            &report,
+            &mut report,
             engine.rules().traits_revision(),
         );
     }

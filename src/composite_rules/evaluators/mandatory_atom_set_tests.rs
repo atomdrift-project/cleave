@@ -31,14 +31,12 @@ fn email_provider_family_extracts() {
         set(r".{0,64}[\w.%+-]{1,64}@(yandex|mail)\.(ru|com)\b"),
         Some(vec![("mail".into(), false), ("yandex".into(), false)])
     );
+    // Both sets are mandatory; the one expected to hit less gates. `live`
+    // occurs inside ordinary words (`alive`, `deliver`): over 56 MB of
+    // JavaScript, Python and HTML the provider set hit 611 files, `.com` 546.
     assert_eq!(
         set(r".{0,64}[\w.%+-]{1,64}@(outlook|hotmail|live|msn)\.com\b"),
-        Some(vec![
-            ("hotmail".into(), false),
-            ("live".into(), false),
-            ("msn".into(), false),
-            ("outlook".into(), false)
-        ])
+        Some(vec![(".com".into(), false)])
     );
 }
 

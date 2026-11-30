@@ -366,7 +366,7 @@ impl ArchiveAnalyzer {
             });
         }
 
-        let result = self.analyze_extracted_member_with_flight(
+        let mut result = self.analyze_extracted_member_with_flight(
             file_path,
             relative_path,
             data,
@@ -374,7 +374,7 @@ impl ArchiveAnalyzer {
             sha256,
             Some(&flight),
         );
-        match &result {
+        match &mut result {
             // Cancellation stops payload decoding, embedded-image carving and
             // YARA wherever they are, and most of those exits return a report
             // without a gap. The standalone pipeline refuses to store a

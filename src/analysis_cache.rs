@@ -1502,7 +1502,7 @@ pub(crate) fn report_cache_store(
     file_type: &str,
     options: &AnalysisOptions,
     settings: &Settings,
-    report: &AnalysisReport,
+    report: &mut AnalysisReport,
     traits_revision: i64,
 ) {
     // Validation never reads the cache (see `report_cache_lookup`), and its
@@ -1511,7 +1511,7 @@ pub(crate) fn report_cache_store(
     if yara_degraded() || evaluation_incomplete(report) || crate::validation_performance::active() {
         return;
     }
-    let Ok(json) = serde_json::to_vec(report) else {
+    let Ok(json) = report_json(report) else {
         return;
     };
     let opts_hash = typed_options_hash(options, settings, file_type);
@@ -1535,6 +1535,48 @@ pub(crate) fn report_cache_store(
         memo_key(sha256, &opts_hash, traits_revision),
         json,
     );
+}
+
+/// Reports with at least this many files serialize them across the pool.
+const PARALLEL_JSON_FILES: usize = 64;
+
+/// `report` as JSON, a large report's files serialized across the pool.
+///
+/// A whole archive's report is stored on the thread that analyzed it, once
+/// every member has finished and before anything can render it, and nearly
+/// all of it is `files`: for an npm package's 1,500 members, ~170 MB of JSON
+/// that took ~0.2 s to serialize on one thread. The files are spliced into
+/// the rest of the object, whose keys serde reads in any order; `files` is
+/// back in `report` when this returns.
+fn report_json(report: &mut AnalysisReport) -> serde_json::Result<Vec<u8>> {
+    use rayon::prelude::*;
+    if report.files.len() < PARALLEL_JSON_FILES {
+        return serde_json::to_vec(report);
+    }
+    let files = std::mem::take(&mut report.files);
+    // Without its files the report is an object with no `files` key: the
+    // field is skipped when empty.
+    let rest = serde_json::to_vec(report);
+    let parts: serde_json::Result<Vec<Vec<u8>>> =
+        files.par_iter().map(serde_json::to_vec).collect();
+    report.files = files;
+    let (mut json, parts) = (rest?, parts?);
+    if json.pop() != Some(b'}') {
+        return serde_json::to_vec(report);
+    }
+    json.reserve(parts.iter().map(|part| part.len() + 1).sum::<usize>() + 12);
+    if json.len() > 1 {
+        json.push(b',');
+    }
+    json.extend_from_slice(br#""files":["#);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            json.push(b',');
+        }
+        json.extend_from_slice(part);
+    }
+    json.extend_from_slice(b"]}");
+    Ok(json)
 }
 
 /// Look up a cached `FileAnalysis` for the given file hash and options.

@@ -16,3 +16,13 @@ fn compact_members_keep_dependency_identity_and_hooks_without_unrelated_values()
         json!({"pe":{"debug":{"pdb":{"path":"C:\\build\\agent.pdb"}}}})
     );
 }
+
+/// An unparsed oversized manifest stays marked: discovery reports it cut off.
+#[test]
+fn compact_members_keep_the_manifest_size_cap_marker() {
+    let tree = json!({"json":{"parse":{"skipped":true}},"source":{"large":"unrelated"}});
+    assert_eq!(
+        retained_dependency_values(&tree),
+        json!({"json":{"parse":{"skipped":true}}})
+    );
+}

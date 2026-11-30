@@ -22,6 +22,7 @@ use std::sync::{Arc, OnceLock};
 pub(crate) mod ast;
 mod ast_comment_view;
 mod ast_gate;
+mod byte_rank;
 pub(crate) use ast_gate::NodeTextIndex;
 pub(crate) mod binary;
 pub(crate) mod kv;
@@ -453,19 +454,41 @@ pub(crate) fn mandatory_atom_set(pattern: &str) -> Option<Vec<(String, bool)>> {
             && set.iter().all(|(a, _)| a.len() >= MIN_ATOM_LEN)
     }
 
-    /// Rank competing candidate sets from the same pattern. `min_len × count`
-    /// is a rarity-×-diversity proxy: it lets a provider-name alternation
-    /// (`{outlook, hotmail, live, msn}`, 3×4=12) beat the generic tail literal
-    /// its own pattern also offers (`".com"`, 4×1=4), while a long unique
-    /// literal (`CreateRemoteThread`, 17) still beats short junk pairs
-    /// (`{a1b, c2d}`, 6). Ties break to the longer minimum atom, then the
-    /// smaller set.
+    /// Rank competing candidate sets from the same pattern: the one expected
+    /// to hit least (see `expected_hits`) gates best. Over 56 MB of
+    /// JavaScript, Python and HTML, choosing so instead of by `min_len ×
+    /// count` (which favoured larger sets) cut the files the trait regexes'
+    /// atoms made candidates by 72%. Near-equal estimates fall back to that
+    /// score, then the longer minimum atom, then the smaller set.
     fn better(a: &[(Vec<u8>, bool)], b: &[(Vec<u8>, bool)]) -> bool {
+        let (ha, hb) = (expected_hits(a), expected_hits(b));
+        if ha * NEAR_TIE < hb || hb * NEAR_TIE < ha {
+            return ha < hb;
+        }
         let score = |s: &[(Vec<u8>, bool)]| {
             let min = s.iter().map(|(x, _)| x.len()).min().unwrap_or(0);
             (min * s.len(), min, std::cmp::Reverse(s.len()))
         };
         score(a) > score(b)
+    }
+
+    /// Estimates within this factor of each other are a tie: the byte model
+    /// cannot tell them apart (`PING` against `PONG`), and changing atoms on
+    /// noise only churns. Measured to keep 98% of the gain.
+    const NEAR_TIE: f64 = 2.0;
+
+    /// How often the set is expected to hit per byte of content: each atom's
+    /// bytes' frequencies multiplied, summed over the set. Every member is
+    /// one more way to hit, so a set of common words (`{send, add}`) loses to
+    /// one rarer literal (`tox`) its pattern also guarantees.
+    fn expected_hits(set: &[(Vec<u8>, bool)]) -> f64 {
+        set.iter()
+            .map(|(atom, ci)| {
+                atom.iter()
+                    .map(|&b| byte_rank::frequency(b, *ci))
+                    .product::<f64>()
+            })
+            .sum()
     }
 
     /// A guaranteed set plus whether every atom in it is guaranteed to occur

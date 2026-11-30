@@ -696,8 +696,8 @@ mod tests {
             });
             let mut mapper = CapabilityMapper::empty();
             mapper
-                .composite_rules
-                .push(crate::composite_rules::CompositeTrait {
+                .rules
+                .push_composite(crate::composite_rules::CompositeTrait {
                     id: "objectives/test::system-import".into(),
                     desc: "Imports the system member".into(),
                     crit: Criticality::Notable,

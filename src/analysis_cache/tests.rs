@@ -403,9 +403,9 @@ fn rules_reading(conditions: &[&str]) -> CapabilityMapper {
     let mut mapper = CapabilityMapper::empty();
     for (i, condition) in conditions.iter().enumerate() {
         let yaml = format!("id: path-rule-{i}\ndesc: Path rule\nconf: 1.0\nunless:\n{condition}");
-        mapper
-            .composite_rules
-            .push(crate::yaml::from_str::<CompositeTrait>(&yaml).expect("test composite"));
+        mapper.rules.push_composite(
+            crate::yaml::from_str::<CompositeTrait>(&yaml).expect("test composite"),
+        );
     }
     mapper
 }

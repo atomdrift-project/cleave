@@ -399,7 +399,9 @@ composite_rules:
             .iter()
             .chain(lists.negative.iter())
             .map(|&i| {
-                mapper.composite_rules[i as usize]
+                mapper
+                    .rules
+                    .composite(i as usize)
                     .id
                     .rsplit("::")
                     .next()
@@ -430,7 +432,7 @@ composite_rules:
         RuleFileType::AndroidApk,
     ] {
         let listed = ids(ft);
-        for rule in &mapper.composite_rules {
+        for rule in mapper.rules.all_composites() {
             use crate::composite_rules::debug::{EvaluationDebug, RuleType, SkipReason};
             let collector =
                 std::sync::RwLock::new(EvaluationDebug::new(&rule.id, RuleType::Composite));

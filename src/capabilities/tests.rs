@@ -1178,7 +1178,7 @@ fn test_composite_referencing_atomic_trait() {
 
     let report = test_report_with_findings(vec![test_finding("test/atomic-trait")]);
     let mut mapper = CapabilityMapper::empty();
-    mapper.composite_rules.push(composite);
+    mapper.rules.push_composite(composite);
 
     let findings = mapper.evaluate_composite_rules(
         &report,
@@ -1262,8 +1262,8 @@ fn test_composite_of_composites_two_levels() {
 
     let report = test_report_with_findings(vec![test_finding("test/atomic-trait")]);
     let mut mapper = CapabilityMapper::empty();
-    mapper.composite_rules.push(composite_a);
-    mapper.composite_rules.push(composite_b);
+    mapper.rules.push_composite(composite_a);
+    mapper.rules.push_composite(composite_b);
 
     let findings = mapper.evaluate_composite_rules(
         &report,
@@ -1321,14 +1321,14 @@ fn test_composite_three_level_chain() {
     let report = test_report_with_findings(vec![test_finding("level/zero")]);
     let mut mapper = CapabilityMapper::empty();
     mapper
-        .composite_rules
-        .push(make_composite("level/one", "level/zero"));
+        .rules
+        .push_composite(make_composite("level/one", "level/zero"));
     mapper
-        .composite_rules
-        .push(make_composite("level/two", "level/one"));
+        .rules
+        .push_composite(make_composite("level/two", "level/one"));
     mapper
-        .composite_rules
-        .push(make_composite("level/three", "level/two"));
+        .rules
+        .push_composite(make_composite("level/three", "level/two"));
 
     let findings = mapper.evaluate_composite_rules(
         &report,
@@ -1416,8 +1416,8 @@ fn test_composite_circular_dependency_handled() {
 
     let report = test_report_with_findings(vec![]);
     let mut mapper = CapabilityMapper::empty();
-    mapper.composite_rules.push(composite_a);
-    mapper.composite_rules.push(composite_b);
+    mapper.rules.push_composite(composite_a);
+    mapper.rules.push_composite(composite_b);
 
     let start = std::time::Instant::now();
     let findings = mapper.evaluate_composite_rules(
@@ -1474,7 +1474,7 @@ fn test_composite_prefix_matching_in_chain() {
     // Report has specific trait under discovery/system/
     let report = test_report_with_findings(vec![test_finding("discovery/system/hostname")]);
     let mut mapper = CapabilityMapper::empty();
-    mapper.composite_rules.push(composite);
+    mapper.rules.push_composite(composite);
 
     let findings = mapper.evaluate_composite_rules(
         &report,
@@ -1533,7 +1533,7 @@ fn test_composite_requires_count_in_chain() {
 
     let report = test_report_with_findings(vec![test_finding("feat/a"), test_finding("feat/c")]);
     let mut mapper = CapabilityMapper::empty();
-    mapper.composite_rules.push(composite);
+    mapper.rules.push_composite(composite);
 
     let findings = mapper.evaluate_composite_rules(
         &report,

@@ -980,9 +980,9 @@ impl RawContentRegexIndex {
                     // sharing a trait_idx give any-of semantics for free: a hit
                     // on any atom marks the trait a candidate. Non-UTF-8 or
                     // inextractable sets stay ungated (eval_raw scans directly).
-                    let atoms = super::super::derivation_memo::mandatory_atom_set(regex_str);
+                    let atoms = super::super::derivation_memo::shared_atom_set(regex_str);
                     if let Some(atoms) = atoms {
-                        for (literal, atom_ci) in &atoms {
+                        for (literal, atom_ci) in atoms.iter() {
                             let make = || WordPattern {
                                 word: literal.clone(),
                                 case_insensitive: *case_insensitive || *atom_ci,

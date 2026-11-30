@@ -189,7 +189,8 @@ fn compiled_text_prefilter_uses_stored_strings() {
     assert!(!prefilter.source_text_prefiltered);
     for suffix in ["exact", "substr"] {
         let idx = mapper
-            .trait_definitions
+            .rules
+            .all_traits()
             .iter()
             .position(|t| t.id == format!("test/compiled::{suffix}"))
             .unwrap();

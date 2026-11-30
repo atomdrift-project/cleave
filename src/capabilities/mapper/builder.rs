@@ -50,8 +50,7 @@ impl super::CapabilityMapper {
     #[must_use]
     pub(crate) fn empty() -> Self {
         Self {
-            trait_definitions: Vec::new(),
-            composite_rules: Vec::new(),
+            rules: super::store::RuleStore::default(),
             indexes: std::sync::Arc::new(std::sync::OnceLock::new()),
             unless_index: std::sync::Arc::new(std::sync::OnceLock::new()),
             text_indexes: std::sync::Arc::default(),
@@ -141,9 +140,10 @@ impl super::CapabilityMapper {
             return self;
         }
 
-        let traits_total = self.trait_definitions.len();
+        let traits_total = self.rules.trait_count();
         let traits_kept = self
-            .trait_definitions
+            .rules
+            .all_traits()
             .iter()
             .filter(|t| platforms_intersect(&t.platforms, &self.platforms))
             .count();

@@ -742,7 +742,7 @@ impl super::CapabilityMapper {
         // declares none.
         let candidate = |finding: &Finding| {
             let &idx = self.trait_id_map.get(finding.id.as_str())?;
-            let rule = &self.trait_definitions[idx];
+            let rule = self.rules.trait_def(idx);
             rule.downgrade
                 .as_ref()
                 .is_some_and(|d| d.scope != Some(crate::composite_rules::Scope::Parent))
@@ -828,12 +828,14 @@ impl super::CapabilityMapper {
                         )
                     })
                 };
-            self.trait_definitions
+            self.rules
+                .all_traits()
                 .iter()
                 .filter(|rule| rule.unless.is_some() && has_parent_scope(rule.downgrade.as_ref()))
                 .map(|rule| rule.id.as_str())
                 .chain(
-                    self.composite_rules
+                    self.rules
+                        .all_composites()
                         .iter()
                         .filter(|rule| {
                             rule.unless.is_some() && has_parent_scope(rule.downgrade.as_ref())
@@ -1011,18 +1013,18 @@ impl super::CapabilityMapper {
                 }
                 let before = finding.trait_refs.len();
                 finding.trait_refs.retain(|r| !removed.contains(r.as_str()));
-                let composite_invalidated = self
-                    .composite_rules
-                    .iter()
-                    .find(|rule| rule.id == finding.id.as_str())
+                // By id through the index: a scan of every composite per
+                // finding was quadratic in a large report.
+                let composite = self
+                    .composite_id_index()
+                    .get(finding.id.as_str())
+                    .map(|&idx| self.rules.composite(idx));
+                let composite_invalidated = composite
                     .is_some_and(|rule| !self.composite_trait_legs_still_match(rule, &current_ids));
                 if composite_invalidated {
                     orphaned.insert(finding.id.clone());
                 } else if finding.trait_refs.is_empty() && before > 0 {
-                    match self
-                        .composite_rules
-                        .iter()
-                        .find(|rule| rule.id == finding.id.as_str())
+                    match composite
                         .and_then(|rule| self.trait_legs_resatisfying(rule, &current_ids))
                     {
                         Some(legs) => finding.trait_refs = legs,
@@ -1162,13 +1164,15 @@ impl super::CapabilityMapper {
         self.unless_index.get_or_init(|| {
             let mut index = super::UnlessIndex::default();
             let traits = self
-                .trait_definitions
+                .rules
+                .all_traits()
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| t.unless.is_some())
                 .map(|(i, t)| (t.id.as_str(), super::UnlessSource::Trait(i)));
             let composites = self
-                .composite_rules
+                .rules
+                .all_composites()
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| r.unless.is_some())
@@ -1187,8 +1191,8 @@ impl super::CapabilityMapper {
     /// is unreachable in practice.
     fn unless_conditions(&self, source: super::UnlessSource) -> &[Condition] {
         match source {
-            super::UnlessSource::Trait(i) => self.trait_definitions[i].unless.as_deref(),
-            super::UnlessSource::Composite(i) => self.composite_rules[i].unless.as_deref(),
+            super::UnlessSource::Trait(i) => self.rules.trait_def(i).unless.as_deref(),
+            super::UnlessSource::Composite(i) => self.rules.composite(i).unless.as_deref(),
         }
         .unwrap_or_default()
     }

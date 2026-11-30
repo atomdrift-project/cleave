@@ -1390,8 +1390,7 @@ impl super::CapabilityMapper {
             .for_each(|rule| rule.populate_required_traits(&trait_id_map));
 
         Self {
-            trait_definitions,
-            composite_rules,
+            rules: super::store::RuleStore::new(trait_definitions, composite_rules),
             indexes: std::sync::Arc::new(std::sync::OnceLock::new()),
             unless_index: std::sync::Arc::new(std::sync::OnceLock::new()),
             text_indexes: std::sync::Arc::default(),

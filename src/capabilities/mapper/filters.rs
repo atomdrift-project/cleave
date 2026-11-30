@@ -30,7 +30,7 @@ impl super::CapabilityMapper {
         if let Some(rule) = self
             .composite_id_index()
             .get(finding_id)
-            .map(|&i| &self.composite_rules[i])
+            .map(|&i| self.rules.composite(i))
         {
             // A rule is only low-value if it's a simple OR (any: with needs: 1)
             // and has no other positive conditions (all:).
@@ -253,7 +253,7 @@ impl Held {
             .composite_id_index()
             .get(finding.id.as_str())
             .map_or(Scope::File, |&i| {
-                mapper.composite_rules[i].effective_scope()
+                mapper.rules.composite(i).effective_scope()
             });
         let refs = finding.trait_refs.iter().cloned();
         self.own.extend(refs.clone());

@@ -201,14 +201,14 @@ impl SymbolMatchIndex {
             [FxHashMap::default(), FxHashMap::default()];
         let mut fallback_atom_to_fallbacks: [Vec<Vec<u32>>; 2] = [Vec::new(), Vec::new()];
         for (fi, pattern) in regex_fallback_patterns.iter().enumerate() {
-            let Some(atoms) = super::super::derivation_memo::mandatory_atom_set(pattern) else {
+            let Some(atoms) = super::super::derivation_memo::shared_atom_set(pattern) else {
                 continue;
             };
             if atoms.is_empty() || atoms.iter().any(|(a, _)| a.is_empty()) {
                 continue;
             }
             regex_fallback_gated[fi] = true;
-            for (atom, ci) in &atoms {
+            for (atom, ci) in atoms.iter() {
                 let k = usize::from(*ci);
                 let key = if *ci {
                     atom.to_ascii_lowercase()

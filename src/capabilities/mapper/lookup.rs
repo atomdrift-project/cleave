@@ -11,14 +11,14 @@ impl super::CapabilityMapper {
     /// Get the number of loaded composite rules
     #[must_use]
     pub(crate) fn composite_rules_count(&self) -> usize {
-        self.composite_rules.len()
+        self.rules.composite_count()
     }
 
     /// Get a reference to the composite rules (for graph generation and analysis)
     #[must_use]
     #[cfg(feature = "lint")]
     pub(crate) fn composite_rules(&self) -> &[CompositeTrait] {
-        &self.composite_rules
+        self.rules.all_composites()
     }
 
     /// The analysis-cache revision every result this mapper produces must be
@@ -33,19 +33,21 @@ impl super::CapabilityMapper {
     /// Get the number of loaded trait definitions
     #[must_use]
     pub(crate) fn trait_definitions_count(&self) -> usize {
-        self.trait_definitions.len()
+        self.rules.trait_count()
     }
 
     /// Get a reference to the trait definitions (for debugging/testing)
     #[must_use]
     pub(crate) fn trait_definitions(&self) -> &[TraitDefinition] {
-        &self.trait_definitions
+        self.rules.all_traits()
     }
 
     /// Find a trait definition by ID
     #[must_use]
     #[cfg(feature = "lint")]
     pub(crate) fn find_trait(&self, id: &str) -> Option<&TraitDefinition> {
-        self.trait_definitions.iter().find(|t| t.id == id)
+        self.trait_id_map
+            .get(id)
+            .map(|&idx| self.rules.trait_def(idx))
     }
 }

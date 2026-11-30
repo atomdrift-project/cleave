@@ -85,7 +85,7 @@ impl CapabilityMapper {
     #[must_use]
     pub(crate) fn rule_shapes(&self) -> BTreeMap<String, RuleShape> {
         let mut shapes = BTreeMap::new();
-        for t in &self.trait_definitions {
+        for t in self.rules.all_traits() {
             let mut conditions = condition_shape(&t.r#if);
             if let Some(unless) = &t.unless
                 && !unless.is_empty()
@@ -103,7 +103,7 @@ impl CapabilityMapper {
                 },
             );
         }
-        for c in &self.composite_rules {
+        for c in self.rules.all_composites() {
             let mut parts = Vec::new();
             if let Some(all) = &c.all
                 && !all.is_empty()

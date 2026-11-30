@@ -74,7 +74,7 @@ fn report() -> AnalysisReport {
 fn ids(mapper: &CapabilityMapper, indices: impl IntoIterator<Item = usize>) -> Vec<String> {
     let mut ids: Vec<String> = indices
         .into_iter()
-        .map(|i| mapper.trait_definitions[i].id.clone())
+        .map(|i| mapper.rules.trait_def(i).id.clone())
         .collect();
     ids.sort();
     ids
@@ -117,7 +117,8 @@ fn a_file_types_index_matches_what_the_full_one_does_for_its_traits() {
             "test/mixed::pe-substr"
         };
         let other = per_type
-            .trait_definitions
+            .rules
+            .all_traits()
             .iter()
             .position(|t| t.id == other)
             .unwrap();
@@ -132,7 +133,8 @@ fn the_classification_covers_every_trait_whatever_was_indexed() {
     let kinds = &mapper.match_indexes().kinds;
     let position = |id: &str| {
         mapper
-            .trait_definitions
+            .rules
+            .all_traits()
             .iter()
             .position(|t| t.id == id)
             .unwrap()

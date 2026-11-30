@@ -38,7 +38,7 @@ mod tiny_text_tests;
 use crate::capabilities::indexes::{
     RawContentRegexIndex, StringMatchIndex, SymbolMatchIndex, TraitIndex,
 };
-use crate::composite_rules::{CompositeTrait, FileType as RuleFileType, Platform, TraitDefinition};
+use crate::composite_rules::{FileType as RuleFileType, Platform, TraitDefinition};
 use rayon::prelude::*;
 
 /// The four match indexes, built together as a pure function of the mapper's
@@ -197,8 +197,8 @@ pub(super) struct CompositeTypeLists {
 /// Also supports trait definitions and composite rules that combine traits
 #[derive(Clone, Debug)]
 pub struct CapabilityMapper {
-    pub(super) trait_definitions: Vec<TraitDefinition>,
-    pub(crate) composite_rules: Vec<CompositeTrait>,
+    /// Every rule, by load-order index (see [`store`]).
+    pub(crate) rules: store::RuleStore,
     /// The four trait match indexes, built lazily on the first analysis (see
     /// [`Self::match_indexes`]). `Arc` so a cloned mapper — the analyzers clone
     /// it per file — shares a single build rather than repeating it.
@@ -485,7 +485,7 @@ impl CapabilityMapper {
             }
         }
         // Built before any lock is taken, as in `match_indexes`: it fans out.
-        let traits = &self.trait_definitions;
+        let traits = self.rules.all_traits();
         let built = Arc::new(TextIndexes::build(traits, &self.platforms, &|idx| {
             crate::composite_rules::FileType::rule_applies_to(&traits[idx].r#for, file_type)
         }));
@@ -504,7 +504,7 @@ impl CapabilityMapper {
             return Arc::clone(all);
         }
         let built = Arc::new(TextIndexes::build(
-            &self.trait_definitions,
+            self.rules.all_traits(),
             &self.platforms,
             &|_| true,
         ));
@@ -519,7 +519,7 @@ impl CapabilityMapper {
     /// only its type's traits, a fraction of the ~100k.
     fn signature(&self, idx: usize) -> &content_signature::Requirement {
         self.match_indexes().signatures[idx]
-            .get_or_init(|| content_signature::Requirement::of(&self.trait_definitions[idx]))
+            .get_or_init(|| content_signature::Requirement::of(self.rules.trait_def(idx)))
     }
 
     pub(super) fn match_indexes(&self) -> &MatchIndexes {
@@ -527,7 +527,7 @@ impl CapabilityMapper {
         if let Some(built) = self.indexes.get() {
             return built;
         }
-        let built = MatchIndexes::build(&self.trait_definitions, &self.platforms);
+        let built = MatchIndexes::build(self.rules.all_traits(), &self.platforms);
         // The closure only moves an already-built value, so a racing caller
         // blocks for a move rather than for a multi-second parallel build.
         self.indexes.get_or_init(|| built)
@@ -550,7 +550,8 @@ impl CapabilityMapper {
     fn eval_flags(&self, proximity_refs: &TraitRefIndex) -> Vec<u16> {
         use crate::composite_rules::{Condition, RawQuery, TextQuery};
         let indexes = self.match_indexes();
-        self.trait_definitions
+        self.rules
+            .all_traits()
             .par_iter()
             .enumerate()
             .map(|(idx, t)| {
@@ -689,7 +690,7 @@ impl CapabilityMapper {
                                         || {
                                             self.composite_ref_gate.get_or_init(|| {
                                                 evaluate_composites::CompositeRefGate::build(
-                                                    &self.composite_rules,
+                                                    self.rules.all_composites(),
                                                 )
                                             });
                                         },
@@ -742,7 +743,8 @@ impl CapabilityMapper {
         // Each rule's references, read across the pool: `near:` composites'
         // seed the index, every other rule's wait to be reached.
         let composites: Vec<(bool, &str, BTreeSet<String>)> = self
-            .composite_rules
+            .rules
+            .all_composites()
             .par_iter()
             .map(|rule| {
                 let mut refs = BTreeSet::new();
@@ -755,7 +757,8 @@ impl CapabilityMapper {
             .filter(|(_, _, refs)| !refs.is_empty())
             .collect();
         let atoms: Vec<(&str, BTreeSet<String>)> = self
-            .trait_definitions
+            .rules
+            .all_traits()
             .par_iter()
             .filter_map(|atom| {
                 let mut refs = BTreeSet::new();
@@ -827,7 +830,7 @@ impl CapabilityMapper {
         let list: Vec<usize> = applicable
             .into_iter()
             .filter(|&idx| {
-                let t = &self.trait_definitions[idx];
+                let t = self.rules.trait_def(idx);
                 t.r#if.can_match_file_type(&file_type)
                     && t.has_trait_dependency() == dependent_only
                     // Platform gate folded here too: the evaluation context's
@@ -848,7 +851,8 @@ impl CapabilityMapper {
     /// Index-aligned `trait_ref_ids()` for every trait definition, built once.
     pub(super) fn trait_ref_ids_for(&self, idx: usize) -> &[String] {
         let memo = self.trait_ref_ids_memo.get_or_init(|| {
-            self.trait_definitions
+            self.rules
+                .all_traits()
                 .iter()
                 .map(|t| t.trait_ref_ids().into_iter().map(str::to_string).collect())
                 .collect()
@@ -868,7 +872,7 @@ impl CapabilityMapper {
             return Arc::clone(hit);
         }
         let mut lists = CompositeTypeLists::default();
-        for (i, rule) in self.composite_rules.iter().enumerate() {
+        for (i, rule) in self.rules.all_composites().iter().enumerate() {
             if !crate::composite_rules::platforms_intersect(&rule.platforms, &self.platforms) {
                 continue;
             }
@@ -909,8 +913,8 @@ impl CapabilityMapper {
     pub(super) fn doomed_skip_index(&self) -> &doomed_skip::DoomedSkipIndex {
         self.doomed_skip.get_or_init(|| {
             doomed_skip::DoomedSkipIndex::build(
-                &self.trait_definitions,
-                &self.composite_rules,
+                self.rules.all_traits(),
+                self.rules.all_composites(),
                 &self.trait_id_map,
             )
         })
@@ -920,7 +924,8 @@ impl CapabilityMapper {
     /// use (see the field doc).
     pub(super) fn composite_id_index(&self) -> &rustc_hash::FxHashMap<String, usize> {
         self.composite_id_index.get_or_init(|| {
-            self.composite_rules
+            self.rules
+                .all_composites()
                 .iter()
                 .enumerate()
                 .map(|(i, r)| (r.id.clone(), i))
@@ -934,7 +939,7 @@ impl CapabilityMapper {
     pub(crate) fn kv_sibling_basenames(&self) -> &std::collections::BTreeSet<String> {
         self.kv_sibling_basenames.get_or_init(|| {
             let mut out = std::collections::BTreeSet::new();
-            for t in &self.trait_definitions {
+            for t in self.rules.all_traits() {
                 t.r#if.collect_kv_sibling_basenames(&mut out);
                 for c in t.unless.iter().flatten() {
                     c.collect_kv_sibling_basenames(&mut out);
@@ -943,7 +948,7 @@ impl CapabilityMapper {
                     d.collect_kv_sibling_basenames(&mut out);
                 }
             }
-            for r in &self.composite_rules {
+            for r in self.rules.all_composites() {
                 for c in r
                     .all
                     .iter()
@@ -969,7 +974,7 @@ impl CapabilityMapper {
     pub(crate) fn trait_ref_index(&self) -> &TraitRefIndex {
         self.trait_ref_index.get_or_init(|| {
             let mut raw = std::collections::BTreeSet::new();
-            for t in &self.trait_definitions {
+            for t in self.rules.all_traits() {
                 t.r#if.collect_trait_refs(&mut raw);
                 for c in t.unless.iter().flatten() {
                     c.collect_trait_refs(&mut raw);
@@ -978,7 +983,7 @@ impl CapabilityMapper {
                     d.collect_trait_refs(&mut raw);
                 }
             }
-            for r in &self.composite_rules {
+            for r in self.rules.all_composites() {
                 for c in r
                     .all
                     .iter()
@@ -1001,7 +1006,7 @@ impl CapabilityMapper {
     fn path_inputs(&self) -> &[crate::composite_rules::PathInput] {
         self.path_inputs.get_or_init(|| {
             let mut out = Vec::new();
-            for t in &self.trait_definitions {
+            for t in self.rules.all_traits() {
                 t.r#if.collect_path_inputs(&mut out);
                 for c in t.unless.iter().flatten() {
                     c.collect_path_inputs(&mut out);
@@ -1012,7 +1017,7 @@ impl CapabilityMapper {
                     }
                 }
             }
-            for r in &self.composite_rules {
+            for r in self.rules.all_composites() {
                 for c in r
                     .all
                     .iter()
@@ -1059,7 +1064,7 @@ impl CapabilityMapper {
                 r#for.contains(&FileType::All) || r#for.iter().any(FileType::is_archive)
             };
             let mut raw = std::collections::BTreeSet::new();
-            for t in &self.trait_definitions {
+            for t in self.rules.all_traits() {
                 if !container_capable(&t.r#for) {
                     continue;
                 }
@@ -1071,7 +1076,7 @@ impl CapabilityMapper {
                     d.collect_trait_refs(&mut raw);
                 }
             }
-            for r in &self.composite_rules {
+            for r in self.rules.all_composites() {
                 if !container_capable(&r.r#for) {
                     continue;
                 }
@@ -1117,7 +1122,7 @@ impl CapabilityMapper {
         rayon::join(
             || indexes.raw_content_regex_index.warm(),
             || {
-                (0..self.trait_definitions.len())
+                (0..self.rules.trait_count())
                     .into_par_iter()
                     .for_each(|idx| {
                         self.signature(idx);
@@ -1157,7 +1162,7 @@ mod path_ref_tests {
             let mut mapper = CapabilityMapper::empty();
             let yaml = format!("id: context\ndesc: Context\nconf: 1.0\n{condition}");
             let rule: CompositeTrait = crate::yaml::from_str(&yaml).expect("test composite");
-            mapper.composite_rules.push(rule);
+            mapper.rules.push_composite(rule);
             assert!(
                 !mapper.paths_equivalent("pkg/lib.rs", "pkg/vendor/lib.rs"),
                 "{condition}"
@@ -1483,6 +1488,7 @@ mod load_validators;
 pub(crate) mod loader_directory;
 pub(crate) mod loader_yaml;
 pub(crate) mod lookup;
+pub(crate) mod store;
 
 /// Bit names for [`CapabilityMapper::trait_eval_flags`].
 pub(super) mod flags {
@@ -1513,7 +1519,7 @@ mod proximity_offset_tests {
             ("test::run", r"task\.(run|execute)\(\)"),
             ("test::remote", r"remote\.install\(\)"),
         ] {
-            mapper.trait_definitions.push(TraitDefinition {
+            mapper.rules.push_trait(TraitDefinition {
                 id: id.into(),
                 desc: id.into(),
                 r#if: Condition::Text(TextQuery {
@@ -1523,19 +1529,21 @@ mod proximity_offset_tests {
                 ..Default::default()
             });
         }
-        mapper.composite_rules.push(CompositeTrait {
-            id: "test::cluster".into(),
-            all: Some(vec![
-                Condition::Trait {
-                    id: "test::run".into(),
-                },
-                Condition::Trait {
-                    id: "test::remote".into(),
-                },
-            ]),
-            near_bytes: Some(64),
-            ..Default::default()
-        });
+        mapper
+            .rules
+            .push_composite(crate::composite_rules::CompositeTrait {
+                id: "test::cluster".into(),
+                all: Some(vec![
+                    Condition::Trait {
+                        id: "test::run".into(),
+                    },
+                    Condition::Trait {
+                        id: "test::remote".into(),
+                    },
+                ]),
+                near_bytes: Some(64),
+                ..Default::default()
+            });
         for (suffix, expected) in [
             ("remote.install(); task.run();", true),
             ("remote.install(); task.execute();", true),
@@ -1558,7 +1566,7 @@ mod proximity_offset_tests {
                 None,
                 None,
             );
-            let matched = mapper.composite_rules[0].evaluate(&ctx);
+            let matched = mapper.rules.composite(0).evaluate(&ctx);
             assert_eq!(matched.is_some(), expected);
             if let Some(finding) = matched {
                 for item in finding.evidence.iter().filter(|item| item.method == "raw") {
@@ -1605,27 +1613,29 @@ mod proximity_offset_tests {
                 },
             ),
         ] {
-            mapper.trait_definitions.push(TraitDefinition {
+            mapper.rules.push_trait(TraitDefinition {
                 id: id.into(),
                 desc: id.into(),
                 r#if: Condition::Text(query),
                 ..Default::default()
             });
         }
-        mapper.composite_rules.push(CompositeTrait {
-            id: "test::rev-near-b85".into(),
-            all: Some(vec![
-                Condition::Trait {
-                    id: "test::rev".into(),
-                },
-                Condition::Trait {
-                    id: "test::b85".into(),
-                },
-            ]),
-            near_bytes,
-            near_lines,
-            ..Default::default()
-        });
+        mapper
+            .rules
+            .push_composite(crate::composite_rules::CompositeTrait {
+                id: "test::rev-near-b85".into(),
+                all: Some(vec![
+                    Condition::Trait {
+                        id: "test::rev".into(),
+                    },
+                    Condition::Trait {
+                        id: "test::b85".into(),
+                    },
+                ]),
+                near_bytes,
+                near_lines,
+                ..Default::default()
+            });
         let mut report = AnalysisReport::new(TargetInfo {
             path: "x.py".into(),
             file_type: "python".into(),
@@ -1653,7 +1663,7 @@ mod proximity_offset_tests {
             None,
             None,
         );
-        mapper.composite_rules[0].evaluate(&ctx).is_some()
+        mapper.rules.composite(0).evaluate(&ctx).is_some()
     }
 
     #[test]

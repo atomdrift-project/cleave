@@ -138,8 +138,7 @@ impl DoomedSkipIndex {
     pub(super) fn should_skip(
         &self,
         trait_idx: usize,
-        traits: &[TraitDefinition],
-        composites: &[CompositeTrait],
+        rules: &super::store::RuleStore,
         mapper_platforms: &[Platform],
         ctx: &crate::composite_rules::EvaluationContext<'_>,
         indexes: &MatchIndexes,
@@ -156,8 +155,8 @@ impl DoomedSkipIndex {
         let raw_text = file_type.uses_raw_text_search_in(ctx.report);
         let mut applies = false;
         for consumer in list {
-            if !composites
-                .get(consumer.composite_idx)
+            if !rules
+                .get_composite(consumer.composite_idx)
                 .is_some_and(|rule| composite_applies(rule, mapper_platforms, file_type))
             {
                 continue;
@@ -166,7 +165,7 @@ impl DoomedSkipIndex {
             if !consumer.other_partners.iter().any(|&p| {
                 partner_cannot_match(
                     p,
-                    traits,
+                    rules,
                     mapper_platforms,
                     file_type,
                     raw_text,
@@ -360,14 +359,14 @@ fn trait_applies_to_file(
 
 fn partner_cannot_match(
     partner_idx: usize,
-    traits: &[TraitDefinition],
+    rules: &super::store::RuleStore,
     mapper_platforms: &[Platform],
     file_type: FileType,
     raw_text: bool,
     indexes: &MatchIndexes,
     cache: &TraitEvalCache<'_>,
 ) -> bool {
-    let Some(def) = traits.get(partner_idx) else {
+    let Some(def) = rules.get_trait(partner_idx) else {
         return true;
     };
     if !trait_applies_to_file(def, mapper_platforms, file_type) {

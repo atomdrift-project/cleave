@@ -12,7 +12,7 @@ mod tests {
     /// Helper to create a test mapper with specific composite rules
     fn create_test_mapper_with_rules(rules: Vec<CompositeTrait>) -> CapabilityMapper {
         let mut mapper = CapabilityMapper::empty();
-        mapper.composite_rules = rules;
+        mapper.rules.set_composites(rules);
         mapper
     }
 

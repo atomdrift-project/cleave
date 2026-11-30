@@ -378,16 +378,16 @@ impl PathTraitIndex {
             };
             // Atoms of the pattern `lazy_regex` actually compiled.
             let atoms = if pt.case_insensitive {
-                crate::capabilities::derivation_memo::mandatory_atom_set(&format!("(?i){raw}"))
+                crate::capabilities::derivation_memo::shared_atom_set(&format!("(?i){raw}"))
             } else {
-                crate::capabilities::derivation_memo::mandatory_atom_set(raw)
+                crate::capabilities::derivation_memo::shared_atom_set(raw)
             };
             let Some(atoms) = atoms else { continue };
             if atoms.is_empty() || atoms.iter().any(|(a, _)| a.is_empty()) {
                 continue;
             }
             gated[ti] = true;
-            for (atom, ci) in &atoms {
+            for (atom, ci) in atoms.iter() {
                 let k = usize::from(*ci);
                 let key = if *ci {
                     atom.to_ascii_lowercase()
@@ -517,11 +517,11 @@ impl super::CapabilityMapper {
         let has_parent_downgrade = |finding: &Finding| {
             self.trait_id_map
                 .get(finding.id.as_str())
-                .and_then(|&idx| self.trait_definitions[idx].downgrade.as_ref())
+                .and_then(|&idx| self.rules.trait_def(idx).downgrade.as_ref())
                 .or_else(|| {
                     composite_by_id
                         .get(finding.id.as_str())
-                        .and_then(|&idx| self.composite_rules[idx].downgrade.as_ref())
+                        .and_then(|&idx| self.rules.composite(idx).downgrade.as_ref())
                 })
                 .is_some_and(|downgrade| {
                     matches!(
@@ -741,7 +741,7 @@ impl super::CapabilityMapper {
             use rayon::prelude::*;
             let evaluate = |&i: &u32| {
                 let pos = i as usize;
-                let rule = &self.composite_rules[pos];
+                let rule = self.rules.composite(pos);
                 if !candidates.contains(pos)
                     || seen_rules[pos]
                     || !matched_bits.contains_all(&rule.required_trait_indices)
@@ -768,14 +768,14 @@ impl super::CapabilityMapper {
         // Track which composite IDs have already matched (including original findings)
         let gate = self
             .composite_ref_gate
-            .get_or_init(|| CompositeRefGate::build(&self.composite_rules));
+            .get_or_init(|| CompositeRefGate::build(self.rules.all_composites()));
         let mut candidates = gate.unconditional.clone();
-        let mut matched_bits = TraitBitSet::with_capacity(self.trait_definitions.len());
+        let mut matched_bits = TraitBitSet::with_capacity(self.rules.trait_count());
         // Seeded from the findings already present (one probe per finding,
         // never a pass over the rule set: that pass, per archive member, cost
         // more than the string-set checks it replaced).
         let composite_by_id = self.composite_id_index();
-        let mut seen_rules: Vec<bool> = vec![false; self.composite_rules.len()];
+        let mut seen_rules: Vec<bool> = vec![false; self.rules.composite_count()];
         for finding in report.findings.iter().chain(layer_findings) {
             if let Some(&pos) = composite_by_id.get(finding.id.as_str()) {
                 seen_rules[pos] = true;
@@ -1018,7 +1018,7 @@ impl super::CapabilityMapper {
                     // already fired at match time is not applied twice.
                     let rule = composite_map
                         .get(finding.id.as_str())
-                        .map(|&i| &self.composite_rules[i])?;
+                        .map(|&i| self.rules.composite(i))?;
                     let downgrade_rules = rule.downgrade.as_ref()?;
                     if downgrade_rules.scope == Some(crate::composite_rules::Scope::Parent) {
                         return None;
@@ -1098,10 +1098,10 @@ impl super::CapabilityMapper {
             let atomic = self
                 .trait_id_map
                 .get(id)
-                .and_then(|&idx| self.trait_definitions[idx].downgrade.as_ref());
+                .and_then(|&idx| self.rules.trait_def(idx).downgrade.as_ref());
             let composite = composite_by_id
                 .get(id)
-                .and_then(|&idx| self.composite_rules[idx].downgrade.as_ref());
+                .and_then(|&idx| self.rules.composite(idx).downgrade.as_ref());
             atomic.is_some_and(downgrade_spans_container)
                 || composite.is_some_and(downgrade_spans_container)
         };
@@ -1135,7 +1135,7 @@ impl super::CapabilityMapper {
             // Atomic traits first: look up the TraitDefinition by id and
             // re-evaluate its downgrade clause if any.
             if let Some(&idx) = self.trait_id_map.get(finding.id.as_str()) {
-                let trait_def = &self.trait_definitions[idx];
+                let trait_def = self.rules.trait_def(idx);
                 if let Some(downgrade) = &trait_def.downgrade
                     && downgrade_spans_container(downgrade)
                 {
@@ -1151,7 +1151,7 @@ impl super::CapabilityMapper {
             // Composite rules: same dance, but against composite_rules.
             if let Some(rule) = composite_by_id
                 .get(finding.id.as_str())
-                .map(|&i| &self.composite_rules[i])
+                .map(|&i| self.rules.composite(i))
                 && let Some(downgrade) = &rule.downgrade
                 && downgrade_spans_container(downgrade)
             {
@@ -1210,11 +1210,11 @@ impl super::CapabilityMapper {
             let downgrade = self
                 .trait_id_map
                 .get(finding.id.as_str())
-                .and_then(|&idx| self.trait_definitions[idx].downgrade.as_ref())
+                .and_then(|&idx| self.rules.trait_def(idx).downgrade.as_ref())
                 .or_else(|| {
                     composite_by_id
                         .get(finding.id.as_str())
-                        .and_then(|&idx| self.composite_rules[idx].downgrade.as_ref())
+                        .and_then(|&idx| self.rules.composite(idx).downgrade.as_ref())
                 });
             if let Some(downgrade) = downgrade
                 && matches!(
@@ -1231,11 +1231,11 @@ impl super::CapabilityMapper {
                     &file_or_parent_ctx
                 };
                 let new_crit = if let Some(&idx) = self.trait_id_map.get(finding.id.as_str()) {
-                    let rule = &self.trait_definitions[idx];
+                    let rule = self.rules.trait_def(idx);
                     rule.evaluate_downgrade(downgrade, &rule.crit, ctx)
                 } else if let Some(rule) = composite_by_id
                     .get(finding.id.as_str())
-                    .map(|&idx| &self.composite_rules[idx])
+                    .map(|&idx| self.rules.composite(idx))
                 {
                     rule.evaluate_downgrade(downgrade, &rule.crit, ctx)
                 } else {
@@ -1282,7 +1282,7 @@ impl super::CapabilityMapper {
 
         let index = self
             .path_trait_index
-            .get_or_init(|| PathTraitIndex::build(&self.trait_definitions));
+            .get_or_init(|| PathTraitIndex::build(self.rules.all_traits()));
 
         // One atom sweep over the entry names nominates (trait, entry) pairs
         // for the gated regex traits. Scoped targets (basename / dirname) are
@@ -1356,7 +1356,7 @@ impl super::CapabilityMapper {
                     }
                 })
             }?;
-            let trait_def = &self.trait_definitions[pt.trait_idx];
+            let trait_def = self.rules.trait_def(pt.trait_idx);
             Some(Finding {
                 precomputed_spans: None,
                 src: None,
@@ -1423,7 +1423,7 @@ impl super::CapabilityMapper {
         findings.retain(|finding| {
             self.trait_id_map
                 .get(finding.id.as_str())
-                .and_then(|&idx| self.trait_definitions.get(idx))
+                .and_then(|&idx| self.rules.get_trait(idx))
                 .is_some_and(|definition| {
                     rule_file_types.iter().all(|&ft| {
                         crate::composite_rules::FileType::rule_applies_to(&definition.r#for, ft)
@@ -1480,7 +1480,7 @@ impl super::CapabilityMapper {
         // Track which composite IDs have already matched
         let mut seen_ids: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
         let composite_by_id = self.composite_id_index();
-        let mut seen_rules = vec![false; self.composite_rules.len()];
+        let mut seen_rules = vec![false; self.rules.composite_count()];
         for finding in &container_report.findings {
             seen_ids.insert(finding.id.to_string());
             if let Some(&pos) = composite_by_id.get(finding.id.as_str()) {
@@ -1534,7 +1534,7 @@ impl super::CapabilityMapper {
             .applicable(&rule_file_type)
             .into_indices_static()
             .filter(|&idx| {
-                !absent.contains(idx) && !seen_ids.contains(self.trait_definitions[idx].id.as_str())
+                !absent.contains(idx) && !seen_ids.contains(self.rules.trait_def(idx).id.as_str())
             })
             .collect();
         // Every rule here reads the same scope and none reads another's
@@ -1549,7 +1549,7 @@ impl super::CapabilityMapper {
                 .iter()
                 .filter_map(|&idx| {
                     ctx.current_trait_idx = Some(idx);
-                    self.trait_definitions[idx].evaluate_pregated(&ctx)
+                    self.rules.trait_def(idx).evaluate_pregated(&ctx)
                 })
                 .collect()
         };
@@ -1614,7 +1614,7 @@ impl super::CapabilityMapper {
         let worklists = self.composite_worklists(rule_file_type);
         let gate = self
             .composite_ref_gate
-            .get_or_init(|| CompositeRefGate::build(&self.composite_rules));
+            .get_or_init(|| CompositeRefGate::build(self.rules.all_composites()));
         let mut candidates = gate.unconditional.clone();
         for finding in container_report
             .findings
@@ -1624,7 +1624,7 @@ impl super::CapabilityMapper {
         {
             gate.add(&finding.id, &mut candidates);
         }
-        for _ in 0..=self.composite_rules.len() {
+        for _ in 0..=self.rules.composite_count() {
             let mut ctx = EvaluationContext::new(
                 container_report,
                 container_bytes,
@@ -1651,7 +1651,7 @@ impl super::CapabilityMapper {
                 if seen_rules[pos] || !candidates.contains(pos) {
                     continue;
                 }
-                let rule = &self.composite_rules[pos];
+                let rule = self.rules.composite(pos);
                 ctx.for_mask = rule.for_mask();
                 if let Some(finding) = rule.evaluate_pregated(&ctx)
                     && !seen_ids.contains(finding.id.as_str())
@@ -1696,7 +1696,7 @@ impl super::CapabilityMapper {
                 if seen_rules[pos] || !candidates.contains(pos) {
                     continue;
                 }
-                let rule = &self.composite_rules[pos];
+                let rule = self.rules.composite(pos);
                 ctx.for_mask = rule.for_mask();
                 if let Some(finding) = rule.evaluate_pregated(&ctx)
                     && !seen_ids.contains(finding.id.as_str())
@@ -1799,7 +1799,7 @@ impl super::CapabilityMapper {
         let start = container_findings.len();
         let gate = self
             .composite_ref_gate
-            .get_or_init(|| CompositeRefGate::build(&self.composite_rules));
+            .get_or_init(|| CompositeRefGate::build(self.rules.all_composites()));
         let mut candidates = gate.unconditional.clone();
         for finding in container_report
             .findings
@@ -1831,7 +1831,8 @@ impl super::CapabilityMapper {
                 .map(|&idx| idx as usize)
                 .filter(|&pos| !seen_rules[pos] && candidates.contains(pos))
                 .filter_map(|pos| {
-                    self.composite_rules[pos]
+                    self.rules
+                        .composite(pos)
                         .evaluate_pregated(&self_ctx)
                         .map(|f| (pos, f))
                 })
@@ -1880,7 +1881,8 @@ impl super::CapabilityMapper {
 
         // Composites that pool across the artifact↔registry boundary.
         let package_rules: Vec<(usize, &crate::composite_rules::CompositeTrait)> = self
-            .composite_rules
+            .rules
+            .all_composites()
             .iter()
             .enumerate()
             .filter(|(_, r)| matches!(r.scope, Some(Scope::Outer)))
@@ -1909,7 +1911,7 @@ impl super::CapabilityMapper {
         // for every declaring member in the follow phase.
         let seed: Vec<&Finding> = seed_findings.into_iter().collect();
         let composite_by_id = self.composite_id_index();
-        let mut seen_rules: Vec<bool> = vec![false; self.composite_rules.len()];
+        let mut seen_rules: Vec<bool> = vec![false; self.rules.composite_count()];
         for finding in &seed {
             if let Some(&pos) = composite_by_id.get(finding.id.as_str()) {
                 seen_rules[pos] = true;

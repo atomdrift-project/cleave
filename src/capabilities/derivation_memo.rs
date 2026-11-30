@@ -311,7 +311,9 @@ pub(crate) fn mandatory_atom_set(pattern: &str) -> Option<Vec<(String, bool)>> {
     shared_atom_set(pattern).map(|atoms| atoms.to_vec())
 }
 
-fn shared_atom_set(pattern: &str) -> Option<AtomSet> {
+/// [`mandatory_atom_set`] as the memo holds it, shared rather than copied:
+/// the index builds read ~100k of these and only iterate them.
+pub(crate) fn shared_atom_set(pattern: &str) -> Option<AtomSet> {
     memoized(
         pattern,
         |d| &d.atom_set,

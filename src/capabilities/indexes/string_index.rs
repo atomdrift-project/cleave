@@ -181,7 +181,7 @@ impl StringMatchIndex {
         // atoms across all cores up front; the order-dependent dedup loop
         // below just looks the result up.
         let t_extract = std::time::Instant::now();
-        type Atoms = Option<Vec<(String, bool)>>;
+        type Atoms = Option<std::sync::Arc<[(String, bool)]>>;
         let atoms_by_trait: FxHashMap<usize, Atoms> = traits
             .par_iter()
             .enumerate()
@@ -205,11 +205,11 @@ impl StringMatchIndex {
                         // extractor's own Unicode-folding rules apply.
                         let atoms = if exact.is_none() && substr.is_none() && word.is_none() {
                             if *case_insensitive {
-                                super::super::derivation_memo::mandatory_atom_set(&format!(
+                                super::super::derivation_memo::shared_atom_set(&format!(
                                     "(?i){regex_str}"
                                 ))
                             } else {
-                                super::super::derivation_memo::mandatory_atom_set(regex_str)
+                                super::super::derivation_memo::shared_atom_set(regex_str)
                             }
                         } else {
                             None
@@ -343,7 +343,7 @@ impl StringMatchIndex {
                 Condition::Text(TextQuery { regex: Some(_), .. }) => {
                     regex_trait_indices.insert(trait_idx);
                     if let Some(Some(atoms)) = atoms_by_trait.get(&trait_idx) {
-                        for (atom, ci) in atoms {
+                        for (atom, ci) in atoms.iter() {
                             add_atom(trait_idx, atom, *ci);
                         }
                     }

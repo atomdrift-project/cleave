@@ -271,7 +271,7 @@ impl super::CapabilityMapper {
         let mut required_node_types = FxHashSet::default();
         for idx in applicable_indices {
             if let Condition::TreeSitter(TreeSitterQuery { kind, node, .. }) =
-                &self.trait_definitions[idx].r#if
+                &self.rules.trait_def(idx).r#if
             {
                 if let Some(k) = kind {
                     for &nt in map_kind_to_node_types(k, file_type) {
@@ -346,7 +346,7 @@ impl super::CapabilityMapper {
                     *requirements.entry(query).or_default() |= full;
                 }
             };
-            for (idx, t) in self.trait_definitions.iter().enumerate() {
+            for (idx, t) in self.rules.all_traits().iter().enumerate() {
                 let full = self.trait_eval_flags()[idx]
                     & (super::flags::NEEDS_COUNT | super::flags::NEEDS_LOCATIONS)
                     != 0;
@@ -362,7 +362,7 @@ impl super::CapabilityMapper {
             }
             // Composite conditions may count or compare evidence locations.
             // Conservatively retain complete results for their direct queries.
-            for rule in &self.composite_rules {
+            for rule in self.rules.all_composites() {
                 for c in rule
                     .all
                     .iter()
@@ -401,7 +401,7 @@ impl super::CapabilityMapper {
             }
         };
         for &idx in indices {
-            let t = &self.trait_definitions[idx];
+            let t = self.rules.trait_def(idx);
             push(&t.r#if);
             if let Some(unless) = &t.unless {
                 for c in unless {
@@ -445,7 +445,7 @@ impl super::CapabilityMapper {
             return None;
         }
 
-        let trait_def = &self.trait_definitions[idx];
+        let trait_def = self.rules.trait_def(idx);
         let tf = eval_flags[idx];
         // For dependent traits, skip string-based optimizations since
         // we're matching on trait: conditions, not strings.
@@ -643,8 +643,8 @@ impl super::CapabilityMapper {
     #[must_use]
     pub(crate) fn measuring_only(&self, files: &std::collections::BTreeSet<String>) -> Self {
         let edited = |path: &std::path::Path| files.contains(&super::change_scope::scope_key(path));
-        let traits: Vec<usize> = (0..self.trait_definitions.len())
-            .filter(|&i| edited(&self.trait_definitions[i].defined_in))
+        let traits: Vec<usize> = (0..self.rules.trait_count())
+            .filter(|&i| edited(&self.rules.trait_def(i).defined_in))
             .collect();
         let mut measured: FxHashSet<String> = self
             .collect_ast_query_strings(&traits)
@@ -652,7 +652,8 @@ impl super::CapabilityMapper {
             .map(str::to_owned)
             .collect();
         for c in self
-            .composite_rules
+            .rules
+            .all_composites()
             .iter()
             .filter(|c| edited(&c.defined_in))
         {
@@ -1031,7 +1032,7 @@ impl super::CapabilityMapper {
         // (`trait_worklist`); only the fixed-point rescan narrowing is
         // dynamic.
         let rescan_keep = |idx: usize| -> bool {
-            let trait_def = &self.trait_definitions[idx];
+            let trait_def = self.rules.trait_def(idx);
             let Some(changed) = changed_ids else {
                 return true;
             };
@@ -1129,15 +1130,7 @@ impl super::CapabilityMapper {
                     .accepts(signature.as_ref(), path.as_ref(), literals.as_ref())
             })
             .partition(|&idx| {
-                doomed_index.should_skip(
-                    idx,
-                    &self.trait_definitions,
-                    &self.composite_rules,
-                    &self.platforms,
-                    &ctx,
-                    indexes,
-                    cache,
-                )
+                doomed_index.should_skip(idx, &self.rules, &self.platforms, &ctx, indexes, cache)
             });
 
         // Static per-trait classification comes from the precomputed flag
@@ -1176,7 +1169,7 @@ impl super::CapabilityMapper {
                             && tf & super::flags::CONTENT_TEXT != 0
                             && !cands.contains(&idx)
                     })
-                    .filter_map(|idx| match &self.trait_definitions[idx].r#if {
+                    .filter_map(|idx| match &self.rules.trait_def(idx).r#if {
                         Condition::Text(TextQuery { regex: Some(r), .. }) => {
                             Some((idx, r.as_str()))
                         }
@@ -1210,7 +1203,7 @@ impl super::CapabilityMapper {
                     let map: FxHashMap<usize, (&str, &[u32])> = cands
                         .lists
                         .iter()
-                        .filter_map(|(&idx, list)| match &self.trait_definitions[idx].r#if {
+                        .filter_map(|(&idx, list)| match &self.rules.trait_def(idx).r#if {
                             Condition::Text(TextQuery {
                                 word: Some(w),
                                 exact: None,
@@ -1259,7 +1252,7 @@ impl super::CapabilityMapper {
                     .iter()
                     .copied()
                     .filter(|&idx| {
-                        self.trait_definitions[idx]
+                        self.rules.trait_def(idx)
                             .r#if
                             .ast_query_text()
                             .is_some_and(|q| {
@@ -1443,11 +1436,11 @@ mod ast_batch_requirements_tests {
             ("direct", "(string) @s", ""),
             ("plain", "(call_expression) @call", ""),
         ] {
-            mapper.trait_definitions.push(crate::yaml::from_str(&format!(
+            mapper.rules.push_trait(crate::yaml::from_str(&format!(
                 "id: {id}\ndesc: Test\nconf: 1.0\nfor: [javascript]\n{extra}\nif:\n  type: tree-sitter\n  language: javascript\n  query: '{query}'\n"
             )).unwrap());
         }
-        mapper.composite_rules.push(crate::yaml::from_str(
+        mapper.rules.push_composite(crate::yaml::from_str(
             "id: proximity\ndesc: Test\nconf: 1.0\nnear_bytes: 10\nall:\n  - id: near\n  - type: tree-sitter\n    language: javascript\n    query: '(string) @s'\n"
         ).unwrap());
         let boolean = mapper.boolean_ast_queries();

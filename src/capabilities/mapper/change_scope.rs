@@ -56,15 +56,15 @@ impl CapabilityMapper {
             }
         };
         // Rules in one numbering: traits first, then composites.
-        let traits = self.trait_definitions.len();
-        let total = traits + self.composite_rules.len();
+        let traits = self.rules.trait_count();
+        let total = traits + self.rules.composite_count();
         let mut ids: Vec<&str> = Vec::with_capacity(total);
         let mut files: Vec<String> = Vec::with_capacity(total);
-        for t in &self.trait_definitions {
+        for t in self.rules.all_traits() {
             ids.push(&t.id);
             files.push(scope_key(&t.defined_in));
         }
-        for c in &self.composite_rules {
+        for c in self.rules.all_composites() {
             ids.push(&c.id);
             files.push(scope_key(&c.defined_in));
         }
@@ -115,11 +115,11 @@ impl CapabilityMapper {
         // an inline condition. Composites reference composites, so this runs
         // to a fixpoint from nothing.
         let mut masks: Vec<TypeMask> = Vec::with_capacity(total);
-        for t in &self.trait_definitions {
+        for t in self.rules.all_traits() {
             masks.push(mask_of(&t.r#for));
         }
         let mut open_legs: Vec<Option<(bool, Vec<usize>)>> = Vec::with_capacity(total - traits);
-        for c in &self.composite_rules {
+        for c in self.rules.all_composites() {
             if c.r#for.is_empty() || c.r#for.contains(&FileType::All) {
                 let mut inline = false;
                 let mut targets = Vec::new();
@@ -232,8 +232,8 @@ if:
         )
         .unwrap();
         other.defined_in = "objectives/b/other.yaml".into();
-        mapper.trait_definitions.push(leg);
-        mapper.trait_definitions.push(other);
+        mapper.rules.push_trait(leg);
+        mapper.rules.push_trait(other);
         let mut composite: crate::composite_rules::CompositeTrait = crate::yaml::from_str(
             "id: objectives/c::both
 desc: Both
@@ -245,7 +245,7 @@ all:
         )
         .unwrap();
         composite.defined_in = "objectives/c/both.yaml".into();
-        mapper.composite_rules.push(composite);
+        mapper.rules.push_composite(composite);
         // No `for:`: wherever a positive leg can fire, so the legs' types.
         let mut open: crate::composite_rules::CompositeTrait = crate::yaml::from_str(
             "id: objectives/d::either
@@ -258,7 +258,7 @@ any:
         )
         .unwrap();
         open.defined_in = "objectives/d/either.yaml".into();
-        mapper.composite_rules.push(open);
+        mapper.rules.push_composite(open);
         // No `for:` and an inline leg: everywhere.
         let mut inline: crate::composite_rules::CompositeTrait = crate::yaml::from_str(
             "id: objectives/e::inline
@@ -272,7 +272,7 @@ any:
         )
         .unwrap();
         inline.defined_in = "objectives/e/inline.yaml".into();
-        mapper.composite_rules.push(inline);
+        mapper.rules.push_composite(inline);
 
         let scopes = mapper.rule_file_scopes();
         let js = FileType::JavaScript.type_bit();

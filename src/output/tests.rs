@@ -498,16 +498,21 @@ fn terminal_hex_window_keeps_one_margin_row_two_when_hostile() {
             source_file: None,
             downgraded: false,
         };
-        // 160 bytes of captured window; the match is four bytes in the middle.
-        let unit = byte_unit(0, &[0x41; 160], vec![ctx_note("a/hit", crit, 80)]);
+        // Align the match to a row for any terminal width, with enough rows
+        // on either side to exercise both margin sizes.
+        let stride = hex_stride(terminal_width(), format!("{:x}", 160).len());
+        let unit = byte_unit(
+            0,
+            &[0x41; 160],
+            vec![ctx_note("a/hit", crit, (5 * stride) as u64)],
+        );
         let report = report_with_files(vec![bin_file(1, 50, vec![finding], vec![unit])]);
         format_context(&report, &opts)
             .lines()
             .filter(|l| l.starts_with(|c: char| c.is_ascii_hexdigit()))
             .count()
     };
-    // One hit row (a 4-byte match cannot straddle more than two) plus its
-    // margin: 1 either side for notable, 2 for hostile.
+    // One hit row plus its margin: 1 either side for notable, 2 for hostile.
     assert_eq!(rows(Criticality::Notable), 3);
     assert_eq!(rows(Criticality::Hostile), 5);
 }

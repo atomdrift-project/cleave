@@ -19,6 +19,7 @@ fn write_tmp(set: &RuleSet, root: &Path) -> (tempfile::TempDir, PathBuf) {
         "abc123",
         None,
         None,
+        None,
         crate::source_pack::LOCAL_LEVEL,
     )
     .unwrap();
@@ -42,13 +43,16 @@ fn derivations_read_back_at_their_version_only() {
         &set,
         "",
         None,
+        None,
         Some(("memo-v9", &derivations)),
         1,
     )
     .unwrap();
     assert_eq!(
         digest,
-        encode(Path::new("/t"), &set, "", None, None, 1).unwrap().1
+        encode(Path::new("/t"), &set, "", None, None, None, 1)
+            .unwrap()
+            .1
     );
     let compiled = CompiledRules::open(&path).unwrap();
     assert_eq!(compiled.derivations("memo-v9").unwrap(), Some(derivations));
@@ -186,7 +190,7 @@ fn compiled_rules_show_no_rule_text() {
         traits: vec![t],
         ..Default::default()
     };
-    let (bytes, _) = encode(Path::new("/t"), &set, "", None, None, 1).unwrap();
+    let (bytes, _) = encode(Path::new("/t"), &set, "", None, None, None, 1).unwrap();
     assert!(bytes.starts_with(MAGIC));
     assert!(!bytes.windows(8).any(|w| w == b"QAPLAINT"));
     assert!(!bytes.windows(4).any(|w| w == b"\"ir\""));
@@ -225,7 +229,13 @@ fn compiled_output_matches_the_recorded_version() {
     let set = crate::capabilities::CapabilityMapper::compile(&root).unwrap();
     assert!(set.parse_errors.is_empty(), "{:?}", set.parse_errors);
     assert!(!set.traits.is_empty() && !set.composites.is_empty());
-    let (_, digest) = encode(&root, &set, "", None, None, 1).unwrap();
+    let tables = crate::capabilities::RuleTables::of(
+        &crate::capabilities::CapabilityMapper::from_rule_set(set.clone(), &root),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let (_, digest) = encode(&root, &set, "", None, Some(&tables), None, 1).unwrap();
     let recorded = std::fs::read_to_string(manifest.join("tests/fixtures/compiled_rules.sha256"))
         .unwrap_or_default();
     let expected = format!("COMPILED_VERSION {COMPILED_VERSION} {digest}");
@@ -256,8 +266,10 @@ fn a_packed_root_compiles_exactly_like_the_tree_it_was_packed_from() {
     let from_tree = crate::capabilities::CapabilityMapper::compile(&tree).unwrap();
     let from_pack = crate::capabilities::CapabilityMapper::compile(packed.path()).unwrap();
     assert_eq!(
-        encode(&tree, &from_tree, "", None, None, 1).unwrap().1,
-        encode(packed.path(), &from_pack, "", None, None, 1)
+        encode(&tree, &from_tree, "", None, None, None, 1)
+            .unwrap()
+            .1,
+        encode(packed.path(), &from_pack, "", None, None, None, 1)
             .unwrap()
             .1
     );

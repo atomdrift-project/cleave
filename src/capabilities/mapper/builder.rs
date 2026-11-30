@@ -65,6 +65,7 @@ impl super::CapabilityMapper {
             path_trait_index: std::sync::Arc::default(),
             trait_worklists: std::sync::Arc::default(),
             trait_eval_flags: std::sync::Arc::default(),
+            proximity_refs: std::sync::Arc::default(),
             boolean_ast_queries: std::sync::Arc::default(),
             trait_ref_ids_memo: std::sync::Arc::default(),
             trait_id_map: super::TraitIdMap::default(),

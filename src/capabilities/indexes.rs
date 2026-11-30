@@ -182,6 +182,16 @@ pub(crate) struct TraitBitSet {
 }
 
 impl TraitBitSet {
+    /// The set's words, for a table that stores it.
+    pub(crate) fn words(&self) -> &[u64] {
+        &self.bits
+    }
+
+    /// A set from the words [`Self::words`] gave.
+    pub(crate) fn from_words(bits: Vec<u64>) -> Self {
+        Self { bits }
+    }
+
     /// Create a new bitset with enough capacity for the given number of traits
     pub(crate) fn with_capacity(num_traits: usize) -> Self {
         let num_u64s = num_traits.div_ceil(64);

@@ -11,8 +11,10 @@
 //! ```text
 //! MAGIC ‖ u32 header length ‖ mask(header JSON) ‖ sections
 //! header  = version · commit · content_sha256 · parse_errors · groups · sources
+//!           · tables · derivations
 //! group   = mask(zstd(JSON lines [seq, defined_in, rule]))
 //! sources = mask(a rules.source holding only what is read without parsing)
+//! tables  = mask(zstd(bincode: the whole-set structures, `mapper::tables`))
 //! ```
 //!
 //! There is one group per exact `for:` set, so every rule is stored once and
@@ -38,7 +40,8 @@ use std::path::{Path, PathBuf};
 /// every semantic the loader applies before serializing them. Bump it whenever
 /// compiling the same rules would give different output; the golden test in
 /// `tests/fixtures/compiled_rules.sha256` fails until you do.
-pub(crate) const COMPILED_VERSION: u32 = 1;
+// 2: the `tables` section.
+pub(crate) const COMPILED_VERSION: u32 = 2;
 
 /// The compiled rules inside an installed feed directory.
 pub(crate) const COMPILED_FILE: &str = "rules.compiled";
@@ -72,6 +75,10 @@ struct Header {
     /// The embedded sources; absent from a local cache, which has its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sources: Option<Range>,
+    /// The whole-set structures (`mapper::tables`), computed from these rules
+    /// by the build that compiled them. Part of the content digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tables: Option<Range>,
     /// What the rules' match indexes derive from their patterns, so a first
     /// run need not (see `derivation_memo`). Absent from a local cache, and
     /// read only by a build whose derivations carry the same version.
@@ -143,10 +150,11 @@ pub(crate) fn write(
     set: &RuleSet,
     commit: &str,
     sources: Option<Vec<crate::source_pack::Entry>>,
+    tables: Option<&[u8]>,
     derivations: Option<(&str, &[u8])>,
     level: i32,
 ) -> Result<String> {
-    let (bytes, digest) = encode(root, set, commit, sources, derivations, level)?;
+    let (bytes, digest) = encode(root, set, commit, sources, tables, derivations, level)?;
     crate::cache::atomic_write(path, &bytes)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(digest)
@@ -158,6 +166,7 @@ fn encode(
     set: &RuleSet,
     commit: &str,
     sources: Option<Vec<crate::source_pack::Entry>>,
+    tables: Option<&[u8]>,
     derivations: Option<(&str, &[u8])>,
     level: i32,
 ) -> Result<(Vec<u8>, String)> {
@@ -221,6 +230,11 @@ fn encode(
         content.update(payload);
     }
     content.update(serde_json::to_vec(&set.parse_errors)?);
+    if let Some(tables) = tables {
+        content.update(b"tables");
+        content.update((tables.len() as u64).to_le_bytes());
+        content.update(tables);
+    }
     let content_sha256 = hex::encode(content.finalize());
 
     let mut compressed: Vec<Vec<u8>> = payloads
@@ -257,6 +271,19 @@ fn encode(
         }
         None => None,
     };
+    let tables = match tables {
+        Some(bytes) => {
+            let packed = zstd::bulk::compress(bytes, level)?;
+            let range = Range {
+                offset,
+                len: packed.len() as u64,
+            };
+            offset += range.len;
+            compressed.push(packed);
+            Some(range)
+        }
+        None => None,
+    };
     let derivations = match derivations {
         Some((version, bytes)) => {
             let packed = zstd::bulk::compress(bytes, level)?;
@@ -280,6 +307,7 @@ fn encode(
         parse_errors: set.parse_errors.clone(),
         groups,
         sources,
+        tables,
         derivations,
     })?;
     let header_len = u32::try_from(header.len()).context("compiled rules header too large")?;
@@ -368,6 +396,18 @@ impl CompiledRules {
         let mut file = std::fs::File::open(&self.path)
             .with_context(|| format!("opening {}", self.path.display()))?;
         self.section(&mut file, range).map(Some)
+    }
+
+    /// The whole-set tables (`mapper::tables`), as encoded; `None` for a file
+    /// that carries none.
+    pub(crate) fn tables(&self) -> Result<Option<Vec<u8>>> {
+        let Some(range) = self.header.tables else {
+            return Ok(None);
+        };
+        let mut file = std::fs::File::open(&self.path)
+            .with_context(|| format!("opening {}", self.path.display()))?;
+        let packed = self.section(&mut file, range)?;
+        Ok(Some(crate::cache::decode_cached_zstd(&packed[..])?))
     }
 
     /// The shipped derivations, when they were written at `version`.

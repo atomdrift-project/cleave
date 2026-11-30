@@ -41,7 +41,48 @@ pub(crate) struct DoomedSkipIndex {
     never_skip: Vec<bool>,
 }
 
+/// The canonical table form of a [`DoomedSkipIndex`]: per trait, its
+/// consumers as `(composite, other partners)`.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DoomedTable {
+    consumers: Vec<Vec<(usize, Vec<usize>)>>,
+    never_skip: Vec<bool>,
+}
+
 impl DoomedSkipIndex {
+    pub(super) fn to_table(&self) -> DoomedTable {
+        DoomedTable {
+            consumers: self
+                .consumers
+                .iter()
+                .map(|list| {
+                    list.iter()
+                        .map(|c| (c.composite_idx, c.other_partners.clone()))
+                        .collect()
+                })
+                .collect(),
+            never_skip: self.never_skip.clone(),
+        }
+    }
+
+    pub(super) fn from_table(table: DoomedTable) -> Self {
+        Self {
+            consumers: table
+                .consumers
+                .into_iter()
+                .map(|list| {
+                    list.into_iter()
+                        .map(|(composite_idx, other_partners)| AllConsumer {
+                            composite_idx,
+                            other_partners,
+                        })
+                        .collect()
+                })
+                .collect(),
+            never_skip: table.never_skip,
+        }
+    }
+
     /// Built across the pool: each rule's references are read on its own,
     /// and only marking and the consumer lists are joined serially. One
     /// thread over ~170k rules was the longest leg of a one-file run's

@@ -1520,7 +1520,7 @@ pub(crate) struct PathQuery {
 }
 
 /// One direct path input of a rule (see `Condition::collect_path_inputs`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) enum PathInput {
     Query(PathQuery),
     FileValue(String),

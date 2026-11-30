@@ -163,7 +163,34 @@ pub(super) struct CompositeRefGate {
     unconditional: TraitBitSet,
 }
 
+/// The canonical table form of a [`CompositeRefGate`].
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GateTable {
+    pub(super) by_reference: Vec<(String, Vec<usize>)>,
+    pub(super) unconditional: Vec<u64>,
+}
+
 impl CompositeRefGate {
+    pub(super) fn to_table(&self) -> GateTable {
+        let mut by_reference: Vec<(String, Vec<usize>)> = self
+            .by_reference
+            .iter()
+            .map(|(id, rules)| (id.clone(), rules.clone()))
+            .collect();
+        by_reference.sort_unstable();
+        GateTable {
+            by_reference,
+            unconditional: self.unconditional.words().to_vec(),
+        }
+    }
+
+    pub(super) fn from_table(table: GateTable) -> Self {
+        Self {
+            by_reference: table.by_reference.into_iter().collect(),
+            unconditional: TraitBitSet::from_words(table.unconditional),
+        }
+    }
+
     pub(super) fn build(rules: &[crate::composite_rules::CompositeTrait]) -> Self {
         use crate::composite_rules::Condition;
         let mut gate = Self {

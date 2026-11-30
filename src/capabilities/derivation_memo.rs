@@ -172,7 +172,32 @@ pub(crate) fn recorded(build: impl FnOnce()) -> Result<Vec<u8>, bincode::error::
         tracing::warn!("derivation memo already in use; shipping its other entries too");
     }
     build();
-    encode_regex(regex_memo())
+    // Sorted, so the same rules ship the same bytes: a publisher that compares
+    // files sees no change where there is none. Read back as `RegexData`.
+    let memo = regex_memo();
+    let added = memo.added.read();
+    #[derive(Serialize)]
+    struct Shipped<'a> {
+        prefix: std::collections::BTreeMap<&'a String, &'a Option<String>>,
+        atom: std::collections::BTreeMap<&'a String, &'a Option<String>>,
+        atom_set: std::collections::BTreeMap<&'a String, &'a Option<AtomSet>>,
+    }
+    bincode::serde::encode_to_vec(
+        &Shipped {
+            prefix: sorted(&memo.loaded.prefix, &added.prefix),
+            atom: sorted(&memo.loaded.atom, &added.atom),
+            atom_set: sorted(&memo.loaded.atom_set, &added.atom_set),
+        },
+        bincode_config(),
+    )
+}
+
+/// `loaded` and `added` as one map in key order.
+fn sorted<'a, T>(
+    loaded: &'a FxHashMap<String, T>,
+    added: &'a FxHashMap<String, T>,
+) -> std::collections::BTreeMap<&'a String, &'a T> {
+    loaded.iter().chain(added).collect()
 }
 
 /// The regex half as stored: what was loaded and what was added since.

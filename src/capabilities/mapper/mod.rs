@@ -176,6 +176,35 @@ pub(super) struct UnlessIndex {
 }
 
 impl UnlessIndex {
+    /// Its canonical table form: `(id, is composite, index)` sorted by id.
+    pub(super) fn to_table(&self) -> Vec<(String, bool, usize)> {
+        let mut entries: Vec<(String, bool, usize)> = self
+            .by_id
+            .iter()
+            .map(|(id, source)| match *source {
+                UnlessSource::Trait(idx) => (id.clone(), false, idx),
+                UnlessSource::Composite(idx) => (id.clone(), true, idx),
+            })
+            .collect();
+        entries.sort_unstable();
+        entries
+    }
+
+    pub(super) fn from_table(table: Vec<(String, bool, usize)>) -> Self {
+        let by_id = table
+            .into_iter()
+            .map(|(id, composite, idx)| {
+                let source = if composite {
+                    UnlessSource::Composite(idx)
+                } else {
+                    UnlessSource::Trait(idx)
+                };
+                (id, source)
+            })
+            .collect();
+        Self { by_id }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.by_id.is_empty()
     }
@@ -242,6 +271,9 @@ pub struct CapabilityMapper {
     /// re-derived these with deep `matches!` walks and five hash-set probes
     /// per trait per member.
     pub(super) trait_eval_flags: Arc<OnceLock<Vec<u16>>>,
+    /// The atomic producers whose evidence can reach a proximity constraint
+    /// (see [`Self::proximity_ref_index`]), built once or seeded from tables.
+    pub(super) proximity_refs: Arc<OnceLock<TraitRefIndex>>,
     /// Queries used only as boolean tests can stop after their first match.
     /// Shared query text must satisfy the strongest consumer's requirements.
     pub(super) boolean_ast_queries: Arc<OnceLock<rustc_hash::FxHashSet<String>>>,
@@ -385,6 +417,28 @@ pub(crate) fn drop_unreferenced_support_rules(
 }
 
 impl TraitRefIndex {
+    /// Its canonical table form: each set sorted.
+    pub(super) fn to_table(&self) -> tables::RefTable {
+        let sorted = |set: &rustc_hash::FxHashSet<String>| {
+            let mut ids: Vec<String> = set.iter().cloned().collect();
+            ids.sort_unstable();
+            ids
+        };
+        tables::RefTable {
+            exact: sorted(&self.exact),
+            short: sorted(&self.short),
+            dirs: sorted(&self.dirs),
+        }
+    }
+
+    pub(super) fn from_table(table: tables::RefTable) -> Self {
+        Self {
+            exact: table.exact.into_iter().collect(),
+            short: table.short.into_iter().collect(),
+            dirs: table.dirs.into_iter().collect(),
+        }
+    }
+
     fn build(raw: std::collections::BTreeSet<String>) -> Self {
         let mut idx = Self::default();
         idx.extend(raw);
@@ -541,7 +595,7 @@ impl CapabilityMapper {
             return flags;
         }
         // Built before the cell is touched, as in `match_indexes`: it fans out.
-        let flags = self.eval_flags(&self.proximity_ref_index());
+        let flags = self.eval_flags(self.proximity_ref_index());
         self.trait_eval_flags.get_or_init(|| flags)
     }
 
@@ -718,7 +772,7 @@ impl CapabilityMapper {
             },
         );
         if let Some(proximity) = proximity {
-            let flags = self.eval_flags(&proximity);
+            let flags = self.eval_flags(proximity);
             self.trait_eval_flags.get_or_init(|| flags);
         }
         tracing::debug!(
@@ -737,7 +791,17 @@ impl CapabilityMapper {
     /// all ~53k references and re-collecting every reached rule's references on
     /// each of ~10 passes cost ~0.45 s, serially, in every process that
     /// evaluated a trait.
-    fn proximity_ref_index(&self) -> TraitRefIndex {
+    pub(super) fn proximity_ref_index(&self) -> &TraitRefIndex {
+        if let Some(built) = self.proximity_refs.get() {
+            return built;
+        }
+        // Built before the cell is touched, as in `match_indexes`: it fans out.
+        let built = self.build_proximity_ref_index();
+        self.proximity_refs.get_or_init(|| built)
+    }
+
+    /// Builds [`Self::proximity_ref_index`].
+    fn build_proximity_ref_index(&self) -> TraitRefIndex {
         use std::collections::BTreeSet;
         let t0 = std::time::Instant::now();
         // Each rule's references, read across the pool: `near:` composites'
@@ -1489,6 +1553,7 @@ pub(crate) mod loader_directory;
 pub(crate) mod loader_yaml;
 pub(crate) mod lookup;
 pub(crate) mod store;
+pub(crate) mod tables;
 
 /// Bit names for [`CapabilityMapper::trait_eval_flags`].
 pub(super) mod flags {

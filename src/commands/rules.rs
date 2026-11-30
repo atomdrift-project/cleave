@@ -59,18 +59,20 @@ pub fn pack(
             .cloned()
             .collect();
         // What a client's first run would derive from these rules' patterns
-        // building its match indexes, derived once here instead.
-        let derivations = crate::capabilities::derivation_memo::recorded(|| {
-            crate::capabilities::CapabilityMapper::from_rule_set(set.clone(), traits_dir)
-                .warm_indexes();
-        })
-        .context("encoding the rules' derivations")?;
+        // building its match indexes, and the whole-set structures every run
+        // builds, computed once here instead.
+        let mapper = crate::capabilities::CapabilityMapper::from_rule_set(set.clone(), traits_dir);
+        let derivations = crate::capabilities::derivation_memo::recorded(|| mapper.warm_indexes())
+            .context("encoding the rules' derivations")?;
+        let tables = crate::capabilities::RuleTables::of(&mapper)?.encode()?;
+        drop(mapper);
         let digest = crate::compiled_rules::write(
             compiled,
             traits_dir,
             &set,
             commit,
             Some(embedded),
+            Some(&tables),
             Some((
                 crate::capabilities::derivation_memo::REGEX_VERSION,
                 &derivations,

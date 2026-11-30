@@ -644,6 +644,7 @@ fn save_mapper_cache(cache_path: &Path, dir_path: &Path, set: &crate::compiled_r
         "",
         None,
         None,
+        None,
         crate::source_pack::LOCAL_LEVEL,
     ) {
         Ok(_) => {
@@ -1327,7 +1328,17 @@ impl super::CapabilityMapper {
         dir_path: &Path,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
-        let mut set = compiled.load(dir_path, |_| true)?;
+        // The whole-set structures this file's compiler computed, decoded
+        // beside the rules: they depend on none of them.
+        let (set, tables) = rayon::join(
+            || compiled.load(dir_path, |_| true),
+            || {
+                compiled
+                    .tables()
+                    .and_then(|bytes| bytes.map(|b| super::tables::Tables::decode(&b)).transpose())
+            },
+        );
+        let mut set = set?;
         tracing::info!(
             traits = set.traits.len(),
             composites = set.composites.len(),
@@ -1355,6 +1366,20 @@ impl super::CapabilityMapper {
         let _ = crate::cache::save_rule_stats(set.traits.len(), set.composites.len());
         let assembled = std::time::Instant::now();
         let mapper = Self::from_loaded_rules(set.traits, set.composites, dir_path);
+        match tables {
+            Ok(Some(tables)) => {
+                let seeding = std::time::Instant::now();
+                if let Err(error) = tables.seed(&mapper) {
+                    tracing::warn!(%error, "compiled rule tables unusable; building them");
+                }
+                tracing::debug!(
+                    seed_ms = seeding.elapsed().as_millis(),
+                    "seeded rule tables"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "compiled rule tables unreadable; building them"),
+        }
         tracing::debug!(
             assemble_ms = assembled.elapsed().as_millis(),
             total_ms = started.elapsed().as_millis(),
@@ -1404,6 +1429,7 @@ impl super::CapabilityMapper {
             path_trait_index: std::sync::Arc::default(),
             trait_worklists: std::sync::Arc::default(),
             trait_eval_flags: std::sync::Arc::default(),
+            proximity_refs: std::sync::Arc::default(),
             boolean_ast_queries: std::sync::Arc::default(),
             trait_ref_ids_memo: std::sync::Arc::default(),
             composite_id_index: std::sync::Arc::default(),

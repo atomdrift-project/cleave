@@ -361,10 +361,38 @@ impl CompiledRules {
         mask(&mut header, 12);
         let header: Header = serde_json::from_slice(&header)
             .with_context(|| format!("{}: unreadable compiled rules header", path.display()))?;
+        let data_start = 12 + u64::from(len);
+        let file_len = file.metadata()?.len();
+        let ranges = header
+            .groups
+            .iter()
+            .map(|group| Range {
+                offset: group.offset,
+                len: group.len,
+            })
+            .chain(header.sources)
+            .chain(header.tables)
+            .chain(
+                header
+                    .derivations
+                    .as_ref()
+                    .map(|derivations| derivations.range),
+            );
+        for range in ranges {
+            let end = data_start
+                .checked_add(range.offset)
+                .and_then(|start| start.checked_add(range.len));
+            if !end.is_some_and(|end| end <= file_len) {
+                bail!(
+                    "{}: compiled rules section extends beyond the file",
+                    path.display()
+                );
+            }
+        }
         Ok(Self {
             path: path.to_path_buf(),
             header,
-            data_start: 12 + u64::from(len),
+            data_start,
         })
     }
 

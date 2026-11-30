@@ -954,9 +954,7 @@ impl EngineFor<'_> {
         report.cache_hit = true;
         report.engine = Some(match self {
             Self::Given(engine) => (*engine).clone(),
-            Self::Options => {
-                shared_resources::rendering_engine(shared_resources::settings_for_options(options))
-            }
+            Self::Options => shared_resources::engine_for_cached(options),
         });
         Some(report)
     }

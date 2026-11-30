@@ -426,4 +426,5 @@ fn downloaded_compiled_rules_are_checked_before_install() {
     let error = check_compiled(&bytes, "def456", &dir).unwrap_err();
     assert!(error.to_string().contains("not def456"), "{error}");
     assert!(check_compiled(&bytes[..bytes.len() / 2], "abc123", &dir).is_err());
+    assert!(check_compiled(&bytes[..bytes.len() - 1], "abc123", &dir).is_err());
 }

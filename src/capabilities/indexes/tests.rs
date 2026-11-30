@@ -29,7 +29,7 @@ fn trait_index_matches_direct_gate_for_every_file_type_and_platform() {
         vec![Platform::Linux],
         vec![Platform::Windows],
     ] {
-        let index = TraitIndex::build_filtered(&traits, &platforms);
+        let index = TraitIndex::build_filtered(&store_of(&traits), &platforms);
         for ft in &types {
             let actual: Vec<_> = index.applicable(ft).into_indices_static().collect();
             let expected: Vec<_> = traits
@@ -68,7 +68,7 @@ fn trait_index_archive_buckets_follow_the_container_base() {
         def(RuleFileType::AndroidApk),
         def(RuleFileType::Deb),
     ];
-    let index = TraitIndex::build_filtered(&traits, &[Platform::All]);
+    let index = TraitIndex::build_filtered(&store_of(&traits), &[Platform::All]);
     let applicable =
         |ft: RuleFileType| -> Vec<usize> { index.applicable(&ft).into_indices_static().collect() };
     assert_eq!(applicable(RuleFileType::Jar), vec![0]);
@@ -594,7 +594,7 @@ fn symbol_fallback_atom_gate_matches_full_sweep() {
         .enumerate()
         .map(|(i, p)| make_symbol_regex_trait(&format!("t{i}"), p))
         .collect();
-    let index = SymbolMatchIndex::build_filtered(&traits, &[Platform::All], &|_| true);
+    let index = SymbolMatchIndex::build_filtered(&store_of(&traits), &[Platform::All], &|_| true);
     assert_eq!(index.regex_fallback_patterns.len(), patterns.len());
     assert_eq!(
         index.regex_fallback_gated,
@@ -966,4 +966,9 @@ fn raw_source_prefilter_rejects_tiny_huge_and_non_utf8() {
             ])
             .is_some()
     );
+}
+
+/// `traits` as a store holding every one of them.
+fn store_of(traits: &[TraitDefinition]) -> crate::capabilities::mapper::store::RuleStore {
+    crate::capabilities::mapper::store::RuleStore::new(traits.to_vec(), Vec::new())
 }

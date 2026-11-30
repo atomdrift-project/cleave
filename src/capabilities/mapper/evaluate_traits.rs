@@ -346,7 +346,7 @@ impl super::CapabilityMapper {
                     *requirements.entry(query).or_default() |= full;
                 }
             };
-            for (idx, t) in self.rules.all_traits().iter().enumerate() {
+            for (idx, t) in self.rules.loaded_traits() {
                 let full = self.trait_eval_flags()[idx]
                     & (super::flags::NEEDS_COUNT | super::flags::NEEDS_LOCATIONS)
                     != 0;
@@ -362,7 +362,7 @@ impl super::CapabilityMapper {
             }
             // Composite conditions may count or compare evidence locations.
             // Conservatively retain complete results for their direct queries.
-            for rule in self.rules.all_composites() {
+            for (_, rule) in self.rules.loaded_composites() {
                 for c in rule
                     .all
                     .iter()

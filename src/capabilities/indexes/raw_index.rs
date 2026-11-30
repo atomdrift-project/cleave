@@ -838,12 +838,18 @@ impl RawContentRegexIndex {
     /// Build index from trait definitions (all platforms).
     #[cfg(test)] // non-filtered convenience; production builds go through build_filtered
     pub(crate) fn build(traits: &[TraitDefinition]) -> Self {
-        Self::build_filtered(traits, &[Platform::All])
+        Self::build_filtered(
+            &crate::capabilities::mapper::store::RuleStore::new(traits.to_vec(), Vec::new()),
+            &[Platform::All],
+        )
     }
 
     /// Build index, keeping only traits whose platform set intersects `platforms`.
     /// Off-platform traits keep their absolute index slot but contribute no patterns.
-    pub(crate) fn build_filtered(traits: &[TraitDefinition], platforms: &[Platform]) -> Self {
+    pub(crate) fn build_filtered(
+        traits: &crate::capabilities::mapper::store::RuleStore,
+        platforms: &[Platform],
+    ) -> Self {
         // Group patterns by file type
         let mut by_file_type_patterns: FxHashMap<RuleFileType, Vec<(String, usize)>> =
             FxHashMap::default();
@@ -857,7 +863,7 @@ impl RawContentRegexIndex {
             FxHashMap::default();
         let mut universal_substr: Vec<WordPattern> = Vec::new();
 
-        for (trait_idx, trait_def) in traits.iter().enumerate() {
+        for (trait_idx, trait_def) in traits.loaded_traits() {
             if !platforms_intersect(&trait_def.platforms, platforms) {
                 continue;
             }

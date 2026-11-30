@@ -218,3 +218,116 @@ fn assert_context<'a>(path: &str, ids: impl Iterator<Item = &'a str>) {
     }
     assert_eq!(actual, expected, "{path}");
 }
+
+/// A cached report renders as a fresh one does. Finalizing keeps a member's
+/// baseline trait that an archive-scope composite cites; the citation's reach
+/// is the composite's scope, which only the rules know. A cache hit once
+/// rendered without them, and stripped the member's trait.
+#[test]
+fn cache_hit_keeps_archive_composite_citations() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules/metadata/build/pooled");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(
+        rules.join("traits.yaml"),
+        r#"defaults:
+  for: [rust]
+  conf: 1.0
+traits:
+  - id: setup-marker
+    desc: Setup marker
+    crit: baseline
+    if:
+      type: text
+      substr: fn setup_marker
+  - id: ready-marker
+    desc: Ready marker
+    crit: notable
+    if:
+      type: text
+      substr: fn ready_marker
+  # Survives in the setup member, so it needs no last-resort rescue.
+  - id: unrelated-marker
+    desc: Unrelated marker
+    crit: notable
+    if:
+      type: text
+      substr: fn unrelated_marker
+composite_rules:
+  - id: pooled-markers
+    desc: Setup and ready markers in one package
+    crit: notable
+    for: [rust, tar]
+    scope: archive
+    all:
+      - id: setup-marker
+      - id: ready-marker
+"#,
+    )
+    .unwrap();
+    // Only harmless source text is packaged; nothing is compiled or run.
+    let archive_path = dir.path().join("package.tar");
+    let mut archive = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+    for (name, source) in [
+        (
+            "pkg/setup.rs",
+            &b"pub fn setup_marker() {}\npub fn unrelated_marker() {}\n"[..],
+        ),
+        ("pkg/ready.rs", &b"pub fn ready_marker() {}\n"[..]),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(source.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive.append_data(&mut header, name, source).unwrap();
+    }
+    archive.finish().unwrap();
+    drop(archive);
+
+    let member_traits = || -> BTreeSet<(String, String)> {
+        let output = Command::new(env!("CARGO_BIN_EXE_cleave"))
+            .env("CLEAVE_CACHE_DIR", dir.path().join("cache"))
+            .env("CLEAVE_TRAITS_DIR", dir.path().join("rules"))
+            .env("CLEAVE_NO_UPDATE_CHECK", "1")
+            .env("FILEFACTS_CACHE", "0")
+            .env("STNG_STRING_CACHE", "0")
+            .args(["--disable", "yara,upx", "--json"])
+            .arg(&archive_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        report["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .skip(1)
+            .flat_map(|file| {
+                let path = file["path"].as_str().unwrap_or_default();
+                let member = path.rsplit("!!").next().unwrap_or(path).to_owned();
+                file["traits"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t["id"].as_str())
+                    .filter_map(|id| id.strip_prefix("metadata/build/pooled::"))
+                    .map(move |id| (member.clone(), id.to_owned()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let fresh = member_traits();
+    assert!(
+        fresh.contains(&("pkg/setup.rs".to_owned(), "setup-marker".to_owned())),
+        "{fresh:?}"
+    );
+    assert_eq!(
+        member_traits(),
+        fresh,
+        "cache hit differs from fresh analysis"
+    );
+}

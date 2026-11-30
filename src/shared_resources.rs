@@ -216,29 +216,20 @@ pub(crate) fn engine_for_options_overlapped(
     }
     let settings = settings_for_options(options);
     let load_options = options.clone();
-    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-    let spawned = std::thread::Builder::new().name("rules-load".into()).spawn(
-        move || -> anyhow::Result<Arc<CapabilityMapper>> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|i| format!("rules-load-{i}"))
-                .build()?;
-            pool.install(|| {
-                // The derivation memo depends on no rule, and every index
-                // build reads it: load it while the rules decode.
-                let (rules, ()) = rayon::join(
-                    || capability_mapper_with_options(&load_options),
-                    crate::capabilities::derivation_memo::preload,
-                );
-                let rules = rules?;
-                match file_type {
-                    Some(file_type) => rules.warm_for_file(file_type),
-                    None => rules.warm_for_analysis(),
-                }
-                Ok(rules)
-            })
-        },
-    );
+    let spawned = spawn_loader(move || {
+        // The derivation memo depends on no rule, and every index build
+        // reads it: load it while the rules decode.
+        let (rules, ()) = rayon::join(
+            || capability_mapper_with_options(&load_options),
+            crate::capabilities::derivation_memo::preload,
+        );
+        let rules = rules?;
+        match file_type {
+            Some(file_type) => rules.warm_for_file(file_type),
+            None => rules.warm_for_analysis(),
+        }
+        Ok(rules)
+    });
     // YARA loads here, on the caller, while the rules load beside it: on a
     // first run each takes ~0.2 s. The caller is never the rule loader's pool.
     let yara = options.yara.then(|| yara_engine(options.third_party_yara));
@@ -247,6 +238,54 @@ pub(crate) fn engine_for_options_overlapped(
         Err(error) => {
             tracing::debug!(%error, "could not spawn the rule loader; loading in line");
             engine_for_options(options)
+        }
+    }
+}
+
+/// Run `load` on a `rules-load` thread, inside a rayon pool of its own: the
+/// threads that wait for the rules must never be the ones loading them.
+fn spawn_loader(
+    load: impl FnOnce() -> anyhow::Result<Arc<CapabilityMapper>> + Send + 'static,
+) -> std::io::Result<crate::engine::RulesLoad> {
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    std::thread::Builder::new()
+        .name("rules-load".into())
+        .spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("rules-load-{i}"))
+                .build()?;
+            pool.install(load)
+        })
+}
+
+/// The engine a cached report renders with. Finalizing reads the rules —
+/// whose citations reach which archive members (`Citations`), which folded
+/// values a rule can read — so a cached report must render under the rules
+/// a fresh analysis would have. Rendered with none, a cache hit dropped
+/// member findings that a fresh run kept. A process that has not loaded the
+/// rules loads them on a thread of its own, without YARA or match indexes,
+/// which rendering does not use.
+pub(crate) fn engine_for_cached(options: &crate::AnalysisOptions) -> crate::Engine {
+    let settings = settings_for_options(options);
+    if let Some(rules) = loaded_capability_mapper() {
+        return crate::Engine::new(rules, None, settings);
+    }
+    if skip_traits_requested() {
+        return rendering_engine(settings);
+    }
+    let load_options = options.clone();
+    match spawn_loader(move || capability_mapper_with_options(&load_options)) {
+        Ok(load) => crate::Engine::loading(load, None, settings),
+        Err(error) => {
+            tracing::debug!(%error, "could not spawn the rule loader; loading in line");
+            match capability_mapper_with_options(options) {
+                Ok(rules) => crate::Engine::new(rules, None, settings),
+                Err(error) => {
+                    tracing::warn!(%error, "rules unavailable; rendering the cached report without them");
+                    rendering_engine(settings)
+                }
+            }
         }
     }
 }

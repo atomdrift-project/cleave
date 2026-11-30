@@ -5495,7 +5495,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter"
 version = "0.28.0"
-source = "git+https://github.com/tstromberg/tree-sitter#9968d77533761efd612c0102b3905cee4d10afb0"
+source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
 dependencies = [
  "cc",
  "regex",
@@ -5624,7 +5624,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-language"
 version = "0.1.8"
-source = "git+https://github.com/tstromberg/tree-sitter#9968d77533761efd612c0102b3905cee4d10afb0"
+source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
 
 [[package]]
 name = "tree-sitter-lua"

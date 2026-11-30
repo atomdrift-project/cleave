@@ -130,7 +130,11 @@ impl StringMatchIndex {
     /// Build index from trait definitions (all platforms).
     #[cfg(test)] // non-filtered convenience; production builds go through build_filtered
     pub(crate) fn build(traits: &[TraitDefinition]) -> Self {
-        Self::build_filtered(traits, &[Platform::All], &|_| true)
+        Self::build_filtered(
+            &crate::capabilities::mapper::store::RuleStore::new(traits.to_vec(), Vec::new()),
+            &[Platform::All],
+            &|_| true,
+        )
     }
 
     /// Build index, keeping only traits whose platform set intersects `platforms`.
@@ -143,12 +147,12 @@ impl StringMatchIndex {
     /// rejecting everything the index is that classification alone, built
     /// without any automaton.
     pub(crate) fn build_filtered(
-        traits: &[TraitDefinition],
+        traits: &crate::capabilities::mapper::store::RuleStore,
         platforms: &[Platform],
         keep: &(dyn Fn(usize) -> bool + Sync),
     ) -> Self {
         // Pre-allocate capacity based on trait count to reduce reallocations
-        let estimated_patterns = traits.len() / 2;
+        let estimated_patterns = traits.trait_count() / 2;
 
         // Experiment 1: Use HashMaps for O(1) exact matching
         let mut exact_patterns: FxHashMap<String, Vec<usize>> =
@@ -183,8 +187,7 @@ impl StringMatchIndex {
         let t_extract = std::time::Instant::now();
         type Atoms = Option<std::sync::Arc<[(String, bool)]>>;
         let atoms_by_trait: FxHashMap<usize, Atoms> = traits
-            .par_iter()
-            .enumerate()
+            .par_loaded_traits()
             .filter_map(|(trait_idx, trait_def)| {
                 if !platforms_intersect(&trait_def.platforms, platforms) || !keep(trait_idx) {
                     return None;
@@ -259,7 +262,7 @@ impl StringMatchIndex {
         let extract_ms = t_extract.elapsed().as_millis() as u64;
         let t_rest = std::time::Instant::now();
 
-        for (trait_idx, trait_def) in traits.iter().enumerate() {
+        for (trait_idx, trait_def) in traits.loaded_traits() {
             if !platforms_intersect(&trait_def.platforms, platforms) {
                 continue;
             }
@@ -428,9 +431,9 @@ impl StringMatchIndex {
             .filter(|&idx| keep(idx) && !atom_traits.contains(&idx))
             .collect();
 
-        let mut container_atom_traits = TraitBitSet::with_capacity(traits.len());
+        let mut container_atom_traits = TraitBitSet::with_capacity(traits.trait_count());
         for idx in atom_traits {
-            if let Condition::Text(query) = &traits[idx].r#if
+            if let Condition::Text(query) = &traits.trait_def(idx).r#if
                 && !query.exclude_comments
                 && !query.exclude_html_comments
                 && query.exact.is_none()

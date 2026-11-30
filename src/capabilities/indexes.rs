@@ -5,11 +5,11 @@
 //! - `StringMatchIndex`: Batched string matching using Aho-Corasick automaton
 //! - `RawContentRegexIndex`: Batched regex matching for binary content
 
+#[cfg(test)]
+use crate::composite_rules::TraitDefinition;
 use crate::composite_rules::condition::{TraitRegex, cached_regex};
 use crate::composite_rules::evaluators::{MIN_HAYSTACK_TO_WINDOW, match_window, truncate_evidence};
-use crate::composite_rules::{
-    Condition, FileType as RuleFileType, Platform, TraitDefinition, platforms_intersect,
-};
+use crate::composite_rules::{Condition, FileType as RuleFileType, Platform, platforms_intersect};
 use crate::composite_rules::{RawQuery, SymbolQuery, TextQuery};
 use crate::types::binary::normalize_symbol;
 use crate::types::{Evidence, MAX_EVIDENCE_PER_TRAIT, StringInfo, deduplicate_evidence};
@@ -115,12 +115,15 @@ impl TraitIndex {
     /// file-type buckets, so `applicable` never selects them for standalone
     /// evaluation. `trait_definitions` itself is left intact, so composite rules
     /// that reference these traits by id still resolve.
-    pub(crate) fn build_filtered(traits: &[TraitDefinition], platforms: &[Platform]) -> Self {
+    pub(crate) fn build_filtered(
+        traits: &crate::capabilities::mapper::store::RuleStore,
+        platforms: &[Platform],
+    ) -> Self {
         let mut by_type: FxHashMap<RuleFileType, TraitBitSet> = FxHashMap::default();
-        let num_traits = traits.len();
+        let num_traits = traits.trait_count();
         let mut universal = TraitBitSet::with_capacity(num_traits);
 
-        for (i, trait_def) in traits.iter().enumerate() {
+        for (i, trait_def) in traits.loaded_traits() {
             if !platforms_intersect(&trait_def.platforms, platforms) {
                 continue;
             }

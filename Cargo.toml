@@ -165,7 +165,7 @@ lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "x
 xz2 = "0.1"
 ar = "0.9"
 cpio = "0.4"
-zstd = "0.14"
+zstd = { version = "0.14", features = ["zstdmt"] }
 # The original `unrar` crate vendors UnRAR 7.10 (2024) and is no longer
 # receiving upstream security refreshes. The maintained fork receives newer
 # UnRAR releases; keep the dependency alias so the extraction code's API name

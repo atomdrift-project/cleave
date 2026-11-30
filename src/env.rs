@@ -164,6 +164,11 @@ pub const VARIABLES: &[Variable] = &[
         "How many rules CLEAVE_TRAIT_TIMING lists.",
     ),
     var(
+        "CLEAVE_AST_QUERY_TIMING",
+        Diagnostics,
+        "Log each tree-sitter query batch's slowest queries, timed alone.",
+    ),
+    var(
         "CLEAVE_PHASE_STATS",
         Diagnostics,
         "Log time spent in each analysis phase.",

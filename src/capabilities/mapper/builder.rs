@@ -144,9 +144,8 @@ impl super::CapabilityMapper {
         let traits_total = self.rules.trait_count();
         let traits_kept = self
             .rules
-            .all_traits()
-            .iter()
-            .filter(|t| platforms_intersect(&t.platforms, &self.platforms))
+            .loaded_traits()
+            .filter(|(_, t)| platforms_intersect(&t.platforms, &self.platforms))
             .count();
         tracing::debug!(
             platforms = ?self.platforms,

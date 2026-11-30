@@ -829,14 +829,14 @@ impl super::CapabilityMapper {
                     })
                 };
             self.rules
-                .all_traits()
-                .iter()
+                .loaded_traits()
+                .map(|(_, rule)| rule)
                 .filter(|rule| rule.unless.is_some() && has_parent_scope(rule.downgrade.as_ref()))
                 .map(|rule| rule.id.as_str())
                 .chain(
                     self.rules
-                        .all_composites()
-                        .iter()
+                        .loaded_composites()
+                        .map(|(_, rule)| rule)
                         .filter(|rule| {
                             rule.unless.is_some() && has_parent_scope(rule.downgrade.as_ref())
                         })

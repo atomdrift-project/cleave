@@ -66,11 +66,11 @@ impl SymbolMatchIndex {
     /// Only traits `keep` accepts contribute patterns; `is_symbol_trait` still
     /// classifies every on-platform trait (see `StringMatchIndex::build_filtered`).
     pub(crate) fn build_filtered(
-        traits: &[TraitDefinition],
+        traits: &crate::capabilities::mapper::store::RuleStore,
         platforms: &[Platform],
         keep: &(dyn Fn(usize) -> bool + Sync),
     ) -> Self {
-        let num_traits = traits.len();
+        let num_traits = traits.trait_count();
         let mut exact_symbols: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut symbol_trait_indices: FxHashSet<usize> = FxHashSet::default();
 
@@ -91,7 +91,7 @@ impl SymbolMatchIndex {
         let mut regex_fallback_traits: Vec<usize> = Vec::new();
         let mut regex_fallback_patterns: Vec<String> = Vec::new();
 
-        for (trait_idx, trait_def) in traits.iter().enumerate() {
+        for (trait_idx, trait_def) in traits.loaded_traits() {
             if !platforms_intersect(&trait_def.platforms, platforms) {
                 continue;
             }

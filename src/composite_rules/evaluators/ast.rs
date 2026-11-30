@@ -1409,6 +1409,7 @@ fn batch_ast_bank(
         // lone query left out of the map walks on the per-trait path.
         return (!out.is_empty()).then_some(out);
     }
+    query_timing::log_query_costs(tree, source, file_type, &compiling, &active);
 
     let combined_source: String = compiling
         .iter()
@@ -1981,6 +1982,8 @@ pub(super) fn combined_bank_cached_for_test(
         .get(&(ast_query_language_key(lang, file_type), queries.join("\n")))
         .is_some_and(Option::is_some)
 }
+
+mod query_timing;
 
 #[cfg(test)]
 mod batch_design_exclusion_tests;

@@ -38,7 +38,9 @@ mod tiny_text_tests;
 use crate::capabilities::indexes::{
     RawContentRegexIndex, StringMatchIndex, SymbolMatchIndex, TraitIndex,
 };
-use crate::composite_rules::{FileType as RuleFileType, Platform, TraitDefinition};
+#[cfg(test)]
+use crate::composite_rules::TraitDefinition;
+use crate::composite_rules::{FileType as RuleFileType, Platform};
 use rayon::prelude::*;
 
 /// The four match indexes, built together as a pure function of the mapper's
@@ -75,7 +77,7 @@ pub(super) struct TextIndexes {
 impl TextIndexes {
     /// Both indexes over the on-platform traits `keep` accepts.
     fn build(
-        traits: &[TraitDefinition],
+        traits: &store::RuleStore,
         platforms: &[Platform],
         keep: &(dyn Fn(usize) -> bool + Sync),
     ) -> Self {
@@ -115,7 +117,7 @@ impl MatchIndexes {
     ///
     /// The four are independent and built concurrently: one after another
     /// they were ~0.2 s of every one-file run.
-    fn build(traits: &[TraitDefinition], platforms: &[Platform]) -> Self {
+    fn build(traits: &store::RuleStore, platforms: &[Platform]) -> Self {
         fn timed<T>(build: impl FnOnce() -> T) -> (T, u64) {
             let started = std::time::Instant::now();
             let built = build();
@@ -143,7 +145,7 @@ impl MatchIndexes {
         // new ones so the next process starts warm.
         super::derivation_memo::persist();
         Self {
-            signatures: traits.iter().map(|_| OnceLock::new()).collect(),
+            signatures: (0..traits.trait_count()).map(|_| OnceLock::new()).collect(),
             ast_kind_plans: Default::default(),
             trait_index,
             kinds,
@@ -539,9 +541,11 @@ impl CapabilityMapper {
             }
         }
         // Built before any lock is taken, as in `match_indexes`: it fans out.
-        let traits = self.rules.all_traits();
-        let built = Arc::new(TextIndexes::build(traits, &self.platforms, &|idx| {
-            crate::composite_rules::FileType::rule_applies_to(&traits[idx].r#for, file_type)
+        let built = Arc::new(TextIndexes::build(&self.rules, &self.platforms, &|idx| {
+            crate::composite_rules::FileType::rule_applies_to(
+                &self.rules.trait_def(idx).r#for,
+                file_type,
+            )
         }));
         Arc::clone(
             self.text_indexes
@@ -557,11 +561,7 @@ impl CapabilityMapper {
         if let Some(all) = self.text_indexes.all.get() {
             return Arc::clone(all);
         }
-        let built = Arc::new(TextIndexes::build(
-            self.rules.all_traits(),
-            &self.platforms,
-            &|_| true,
-        ));
+        let built = Arc::new(TextIndexes::build(&self.rules, &self.platforms, &|_| true));
         let all = Arc::clone(self.text_indexes.all.get_or_init(|| built));
         // Nothing reads the per-type ones from here on.
         self.text_indexes.by_type.write().clear();
@@ -581,7 +581,7 @@ impl CapabilityMapper {
         if let Some(built) = self.indexes.get() {
             return built;
         }
-        let built = MatchIndexes::build(self.rules.all_traits(), &self.platforms);
+        let built = MatchIndexes::build(&self.rules, &self.platforms);
         // The closure only moves an already-built value, so a racing caller
         // blocks for a move rather than for a multi-second parallel build.
         self.indexes.get_or_init(|| built)
@@ -604,10 +604,9 @@ impl CapabilityMapper {
     fn eval_flags(&self, proximity_refs: &TraitRefIndex) -> Vec<u16> {
         use crate::composite_rules::{Condition, RawQuery, TextQuery};
         let indexes = self.match_indexes();
-        self.rules
-            .all_traits()
-            .par_iter()
-            .enumerate()
+        let computed: Vec<(usize, u16)> = self
+            .rules
+            .par_loaded_traits()
             .map(|(idx, t)| {
                 let mut bits: u16 = 0;
                 let needs_locations = proximity_refs.possibly_referenced(&t.id);
@@ -674,9 +673,16 @@ impl CapabilityMapper {
                 {
                     bits |= flags::NEEDS_COUNT;
                 }
-                bits
+                (idx, bits)
             })
-            .collect()
+            .collect();
+        // Index-aligned; a trait a subset store does not hold is never
+        // evaluated, so its flags are never read.
+        let mut flags = vec![0; self.rules.trait_count()];
+        for (idx, bits) in computed {
+            flags[idx] = bits;
+        }
+        flags
     }
 
     /// Build what the first analysis needs, concurrently: the match indexes,
@@ -915,11 +921,11 @@ impl CapabilityMapper {
     /// Index-aligned `trait_ref_ids()` for every trait definition, built once.
     pub(super) fn trait_ref_ids_for(&self, idx: usize) -> &[String] {
         let memo = self.trait_ref_ids_memo.get_or_init(|| {
-            self.rules
-                .all_traits()
-                .iter()
-                .map(|t| t.trait_ref_ids().into_iter().map(str::to_string).collect())
-                .collect()
+            let mut memo = vec![Vec::new(); self.rules.trait_count()];
+            for (idx, t) in self.rules.loaded_traits() {
+                memo[idx] = t.trait_ref_ids().into_iter().map(str::to_string).collect();
+            }
+            memo
         });
         memo.get(idx).map_or(&[], Vec::as_slice)
     }
@@ -936,7 +942,7 @@ impl CapabilityMapper {
             return Arc::clone(hit);
         }
         let mut lists = CompositeTypeLists::default();
-        for (i, rule) in self.rules.all_composites().iter().enumerate() {
+        for (i, rule) in self.rules.loaded_composites() {
             if !crate::composite_rules::platforms_intersect(&rule.platforms, &self.platforms) {
                 continue;
             }
@@ -1186,11 +1192,9 @@ impl CapabilityMapper {
         rayon::join(
             || indexes.raw_content_regex_index.warm(),
             || {
-                (0..self.rules.trait_count())
-                    .into_par_iter()
-                    .for_each(|idx| {
-                        self.signature(idx);
-                    });
+                self.rules.par_loaded_traits().for_each(|(idx, _)| {
+                    self.signature(idx);
+                });
             },
         );
         // One string and symbol index over every trait: a fan-out meets many

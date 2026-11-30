@@ -338,11 +338,10 @@ pub(crate) struct PathTraitIndex {
 }
 
 impl PathTraitIndex {
-    fn build(trait_definitions: &[crate::composite_rules::TraitDefinition]) -> Self {
+    fn build(rules: &super::store::RuleStore) -> Self {
         use crate::composite_rules::Condition;
-        let traits: Vec<PathTrait> = trait_definitions
-            .iter()
-            .enumerate()
+        let traits: Vec<PathTrait> = rules
+            .loaded_traits()
             .filter_map(|(trait_idx, trait_def)| {
                 // `basename` matches the final path component; `path` matches the
                 // full entry path (or its dir/base when scoped). Archive members
@@ -399,7 +398,7 @@ impl PathTraitIndex {
             }
             let Condition::Path(PathQuery {
                 regex: Some(raw), ..
-            }) = &trait_definitions[pt.trait_idx].r#if
+            }) = &rules.trait_def(pt.trait_idx).r#if
             else {
                 continue;
             };
@@ -1309,7 +1308,7 @@ impl super::CapabilityMapper {
 
         let index = self
             .path_trait_index
-            .get_or_init(|| PathTraitIndex::build(self.rules.all_traits()));
+            .get_or_init(|| PathTraitIndex::build(&self.rules));
 
         // One atom sweep over the entry names nominates (trait, entry) pairs
         // for the gated regex traits. Scoped targets (basename / dirname) are
@@ -1909,9 +1908,7 @@ impl super::CapabilityMapper {
         // Composites that pool across the artifact↔registry boundary.
         let package_rules: Vec<(usize, &crate::composite_rules::CompositeTrait)> = self
             .rules
-            .all_composites()
-            .iter()
-            .enumerate()
+            .loaded_composites()
             .filter(|(_, r)| matches!(r.scope, Some(Scope::Outer)))
             .collect();
         if package_rules.is_empty() {

@@ -75,7 +75,7 @@ impl Writer {
             tracing::debug!(sha256 = %sha, bytes = json.len(), pending, limit = MAX_BYTES, "cache writer backlogged; analysis not cached");
             return;
         }
-        let Ok(payload) = zstd::encode_all(json, 3) else {
+        let Ok(payload) = compress(json) else {
             return;
         };
         let bytes = payload.len();
@@ -92,6 +92,25 @@ impl Writer {
             tracing::debug!(sha256 = %sha, bytes, "cache writer queue full; analysis not cached");
         }
     }
+}
+
+/// Payloads at least this large compress on several threads. A whole
+/// archive's report runs to tens of megabytes and is stored on the main
+/// thread once every member has finished; on one thread its compression was
+/// ~0.3 s of a package scan's tail. Members' analyses are small and already
+/// compress side by side on the pool.
+const MULTITHREAD_BYTES: usize = 8 << 20;
+
+/// `json` as zstd, level 3, the same frame however many threads made it.
+fn compress(json: &[u8]) -> std::io::Result<Vec<u8>> {
+    if json.len() < MULTITHREAD_BYTES {
+        return zstd::encode_all(json, 3);
+    }
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let mut encoder = zstd::Encoder::new(Vec::with_capacity(json.len() / 8), 3)?;
+    encoder.multithread(u32::try_from(threads).unwrap_or(4))?;
+    std::io::Write::write_all(&mut encoder, json)?;
+    encoder.finish()
 }
 
 // Called only at command shutdown, after all analysis has joined. Disk caching

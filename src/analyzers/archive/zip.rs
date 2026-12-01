@@ -44,7 +44,7 @@ pub(crate) fn extract_zip_from_data(
 
     let is_encrypted = if !archive.is_empty() {
         let mut found_encrypted = false;
-        for i in 0..archive.len().min(10) {
+        for i in 0..archive.len() {
             match archive.by_index(i) {
                 Ok(entry) => {
                     if !entry.is_dir() && entry.encrypted() {

@@ -281,7 +281,9 @@ mod tests {
     /// archive and outside one.
     #[test]
     fn a_macho_file_is_analysed_from_the_pipelines_parse() {
-        let fat = crate::test_samples::read("testdata/xor/gapi-update.macho");
+        let Some(fat) = crate::test_samples::read("macho/gapi-update.macho") else {
+            return;
+        };
         let thin = std::fs::read("tests/fixtures/test.macho").unwrap();
         let engine = Engine::empty();
         let options = AnalysisOptions::default();

@@ -7,6 +7,12 @@
 //! so a step nested inside a longer one (a cold rule compile inside an
 //! install) never draws over it. Nothing is drawn unless stderr is a
 //! terminal, nor on a thread inside [`quietly`].
+//!
+//! Drawing is the host's call: a library cannot know what else its process
+//! writes to the terminal meanwhile (atomscan installs its bundles beside
+//! cleave's rules, each printing). So [`Progress::start`] draws only once the
+//! binary has called [`enable`]; elsewhere it prints just its outcome line.
+//! [`Progress::prompt`] is the exception, for a wait that owns the terminal.
 
 use std::cell::Cell;
 use std::io::{self, IsTerminal, Write};
@@ -18,12 +24,20 @@ use std::time::Duration;
 /// Whether some [`Progress`] is drawing.
 static SHOWING: AtomicBool = AtomicBool::new(false);
 
+/// Whether this process draws [`Progress::start`] lines; see [`enable`].
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static QUIET: Cell<bool> = const { Cell::new(false) };
 }
 
 const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const FRAME: Duration = Duration::from_millis(80);
+
+/// Let [`Progress::start`] draw: for a binary that owns its terminal output.
+pub fn enable() {
+    ENABLED.store(true, Ordering::Relaxed);
+}
 
 /// Run `f` with no [`Progress`] drawn on this thread: for work a caller asked
 /// to be silent, such as a background rules refresh.
@@ -45,18 +59,23 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// Show `label`, animated.
+    /// Show `label`, animated, when the binary has called [`enable`].
     #[must_use]
     pub fn start(label: &str) -> Self {
-        Self::indented("", label)
+        Self::new("", label, ENABLED.load(Ordering::Relaxed))
     }
 
-    /// Show `label`, animated, after `indent`.
+    /// Show `label`, animated, after `indent`, for a wait that owns the
+    /// terminal (the user approving a sign-in), whatever the binary.
     #[must_use]
-    pub fn indented(indent: &'static str, label: &str) -> Self {
+    pub fn prompt(indent: &'static str, label: &str) -> Self {
+        Self::new(indent, label, true)
+    }
+
+    fn new(indent: &'static str, label: &str, wanted: bool) -> Self {
         let label = Arc::new(Mutex::new(clean(label)));
         let stop = Arc::new(AtomicBool::new(false));
-        let drawable = !cfg!(test) && !QUIET.get() && io::stderr().is_terminal();
+        let drawable = wanted && !cfg!(test) && !QUIET.get() && io::stderr().is_terminal();
         let spinner = if drawable && !SHOWING.swap(true, Ordering::AcqRel) {
             let (label, stop) = (label.clone(), stop.clone());
             let spawned = std::thread::Builder::new()

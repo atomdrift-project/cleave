@@ -390,6 +390,11 @@ pub const VARIABLES: &[Variable] = &[
         Testing,
         "A value tests check is scrubbed from tools' environment.",
     ),
+    var(
+        "CLEAVE_TEST_REQUIRE_FIXTURES",
+        Testing,
+        "Fail, rather than skip, a test whose fixture or corpus sample is missing.",
+    ),
 ];
 
 /// The boolean value of `name`: `None` when unset, otherwise

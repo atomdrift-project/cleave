@@ -23,8 +23,7 @@ struct Utf16Fixture {
 }
 
 static UTF16_ANALYSIS: Lazy<Option<Arc<Utf16Fixture>>> = Lazy::new(|| {
-    let (_dir, sample) =
-        crate::support::sample_file("tests/fixtures/malware/utf16le_wsh_dropper.js");
+    let (_dir, sample) = crate::support::sample_file("script/utf16le_wsh_dropper.js")?;
     let normalized = cleave::file_io::read_file_normalized(&sample).ok()?;
     let normalized_text = String::from_utf8(normalized.as_slice().to_vec()).ok()?;
     let file_type = FileType::JavaScript;

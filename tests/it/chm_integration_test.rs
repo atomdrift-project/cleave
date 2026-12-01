@@ -200,9 +200,9 @@ fn synthetic_chm_has_no_dropper_findings() {
 //  Real-sample tests — gated on file presence
 // ────────────────────────────────────────────────────────────────────
 
-/// The real SoftpeakLive dropper, vendored in-tree (encoded; see
+/// The real SoftpeakLive dropper, kept in the test corpus (encoded; see
 /// testdata/README.md).
-const SOFTPEAK_SAMPLE: &str = "tests/fixtures/malware/payment instruction.987976.pdf.chm";
+const SOFTPEAK_SAMPLE: &str = "chm/payment instruction.987976.pdf.chm";
 
 /// The real SoftpeakLive dropper is caught by host-independent behavior, not
 /// its domain: hidden policy-bypassing Help execution is hostile, while the
@@ -210,7 +210,9 @@ const SOFTPEAK_SAMPLE: &str = "tests/fixtures/malware/payment instruction.987976
 #[test]
 fn softpeak_live_real_sample_is_hostile_by_behavior() {
     const HOSTILE: i64 = 5;
-    let (_dir, path) = crate::support::sample_file(SOFTPEAK_SAMPLE);
+    let Some((_dir, path)) = crate::support::sample_file(SOFTPEAK_SAMPLE) else {
+        return;
+    };
     let out = run_cleave_json(&path);
     let f = first_file(&out);
     let crit = |id: &str| {

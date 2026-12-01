@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -417,11 +418,39 @@ fn compile_installed(dir: &Path, progress: Option<&Progress>, yara: Yara) {
             "compiled installed YARA rule sets"
         );
     };
+    let _preparing = Preparing::begin();
     if progress.is_some() {
         prepare();
     } else {
         crate::progress::quietly(prepare);
     }
+}
+
+/// Installs in this process now compiling the rules they installed.
+static PREPARING: AtomicUsize = AtomicUsize::new(0);
+
+/// One install counted in [`PREPARING`] until dropped, even by a panic.
+struct Preparing;
+
+impl Preparing {
+    fn begin() -> Self {
+        PREPARING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        PREPARING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether this process is compiling rules it just installed: the one-time
+/// cost of each rules update, which a host drawing its own status line (a
+/// quiet [`refresh`] prints nothing) can name while it waits.
+#[must_use]
+pub fn preparing() -> bool {
+    PREPARING.load(Ordering::Relaxed) > 0
 }
 
 // --- internals --------------------------------------------------------------
@@ -522,11 +551,21 @@ fn fetch_manifest(connect: Option<Duration>) -> Result<(Manifest, Channel), Erro
 /// feed's refusal is the error. A network failure is neither: it is returned,
 /// and the rules on disk serve.
 pub fn refresh(force: bool, quiet: bool) -> Result<(), Error> {
-    match update(&crate::traits_repo::install_target(), force, quiet) {
+    refresh_with(force, quiet, Yara::Warm)
+}
+
+/// [`refresh`] for a run about to scan: YARA is left to compile lazily, only
+/// for the file types the run meets (a few of ~100 sets, not all of them).
+pub fn refresh_for_run(force: bool, quiet: bool) -> Result<(), Error> {
+    refresh_with(force, quiet, Yara::Lazy)
+}
+
+fn refresh_with(force: bool, quiet: bool, yara: Yara) -> Result<(), Error> {
+    match update_with(&crate::traits_repo::install_target(), force, quiet, yara) {
         Err(Error::Refused(refusal)) if !crate::feed::explicit() => {
             crate::feed::fall_back(&refusal.opened, refusal.recognised, &refusal.message);
             // The target moved with the fall back: it is the new feed's tree now.
-            update(&crate::traits_repo::install_target(), force, quiet)
+            update_with(&crate::traits_repo::install_target(), force, quiet, yara)
         }
         done => done,
     }

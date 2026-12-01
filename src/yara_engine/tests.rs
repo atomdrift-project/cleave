@@ -433,7 +433,7 @@ fn native_fixture_cases() -> Vec<(String, crate::FileType, Vec<u8>, bool)> {
         (
             "fat.macho",
             crate::FileType::MachO,
-            "testdata/xor/gapi-update.macho",
+            "corpus:macho/gapi-update.macho",
         ),
         (
             "script.scpt",
@@ -441,8 +441,12 @@ fn native_fixture_cases() -> Vec<(String, crate::FileType, Vec<u8>, bool)> {
             "tests/fixtures/scpt-base64.scpt",
         ),
     ] {
-        let fixture = if fixture.starts_with("testdata/xor/") {
-            crate::test_samples::read(fixture)
+        let fixture = if let Some(sample) = fixture.strip_prefix("corpus:") {
+            // A hostile-corpus sample; its cases are dropped when the corpus is absent.
+            let Some(sample) = crate::test_samples::read(sample) else {
+                continue;
+            };
+            sample
         } else {
             std::fs::read(root.join(fixture)).unwrap()
         };
@@ -530,16 +534,23 @@ fn archives_preserve_native_inline_yara_and_composites() {
 /// The native fixtures, each with and without the marker, as `(name, type,
 /// unmarked, marked)`.
 fn native_fixture_pairs() -> Vec<(String, crate::FileType, Vec<u8>, Vec<u8>)> {
-    let mut cases = native_fixture_cases()
+    let cases: Vec<_> = native_fixture_cases()
         .into_iter()
-        .filter(|(_, ft, _, _)| *ft != crate::FileType::AppleScript);
+        .filter(|(_, ft, _, _)| *ft != crate::FileType::AppleScript)
+        .collect();
+    let total = cases.len();
+    let mut cases = cases.into_iter();
     let mut pairs = Vec::new();
     while let (Some((name, ft, marked, true)), Some((_, _, unmarked, false))) =
         (cases.next(), cases.next())
     {
         pairs.push((name, ft, unmarked, marked));
     }
-    assert_eq!(pairs.len(), 4);
+    assert_eq!(
+        pairs.len() * 2,
+        total,
+        "every native fixture case is paired"
+    );
     pairs
 }
 

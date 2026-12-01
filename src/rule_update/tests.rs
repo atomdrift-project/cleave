@@ -428,3 +428,20 @@ fn downloaded_compiled_rules_are_checked_before_install() {
     assert!(check_compiled(&bytes[..bytes.len() / 2], "abc123", &dir).is_err());
     assert!(check_compiled(&bytes[..bytes.len() - 1], "abc123", &dir).is_err());
 }
+
+/// A host's status line reads `preparing()` while an install compiles, and
+/// it falls back even when the compile unwinds.
+#[test]
+fn preparing_counts_installs_until_they_end_even_by_panic() {
+    assert!(!preparing());
+    let outer = Preparing::begin();
+    assert!(preparing());
+    let unwound = std::panic::catch_unwind(|| {
+        let _inner = Preparing::begin();
+        std::panic::resume_unwind(Box::new("compile failed"));
+    });
+    assert!(unwound.is_err());
+    assert!(preparing(), "the outer install is still compiling");
+    drop(outer);
+    assert!(!preparing());
+}

@@ -11,6 +11,9 @@ fn ids(report: &AnalysisReport) -> BTreeSet<String> {
 }
 #[test]
 fn recovered_macho_imports_are_analyzed_standalone_and_inside_an_archive() {
+    let Some(file) = crate::support::sample("macho/xor_fat_dropper.macho") else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
     let traits = dir.path().join("traits");
     let ns = traits.join("micro-behaviors/communications/socket");
@@ -38,11 +41,6 @@ traits:
         upx: false,
         ..Default::default()
     };
-    // Stored XOR-encoded with 0x42; see testdata/README.md.
-    let file: Vec<u8> = include_bytes!("../../testdata/xor/xor_fat_dropper.macho_xor_0x42_encoded")
-        .iter()
-        .map(|b| b ^ 0x42)
-        .collect();
     let payload: Vec<u8> = file[0x6210..0x6210 + 153824]
         .iter()
         .map(|b| b ^ 0x9c)

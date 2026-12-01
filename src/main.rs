@@ -144,6 +144,8 @@ fn main() -> std::process::ExitCode {
         ))
     ))]
     jemalloc::configure_tree_sitter();
+    // cleave owns its terminal: waits show as one transient status line.
+    cleave::progress::enable();
     let result = run();
     cleave::flush_analysis_cache();
     match result {

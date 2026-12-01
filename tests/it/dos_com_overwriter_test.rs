@@ -5,7 +5,9 @@ use cleave::{AnalysisOptions, analyze_bytes};
 
 #[test]
 fn anton_overwriter_is_dispatched_as_dos_com_and_exposes_its_markers() -> anyhow::Result<()> {
-    let sample = crate::support::sample("testdata/dos-com/anton-97");
+    let Some(sample) = crate::support::sample("dos-com/anton-97") else {
+        return Ok(());
+    };
     let report = analyze_bytes(
         &sample,
         "anton-97",

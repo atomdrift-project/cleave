@@ -851,7 +851,7 @@ pub fn connect(ask: Ask, label: &str) -> anyhow::Result<Connected> {
     }
     welcome(ask, &link);
     open_browser(&link);
-    let progress = crate::progress::Progress::indented("    ", "Waiting for approval…");
+    let progress = crate::progress::Progress::prompt("    ", "Waiting for approval…");
 
     let poll = serde_json::json!({ "device_code": start.device_code }).to_string();
     let started = Instant::now();

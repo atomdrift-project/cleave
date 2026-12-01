@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 #[test]
 #[ignore = "targeted end-to-end regression; run directly when validating the UTF-16 trait path"]
 fn test_utf16_sample_full_analysis_completes_within_90_seconds() {
-    let (_dir, sample) =
-        crate::support::sample_file("tests/fixtures/malware/utf16le_wsh_dropper.js");
+    let Some((_dir, sample)) = crate::support::sample_file("script/utf16le_wsh_dropper.js") else {
+        return;
+    };
     let sample = sample.as_path();
 
     let mut cmd = Command::cargo_bin("cleave").expect("Failed to locate cleave binary");

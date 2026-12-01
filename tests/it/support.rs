@@ -281,28 +281,46 @@ pub(crate) fn skip_missing(what: &str) {
     eprintln!("SKIP: {what}");
 }
 
-/// Decode an untrusted sample stored XOR-encoded with 0x42 under a
-/// `_xor_0x42_encoded` suffix (see `testdata/README.md`). `path` is relative to
-/// the crate root and omits the suffix.
-pub(crate) fn sample(path: &str) -> Vec<u8> {
-    let encoded =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("{path}_xor_0x42_encoded"));
-    std::fs::read(&encoded)
-        .unwrap_or_else(|e| panic!("read {}: {e}", encoded.display()))
-        .into_iter()
-        .map(|b| b ^ 0x42)
-        .collect()
+/// The test corpus holding this crate's untrusted samples: `$HOSTILE_CORPUS/cleave`,
+/// by default `../hostile-corpus/cleave` beside the checkout. Malware never lives in
+/// this repository (see `testdata/README.md`).
+pub(crate) fn corpus_dir() -> std::path::PathBuf {
+    std::env::var_os("HOSTILE_CORPUS")
+        .map_or_else(
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../hostile-corpus"),
+            std::path::PathBuf::from,
+        )
+        .join("cleave")
+}
+
+/// Decode an untrusted sample from the test corpus, stored XOR-encoded with
+/// 0x42 under a `_xor_0x42_encoded` suffix. `path` is relative to
+/// [`corpus_dir`] and omits the suffix. Returns `None` through
+/// [`skip_missing`] when the corpus is not checked out.
+pub(crate) fn sample(path: &str) -> Option<Vec<u8>> {
+    let encoded = corpus_dir().join(format!("{path}_xor_0x42_encoded"));
+    match std::fs::read(&encoded) {
+        Ok(data) => Some(data.into_iter().map(|b| b ^ 0x42).collect()),
+        Err(e) => {
+            skip_missing(&format!(
+                "sample {} unavailable ({e}); set HOSTILE_CORPUS",
+                encoded.display()
+            ));
+            None
+        }
+    }
 }
 
 /// [`sample`], written under its original file name in a fresh temp
 /// directory, for tests that analyze a path. Keep the directory alive for as
 /// long as the path is used.
-pub(crate) fn sample_file(path: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+pub(crate) fn sample_file(path: &str) -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+    let data = sample(path)?;
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("temp dir: {e}"));
     let name = std::path::Path::new(path)
         .file_name()
         .unwrap_or_else(|| panic!("sample path has no file name: {path}"));
     let file = dir.path().join(name);
-    std::fs::write(&file, sample(path)).unwrap_or_else(|e| panic!("write sample: {e}"));
-    (dir, file)
+    std::fs::write(&file, data).unwrap_or_else(|e| panic!("write sample: {e}"));
+    Some((dir, file))
 }

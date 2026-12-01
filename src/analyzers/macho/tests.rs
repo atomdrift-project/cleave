@@ -23,7 +23,9 @@ fn parser_failure_is_an_analysis_note_not_a_finding() {
 /// binary's values runs its whole extraction (recovery on every slice).
 #[test]
 fn fat_slices_come_from_the_callers_parse() {
-    let data = crate::test_samples::read("testdata/xor/gapi-update.macho");
+    let Some(data) = crate::test_samples::read("macho/gapi-update.macho") else {
+        return;
+    };
     let ctx = crate::analysis_context::AnalysisContext::open_with(
         filefacts::OpenOptions::new(),
         Path::new("gapi-update.macho"),
@@ -211,7 +213,9 @@ fn rebase_slice_offsets_shifts_symbol_offsets_only() {
 #[test]
 fn a_fat_binary_is_analysed_from_one_parse() {
     use std::collections::BTreeSet;
-    let data = crate::test_samples::read("testdata/xor/gapi-update.macho");
+    let Some(data) = crate::test_samples::read("macho/gapi-update.macho") else {
+        return;
+    };
     let path = Path::new("gapi-update.macho");
     let options = filefacts::OpenOptions::new;
     let ctx = crate::analysis_context::AnalysisContext::open_with(options(), path, &data);

@@ -435,7 +435,10 @@ pub(crate) fn eval_symbol<'a>(
                     // the location column.
                     let location = match export.forward_to.as_deref() {
                         Some(target) => Some(format!("forward → {target}")),
-                        None => export.offset.clone(),
+                        None => export.offset.clone().or_else(|| {
+                            elf_export_name_offset(ctx, &export.symbol)
+                                .map(|offset| format!("{offset:#x}"))
+                        }),
                     };
                     evidence.push(Evidence {
                         method: "symbol".to_string(),
@@ -509,6 +512,30 @@ pub(crate) fn eval_symbol<'a>(
         precision,
         matched_trait_ids: Vec::new(),
     }
+}
+
+/// Locate an otherwise offsetless ELF export in its dynamic string table.
+/// Only a unique, NUL-delimited name is accepted; arbitrary file strings are
+/// not evidence of the export's location.
+pub(super) fn elf_export_name_offset(ctx: &EvaluationContext<'_>, name: &str) -> Option<u64> {
+    let section = ctx.report.sections.iter().find(|s| s.name == ".dynstr")?;
+    let start = usize::try_from(section.offset?).ok()?;
+    let end = start.checked_add(usize::try_from(section.size).ok()?)?;
+    let data = ctx.binary_data.get(start..end)?;
+    let mut found = None;
+    let mut at = 0usize;
+    for part in data.split(|b| *b == 0) {
+        let stripped = part.iter().take_while(|b| **b == b'_').count();
+        if !part.is_empty() && at + part.len() < data.len() && &part[stripped..] == name.as_bytes()
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(u64::try_from(start.checked_add(at)?.checked_add(stripped)?).ok()?);
+        }
+        at = at.checked_add(part.len() + 1)?;
+    }
+    found
 }
 
 /// What a symbol condition matched in `symbol`, as a borrow of it: the whole

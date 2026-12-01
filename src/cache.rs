@@ -299,7 +299,7 @@ pub fn traits_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("CLEAVE_TRAITS_DIR") {
         return PathBuf::from(explicit);
     }
-    crate::traits_repo::default_traits_dir()
+    crate::traits_repo::serving_traits_dir()
 }
 
 /// Returns the third-party YARA rules directory (`third-party/` inside the traits directory).

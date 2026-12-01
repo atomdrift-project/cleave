@@ -89,6 +89,26 @@ pub(crate) const ALL_PLATFORM_DIRECTORY_ALLOWLIST: &[&str] = &[
 /// Descendants inherit the contract; sibling paths and changed platform sets
 /// return to review. Matcher and file-type validation still apply.
 pub(super) const REVIEWED_BROAD_PLATFORM_SCOPES: &[(&str, &[Platform])] = &[
+    // Browser fetch calls apply equally to desktop and mobile platforms.
+    (
+        "micro-behaviors/communications/http/request/client/target",
+        &[
+            Platform::Unix,
+            Platform::Windows,
+            Platform::Android,
+            Platform::Ios,
+        ],
+    ),
+    // Browser location assignments have the same semantics on desktop and mobile.
+    (
+        "micro-behaviors/ui/window/navigation/location",
+        &[
+            Platform::Unix,
+            Platform::Windows,
+            Platform::Android,
+            Platform::Ios,
+        ],
+    ),
     // Browser HTTP callbacks and OAST content use browser APIs with the same
     // semantics on desktop and mobile. Keep their mobile coverage intact.
     (

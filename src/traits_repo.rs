@@ -210,7 +210,7 @@ fn ensure_data_dir() -> anyhow::Result<PathBuf> {
 /// an error. Used by hot-reload paths, which must not block on a download.
 pub fn try_resolve() -> anyhow::Result<PathBuf> {
     checked_explicit_dir().unwrap_or_else(|| {
-        let data_dir = default_traits_dir();
+        let data_dir = serving_traits_dir();
         if has_traits(&data_dir) {
             Ok(data_dir)
         } else {
@@ -234,6 +234,23 @@ pub fn install_target() -> PathBuf {
 /// current feed's tree.
 pub(crate) fn default_traits_dir() -> PathBuf {
     installed_dir(crate::feed::current())
+}
+
+/// The tree rules are read from when nothing overrides it: the feed's
+/// installed pack, or, while that is not installed, the checkout (or link to
+/// one) a cleave from before packs left where [`ensure_data_dir`] also uses it
+/// as it is. Everything that reads rules (YARA, third-party, the mapper cache)
+/// must agree with `ensure_data_dir`, or a developer's checkout is accepted
+/// there and then looked for under the empty pack directory here.
+pub(crate) fn serving_traits_dir() -> PathBuf {
+    let data_dir = default_traits_dir();
+    if !has_traits(&data_dir) {
+        let legacy = legacy_dir(crate::feed::current());
+        if legacy.join(".git").exists() && has_traits(&legacy) {
+            return legacy;
+        }
+    }
+    data_dir
 }
 
 /// Where one feed's rules are installed:

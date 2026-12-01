@@ -595,6 +595,28 @@ impl UnifiedSourceAnalyzer {
             }
         }
 
+        // A reconstructed string is evidence of embedded content, not proof
+        // that the carrier evaluates it. Keep it in the decoded string index.
+        if matches!(self.file_type, FileType::JavaScript | FileType::TypeScript)
+            && let Some(tree) = tree
+        {
+            for (offset, value) in super::js_padded_xor::decode(content, tree) {
+                push_unique_string(
+                    &mut report,
+                    &mut seen_strings,
+                    StringInfo {
+                        value: value.into(),
+                        offset: Some(offset),
+                        string_type: None,
+                        encoding: "utf-8".to_string(),
+                        section: Some("decoded".to_string()),
+                        encoding_chain: vec!["hex".into(), "xor".into()],
+                        fragments: None,
+                    },
+                );
+            }
+        }
+
         // Extract and analyze base64/zlib encoded payloads (same treatment as archives)
         // Use pre-extracted payloads if available to avoid redundant expensive I/O
         drop(seen_strings);

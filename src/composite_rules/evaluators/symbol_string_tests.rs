@@ -101,6 +101,41 @@ fn create_test_context<'a>(report: &'a AnalysisReport, data: &'a [u8]) -> Evalua
 }
 
 #[test]
+fn offsetless_export_uses_only_unique_delimited_dynamic_string() {
+    let mut report = create_test_report();
+    report
+        .exports
+        .push(Export::new("_kDartIsolateSnapshotData", None));
+    let bytes = b"prefix\0_kDartIsolateSnapshotData\0suffix";
+    report.sections.push(crate::types::Section {
+        name: ".dynstr".into(),
+        address: None,
+        offset: Some(6),
+        size: 27,
+        entropy: 0.0,
+        permissions: None,
+        flags: Vec::new(),
+    });
+    let ctx = create_test_context(&report, bytes);
+    let name = "kDartIsolateSnapshotData".to_string();
+    let result = eval_symbol(Some(&name), None, None, None, None, None, &ctx);
+    assert_eq!(result.evidence[0].location.as_deref(), Some("0x8"));
+    assert_eq!(
+        super::symbol_string::elf_export_name_offset(&ctx, "other"),
+        None
+    );
+
+    let mut duplicate = report.clone();
+    duplicate.sections[0].size = 53;
+    let bytes = b"prefix\0_kDartIsolateSnapshotData\0_kDartIsolateSnapshotData\0";
+    let ctx = create_test_context(&duplicate, bytes);
+    assert_eq!(
+        super::symbol_string::elf_export_name_offset(&ctx, &name),
+        None
+    );
+}
+
+#[test]
 fn encoded_regex_requires_overlap_with_a_unicode_escape() {
     let pattern = r#"require\("vm"\)"#.to_string();
     for (source, decoded, expected) in [

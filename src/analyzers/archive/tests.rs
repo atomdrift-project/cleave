@@ -935,6 +935,75 @@ fn test_encrypted_zip_with_correct_password() {
 }
 
 #[test]
+fn mixed_zip_preserves_readable_members_when_password_unknown() {
+    use zip::write::SimpleFileOptions;
+    let temp = tempfile::tempdir().unwrap();
+    let zip_path = temp.path().join("mixed.zip");
+    let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+    let encrypted =
+        SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "secret");
+    writer.start_file("private.txt", encrypted).unwrap();
+    writer.write_all(b"secret").unwrap();
+    writer
+        .start_file("instructions.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"readable instructions").unwrap();
+    writer.finish().unwrap();
+    let data = std::fs::read(&zip_path).unwrap();
+    for passwords in [vec![], vec!["wrong".to_owned()]] {
+        let output = tempfile::tempdir().unwrap();
+        let result = super::zip::extract_zip_from_data(
+            &data,
+            output.path(),
+            &ExtractionGuard::new(),
+            &passwords,
+        );
+        assert!(result.is_err(), "the encrypted member must remain reported");
+        assert_eq!(
+            std::fs::read(output.path().join("instructions.txt")).unwrap(),
+            b"readable instructions"
+        );
+        assert!(!output.path().join("private.txt").exists());
+    }
+}
+
+#[test]
+fn mixed_zip_detects_encrypted_member_after_first_ten() {
+    use zip::write::SimpleFileOptions;
+    let temp = tempfile::tempdir().unwrap();
+    let zip_path = temp.path().join("mixed-late.zip");
+    let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+    for index in 0..11 {
+        writer
+            .start_file(format!("plain-{index}.txt"), SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"plain").unwrap();
+    }
+    let encrypted =
+        SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "secret");
+    writer.start_file("private.txt", encrypted).unwrap();
+    writer.write_all(b"secret").unwrap();
+    writer
+        .start_file("after.txt", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"after").unwrap();
+    writer.finish().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let result = super::zip::extract_zip_from_data(
+        &std::fs::read(zip_path).unwrap(),
+        output.path(),
+        &ExtractionGuard::new(),
+        &[],
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(output.path().join("after.txt")).unwrap(),
+        b"after"
+    );
+    assert!(!output.path().join("private.txt").exists());
+}
+
+#[test]
 fn test_encrypted_zip_with_wrong_password() {
     use zip::write::SimpleFileOptions;
 

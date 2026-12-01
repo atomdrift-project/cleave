@@ -58,6 +58,7 @@ pub(crate) mod sfx_detector;
 pub(crate) mod signature;
 
 // Unified source analyzer (handles all tree-sitter languages)
+mod js_padded_xor;
 pub(crate) mod unified;
 
 // Fallback for languages without tree-sitter support

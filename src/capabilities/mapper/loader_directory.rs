@@ -1147,6 +1147,10 @@ impl super::CapabilityMapper {
         if use_cache && let Some(mapper) = Self::from_mapper_cache(dir_path) {
             return Ok(mapper);
         }
+        // A cache miss compiles every rule, a second or more that a run would
+        // otherwise spend in silence; once per rules or cleave change.
+        let _progress =
+            use_cache.then(|| crate::progress::Progress::start("Preparing rules (one-time)…"));
         // A miss builds once across processes: held until this load returns,
         // so whoever waited loads the cache the holder saved below.
         let _build_lock = if use_cache {

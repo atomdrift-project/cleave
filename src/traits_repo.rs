@@ -183,7 +183,7 @@ fn ensure_data_dir() -> anyhow::Result<PathBuf> {
             ),
         }
     }
-    match crate::rule_update::update(&data_dir, false, false) {
+    match crate::rule_update::update_for_run(&data_dir, false, false) {
         Ok(()) => Ok(data_dir),
         Err(e) if crate::feed::current().needs_token() && !crate::feed::explicit() => {
             match &e {

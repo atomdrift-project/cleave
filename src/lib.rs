@@ -48,6 +48,7 @@ pub(crate) mod ip_validator;
 mod leaf_affinity;
 pub mod mem_profile;
 pub mod memory_tracker;
+pub mod progress;
 pub(crate) mod rule_sources;
 pub mod rule_update;
 mod shared_resources;

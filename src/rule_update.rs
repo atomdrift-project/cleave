@@ -29,6 +29,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::progress::Progress;
+
 /// Base URL for the public update bucket (`<base>/versions.toml`, `<base>/traits/...`).
 const BASE_URL: &str = "https://updates.atomdrift.org/cleave";
 
@@ -219,12 +221,30 @@ fn is_git_managed(dir: &Path) -> bool {
     dir.join(".git").exists()
 }
 
-/// Install or refresh the traits compatible with this cleave release.
+/// Install or refresh the rules compatible with this cleave release, and
+/// prepare them all for scanning, YARA included.
 pub fn update(dir: &Path, force: bool, quiet: bool) -> Result<(), Error> {
+    update_with(dir, force, quiet, Yara::Warm)
+}
+
+/// [`update`] for a run about to scan: YARA is left to compile lazily, only
+/// for the file types the run meets (a few of ~100 sets, not all of them).
+pub(crate) fn update_for_run(dir: &Path, force: bool, quiet: bool) -> Result<(), Error> {
+    update_with(dir, force, quiet, Yara::Lazy)
+}
+
+/// Whether an install compiles every YARA set up front.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Yara {
+    Warm,
+    Lazy,
+}
+
+fn update_with(dir: &Path, force: bool, quiet: bool, yara: Yara) -> Result<(), Error> {
     if is_git_managed(dir) {
         if !quiet {
             print_status(&format!(
-                "Traits at {} are git-managed (a checkout or symlink to one); leaving them untouched.\nUse 'git pull' there to update, or remove the directory to switch to bundle updates.",
+                "Rules at {} are git-managed (a checkout or symlink to one); leaving them untouched.\nUse 'git pull' there to update, or remove the directory to switch to bundle updates.",
                 dir.display()
             ));
         }
@@ -258,19 +278,11 @@ pub fn update(dir: &Path, force: bool, quiet: bool) -> Result<(), Error> {
         return Ok(());
     }
 
-    if !quiet {
-        print_status(&format!(
-            "Installing {} rules {} ({}) for cleave {} [{}]...",
-            channel.feed(),
-            key,
-            artifact.date,
-            our_version(),
-            source
-        ));
-    }
+    let feed = channel.feed().slug();
+    let progress = (!quiet).then(|| Progress::start(&format!("Downloading {feed} rules {key}…")));
     if !install(dir, artifact, &source, &channel, force).map_err(Error::Other)? {
-        if !quiet {
-            print_status(&format!(
+        if let Some(progress) = progress {
+            progress.finish(&format!(
                 "Already up to date: {key} ({}), installed by a concurrent update",
                 artifact.date
             ));
@@ -284,16 +296,9 @@ pub fn update(dir: &Path, force: bool, quiet: bool) -> Result<(), Error> {
         date = %artifact.date,
         outcome = "installed"
     );
-    if !quiet {
-        print_status(&format!(
-            "Traits updated to {} ({}) at {}",
-            key,
-            artifact.date,
-            dir.display()
-        ));
-    }
-    compile_installed(dir, quiet);
-    if !quiet {
+    compile_installed(dir, progress.as_ref(), yara);
+    if let Some(progress) = progress {
+        progress.finish(&format!("Installed {feed} rules {key} ({})", artifact.date));
         warn_if_behind(&manifest);
     }
     Ok(())
@@ -303,7 +308,7 @@ pub fn update(dir: &Path, force: bool, quiet: bool) -> Result<(), Error> {
 pub fn check(dir: &Path) -> Result<(), Error> {
     if is_git_managed(dir) {
         print_status(&format!(
-            "Traits at {} are git-managed; use 'git pull' there to update.",
+            "Rules at {} are git-managed; use 'git pull' there to update.",
             dir.display()
         ));
         return Ok(());
@@ -354,54 +359,68 @@ pub fn pin(dir: &Path, commit: &str) -> Result<(), Error> {
         })
         .map_err(Error::Other)?;
     let artifact = artifact_for(&manifest, &key).map_err(Error::Other)?;
-    print_status(&format!("Pinning traits to {} ({})...", key, artifact.date));
+    let progress = Progress::start(&format!("Downloading rules {key}…"));
     install(dir, artifact, &format!("pin:{key}"), &channel, true).map_err(Error::Other)?;
-    print_status(&format!("Traits pinned to {} at {}", key, dir.display()));
-    compile_installed(dir, false);
+    compile_installed(dir, Some(&progress), Yara::Warm);
+    progress.finish(&format!("Pinned rules {key} ({})", artifact.date));
     Ok(())
 }
 
 /// Prepare the rules just installed into `dir` now, as part of the update,
 /// rather than in the first scan after it: compile `rules.source` into the
-/// local cache when no installed compiled rules apply, and compile the YARA
-/// buckets whose sources changed. An install never carries compiled rules
-/// (they are native code), so this host's cache is the only place they come
-/// from.
+/// local cache when no installed compiled rules apply, and, for
+/// [`Yara::Warm`], compile the YARA buckets whose sources changed. An install
+/// never carries compiled YARA (it is native code), so this host's cache is
+/// the only place it comes from.
+///
+/// `progress` is the install's status line, relabelled for each step; with
+/// none (a quiet update) nothing is drawn, not even by the rule compile.
 ///
 /// Only for the tree scans actually read: an update of some other directory
 /// has nothing here to warm.
-fn compile_installed(dir: &Path, quiet: bool) {
+fn compile_installed(dir: &Path, progress: Option<&Progress>, yara: Yara) {
     crate::cache::invalidate_traits_scan();
     let canonical = |p: &Path| std::fs::canonicalize(p).ok();
     if canonical(dir).is_none() || canonical(dir) != canonical(&crate::cache::traits_path()) {
         return;
     }
-    if crate::compiled_rules::shipped(dir).is_none() {
-        let started = std::time::Instant::now();
-        match crate::capabilities::CapabilityMapper::from_directory_with_options(
-            dir,
-            crate::LoadOptions::default(),
-        ) {
-            Ok(_) => tracing::info!(
-                elapsed_ms = started.elapsed().as_millis(),
-                "compiled installed rules into the local cache"
-            ),
-            Err(error) => tracing::warn!(%error, "could not compile installed rules"),
+    let say = |label: &str| {
+        if let Some(progress) = progress {
+            progress.set(label);
         }
-    }
-    let started = std::time::Instant::now();
-    let (compiled, buckets) = crate::compile_yara_rules(true);
-    if compiled == 0 {
-        return;
-    }
-    let message = format!(
-        "Compiled {compiled} of {buckets} YARA rule sets in {:.1}s",
-        started.elapsed().as_secs_f64()
-    );
-    if quiet {
-        tracing::info!("{message}");
+    };
+    let prepare = || {
+        if crate::compiled_rules::shipped(dir).is_none() {
+            say("Preparing rules (one-time)…");
+            let started = std::time::Instant::now();
+            match crate::capabilities::CapabilityMapper::from_directory_with_options(
+                dir,
+                crate::LoadOptions::default(),
+            ) {
+                Ok(_) => tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "compiled installed rules into the local cache"
+                ),
+                Err(error) => tracing::warn!(%error, "could not compile installed rules"),
+            }
+        }
+        if yara == Yara::Lazy {
+            return;
+        }
+        say("Preparing YARA rules (one-time)…");
+        let started = std::time::Instant::now();
+        let (compiled, buckets) = crate::compile_yara_rules(true);
+        tracing::info!(
+            compiled,
+            buckets,
+            elapsed_ms = started.elapsed().as_millis(),
+            "compiled installed YARA rule sets"
+        );
+    };
+    if progress.is_some() {
+        prepare();
     } else {
-        print_status(&message);
+        crate::progress::quietly(prepare);
     }
 }
 
@@ -539,7 +558,7 @@ pub fn sign_in() -> Result<(), Error> {
             let dir = crate::traits_repo::installed_dir(feed);
             // Only into the feed's own tree: an override is the operator's.
             if installed(&dir).is_none() && crate::traits_repo::install_target() == dir {
-                update(&dir, false, false)
+                update_for_run(&dir, false, false)
             } else {
                 Ok(())
             }
@@ -938,7 +957,7 @@ fn loadable(dir: &Path) -> bool {
 /// which fetches `rules.source` unless the feed now offers compiled rules this
 /// build can use. Needs the network, once.
 pub(crate) fn make_loadable(dir: &Path) -> Result<(), String> {
-    update(dir, true, true).map_err(|e| e.to_string())?;
+    update_for_run(dir, true, true).map_err(|e| e.to_string())?;
     crate::cache::invalidate_traits_scan();
     if loadable(dir) {
         Ok(())

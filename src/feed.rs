@@ -772,82 +772,6 @@ fn open_browser(url: &str) {
     }
 }
 
-/// A line of progress at the bottom of the terminal, redrawn in place.
-///
-/// Started while something is waited for, and finished with the line that
-/// takes its place; dropped unfinished, it leaves nothing behind. Writes to
-/// stderr, which [`interactive`] has established is a terminal.
-#[derive(Debug)]
-pub struct Progress {
-    label: std::sync::Arc<std::sync::Mutex<String>>,
-    stop: std::sync::Arc<AtomicBool>,
-    spinner: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Progress {
-    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-
-    /// Start showing `label`, animated.
-    #[must_use]
-    pub fn start(label: &str) -> Self {
-        use std::io::Write;
-        let label = std::sync::Arc::new(std::sync::Mutex::new(label.to_string()));
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let spinner = {
-            let (label, stop) = (label.clone(), stop.clone());
-            std::thread::spawn(move || {
-                for frame in Self::FRAMES.iter().cycle() {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let text = label.lock().map(|l| l.clone()).unwrap_or_default();
-                    let mut err = io::stderr().lock();
-                    let _ = write!(err, "\r\x1b[2K    {frame} {text}");
-                    let _ = err.flush();
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                }
-            })
-        };
-        Self {
-            label,
-            stop,
-            spinner: Some(spinner),
-        }
-    }
-
-    /// Change what is being waited for.
-    pub fn set(&self, label: &str) {
-        if let Ok(mut held) = self.label.lock() {
-            *held = label.to_string();
-        }
-    }
-
-    /// Stop, and leave `line` where the progress was.
-    pub fn finish(mut self, line: &str) {
-        self.clear();
-        eprintln!("    {line}");
-    }
-
-    fn clear(&mut self) {
-        use std::io::Write;
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(spinner) = self.spinner.take() {
-            let _ = spinner.join();
-        }
-        let mut err = io::stderr().lock();
-        let _ = write!(err, "\r\x1b[2K");
-        let _ = err.flush();
-    }
-}
-
-impl Drop for Progress {
-    fn drop(&mut self) {
-        if self.spinner.is_some() {
-            self.clear();
-        }
-    }
-}
-
 /// What the console answers when a flow starts.
 #[derive(Deserialize)]
 struct DeviceStart {
@@ -872,7 +796,7 @@ pub struct Connected {
     /// The issued token, not yet checked against the rules channel.
     pub token: Token,
     /// The line still animating on the terminal.
-    pub progress: Progress,
+    pub progress: crate::progress::Progress,
 }
 
 /// Sign this computer in through the console's device flow: ask for a code,
@@ -927,7 +851,7 @@ pub fn connect(ask: Ask, label: &str) -> anyhow::Result<Connected> {
     }
     welcome(ask, &link);
     open_browser(&link);
-    let progress = Progress::start("Waiting for approval…");
+    let progress = crate::progress::Progress::indented("    ", "Waiting for approval…");
 
     let poll = serde_json::json!({ "device_code": start.device_code }).to_string();
     let started = Instant::now();

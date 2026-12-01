@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 /// Set this before slow operations (stng, YARA) so the periodic
 /// memory-check log line can tell you exactly what cleave is doing instead
 /// of silently incrementing a counter.
-static CURRENT_PHASE: parking_lot::Mutex<Option<String>> = parking_lot::const_mutex(None);
+static CURRENT_PHASE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 /// Record what the current analysis phase is (e.g. "yara: foo.exe").
 /// The string is included in every subsequent periodic memory-check log line.

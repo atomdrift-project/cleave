@@ -1025,12 +1025,17 @@ pub(crate) fn analyze_path_under(
         .map(|data| analyzers::detect_file_type_from_data(path, data.as_slice()));
     // A file that is not an archive starts on its type's rules alone, and is
     // analyzed again with every rule if it turns out to need more: the rules
-    // trip the flag, which cancels the first run at once. An archive reaches
-    // its members' types, so it loads every rule from the start, as does a
-    // caller with a cancellation flag of its own.
+    // trip the first run's cancellation flag, which stops it at once. That
+    // flag is linked to the host's (`cancellation::linked`), so an interrupt
+    // stops it too. An archive reaches its members' types, so it loads every
+    // rule from the start, as does a caller with a private cancellation flag,
+    // which nothing could link.
     let speculate = (detected.is_some_and(|file_type| !file_type.is_archive())
-        && options.cancellation.is_none())
-    .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        && options
+            .cancellation
+            .as_ref()
+            .is_none_or(cancellation::is_global))
+    .then(cancellation::linked);
     let speculative_options;
     let first_options = match &speculate {
         Some(flag) => {
@@ -1059,7 +1064,11 @@ pub(crate) fn analyze_path_under(
     if let Some(error) = engine.rules_error() {
         anyhow::bail!("failed to initialize capability mapper: {error}");
     }
-    if engine.rules().subset_incomplete() {
+    let interrupted = options
+        .cancellation
+        .as_ref()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    if engine.rules().subset_incomplete() && !interrupted {
         tracing::info!(path = %path.display(), "file needs rules beyond its type's; analyzing again with every rule");
         let engine = source.engine(options)?;
         if let Some(file_type) = detected {

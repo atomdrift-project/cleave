@@ -152,12 +152,35 @@ pub(crate) struct RawCompositeRule {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TraitMappings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub(crate) defaults: TraitDefaults,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub(crate) traits: Vec<RawTraitDefinition>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub(crate) composite_rules: Vec<RawCompositeRule>,
+}
+
+/// A section written with nothing under it (`traits:` alone on its line) is
+/// YAML null, and means an empty section: the rule files have such sections
+/// (130 in one feed), and serde-saphyr 2 no longer reads null as empty.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod empty_section_tests {
+    /// A file's sections may be written with nothing under them.
+    #[test]
+    fn empty_sections_read_as_empty() {
+        let mappings: super::TraitMappings =
+            crate::yaml::from_str("defaults:\ntraits:\ncomposite_rules:\n").expect("parses");
+        assert!(mappings.traits.is_empty() && mappings.composite_rules.is_empty());
+    }
 }

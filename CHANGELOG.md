@@ -2,6 +2,44 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.3.0-rc.1 (2026-11-30)
+
+### Security
+
+- Password probes on encrypted ZIP and 7z left empty members revealing which built-in password worked; probes write nothing now.
+- A wrong 7z password could decode to nothing without error and be accepted; passwords are now proven by CRC.
+
+### Features
+
+- Add `cleave rules` to update, list, version, pack and unpack rules; update-rules still works.
+- Rules install as one packed file per feed; existing installs are repacked once, without the network.
+- Updates fetch published `rules.compiled` when this build can load it, and sources otherwise.
+- Run JavaScript rules on the source inside compiled JXA scripts, standalone or in archives.
+- Scan long GGUF metadata strings, and recover executables base64- or XOR-encoded into them.
+- Reports missing content for want of UPX, 7-Zip or innoextract carry a `tool-missing` gap and are never cached.
+- `CLEAVE_AST_QUERY_TIMING` logs the slowest tree-sitter queries in each batch.
+
+### Fixes
+
+- Analyze the plaintext members of an encrypted ZIP even when no password opens the rest.
+- Unpack Arch packages compressed with xz, gzip, bzip2 or nothing, instead of assuming zstd.
+- Cache hits rendered without rules dropped archive member findings that a fresh run kept.
+- Throttle on Windows commit headroom, not free RAM; a worker committed 132 GB and aborted.
+- Report an oversized dependency manifest as cut off, so padding cannot pass for one naming nothing.
+
+### Optimizations
+
+- One-file runs load only their file type's rules first, cutting warm time by about 30% and memory by half.
+- Load rules while the file is read and parsed, rather than before.
+- Compile large YARA buckets as parallel shards; a first PE scan drops from 3.5 s to under 1 s.
+- Rule updates compile rules and changed YARA buckets immediately, so the next scan does not.
+- Read only a GGUF model's header and tail; the weights are hashed in passing, never held.
+- Choose regex prefilter atoms by estimated hit rate, which cut candidate files by 72%.
+- Serialize and compress large archive reports across threads, trimming half a second from package scans.
+- Stop probing `PATH` for extractors, fsyncing the cache, and hashing the Windows executable on every run.
+- Drop value-flow data from archive members once their rules have run; it was a third of npm reports.
+- Fingerprint installed rules with one hash of the pack instead of a stat of 55,000 files.
+
 ## 3.2.0 (2026-11-28)
 
 ### Security

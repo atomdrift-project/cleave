@@ -288,19 +288,59 @@ fn one_type_mapper(
     file_type: crate::composite_rules::FileType,
     incomplete: Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<CapabilityMapper> {
+    let skip = |why: &str| {
+        tracing::debug!(?file_type, why, "loading every rule");
+        None
+    };
     if !default_load(options)
         || skip_traits_requested()
         || crate::env::bool_var("CLEAVE_RULE_SUBSET") == Some(false)
     {
-        return None;
+        return skip("options");
     }
-    let dir = crate::traits_repo::resolve_and_ensure().ok()?;
-    let compiled = crate::compiled_rules::shipped(&dir)?;
-    CapabilityMapper::from_compiled_subset(&compiled, &dir, file_type, incomplete)
+    let Ok(dir) = crate::traits_repo::resolve_and_ensure() else {
+        return skip("rules not resolved");
+    };
+    // As a full load reads them: the installed compiled rules this build
+    // trusts, else the ones it compiled for itself last time.
+    let compiled = crate::compiled_rules::shipped(&dir).or_else(|| {
+        if crate::cache::skip_mapper_cache() {
+            return None;
+        }
+        let path = crate::cache::mapper_cache_path_for(&dir).ok()?;
+        crate::compiled_rules::CompiledRules::open(&path)
+            .inspect_err(
+                |error| tracing::debug!(path = %path.display(), %error, "no compiled rule cache"),
+            )
+            .ok()
+    });
+    let Some(compiled) = compiled else {
+        return skip("no compiled rules");
+    };
+    let mut file_types = vec![file_type];
+    file_types.extend_from_slice(embedded_types(file_type));
+    CapabilityMapper::from_compiled_subset(&compiled, &dir, &file_types, incomplete)
         .inspect_err(|error| {
             tracing::debug!(%error, ?file_type, "one type's rules unavailable; loading every rule");
         })
         .ok()
+}
+
+/// The file types whose rules an analysis of `file_type` routinely applies
+/// to what it embeds: script in markup, shell in workflows, text in model
+/// files. Every rerun across the 300-file regression set was one of these, at
+/// a fifth more wall time than loading every rule; a subset that holds them
+/// too needs none. Any other crossing still reruns.
+fn embedded_types(
+    file_type: crate::composite_rules::FileType,
+) -> &'static [crate::composite_rules::FileType] {
+    use crate::composite_rules::FileType;
+    match file_type {
+        FileType::Html | FileType::Svg => &[FileType::JavaScript],
+        FileType::Yaml | FileType::GithubActions => &[FileType::Shell],
+        FileType::Gguf => &[FileType::Text],
+        _ => &[],
+    }
 }
 
 /// Run `load` on a `rules-load` thread, inside a rayon pool of its own: the

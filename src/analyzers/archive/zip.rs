@@ -64,10 +64,6 @@ pub(crate) fn extract_zip_from_data(
     };
 
     if is_encrypted {
-        if zip_passwords.is_empty() {
-            anyhow::bail!("Archive is encrypted but no passwords configured");
-        }
-
         let password_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
 
         for (idx, password) in zip_passwords.iter().enumerate() {
@@ -84,18 +80,26 @@ pub(crate) fn extract_zip_from_data(
             }
 
             trace!("Trying password {}/{}", idx + 1, zip_passwords.len());
+            if !zip_password_opens(data, password.as_bytes()) {
+                continue;
+            }
             // Re-create the archive for each attempt (cheap — Cursor borrows data)
             let mut archive =
                 zip::ZipArchive::new(Cursor::new(data)).context("Failed to read ZIP archive")?;
-
-            match extract_zip_entries_safe(&mut archive, dest_dir, Some(password.as_bytes()), guard)
-            {
-                Ok(()) => {
-                    info!("✓ Decrypted with password");
-                    return Ok(());
-                }
-                Err(_) => continue,
-            }
+            extract_zip_entries_safe(
+                &mut archive,
+                dest_dir,
+                Some(password.as_bytes()),
+                guard,
+                false,
+            )?;
+            info!("✓ Decrypted with password");
+            return Ok(());
+        }
+        // Analyze readable members once. Password probes do not write members.
+        extract_zip_entries_safe(&mut archive, dest_dir, None, guard, true)?;
+        if zip_passwords.is_empty() {
+            anyhow::bail!("Archive is encrypted but no passwords configured");
         }
         anyhow::bail!(
             "Password required to decrypt file (tried {} passwords)",
@@ -103,7 +107,37 @@ pub(crate) fn extract_zip_from_data(
         );
     }
 
-    extract_zip_entries_safe(&mut archive, dest_dir, None, guard)
+    extract_zip_entries_safe(&mut archive, dest_dir, None, guard, false)
+}
+
+/// Whether `password` decrypts the archive, judged by reading its first
+/// encrypted member with contents to the end and writing nothing.
+///
+/// A password is proven before it extracts anything. Extracting with each
+/// candidate in turn left the members a wrong one had already created behind
+/// it, one claimed name per failed attempt, and their count told the submitter
+/// which built-in password had worked (ARTEX ATD-01-001). The header check
+/// alone passes one wrong ZipCrypto password in 256; the CRC or HMAC at the end
+/// of the member does not.
+fn zip_password_opens(data: &[u8], password: &[u8]) -> bool {
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(data)) else {
+        return false;
+    };
+    for i in 0..archive.len() {
+        let Ok(raw) = archive.by_index_raw(i) else {
+            return false;
+        };
+        if raw.is_dir() || !raw.encrypted() || raw.size() == 0 {
+            continue;
+        }
+        drop(raw);
+        let Ok(mut entry) = archive.by_index_decrypt(i, password) else {
+            return false;
+        };
+        let mut limited = LimitedReader::new(&mut entry, MAX_FILE_SIZE);
+        return std::io::copy(&mut limited, &mut std::io::sink()).is_ok();
+    }
+    true
 }
 
 /// Read an archive member from the offsets filefacts indexed for it (a ZIP
@@ -192,17 +226,19 @@ pub(crate) fn extract_crx_from_data(
         );
     }
 
-    extract_zip_entries_safe(&mut archive, dest_dir, None, guard)
+    extract_zip_entries_safe(&mut archive, dest_dir, None, guard, false)
 }
 
-/// Extract ZIP entries with optional password
+/// Extract ZIP entries with optional password.
 pub(crate) fn extract_zip_entries_safe<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     dest_dir: &Path,
     password: Option<&[u8]>,
     guard: &ExtractionGuard,
+    skip_encrypted: bool,
 ) -> Result<()> {
     use tracing::{debug, trace};
+    use zip::result::ZipError;
 
     let password_display = password.map(|_| "***").unwrap_or("none");
     debug!(
@@ -233,7 +269,14 @@ pub(crate) fn extract_zip_entries_safe<R: Read + Seek>(
                     return Err(e.into());
                 }
             },
-            None => archive.by_index(i)?,
+            None => match archive.by_index(i) {
+                Err(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED))
+                    if skip_encrypted =>
+                {
+                    continue;
+                }
+                result => result?,
+            },
         };
 
         let entry_name = entry.name().map_or_else(

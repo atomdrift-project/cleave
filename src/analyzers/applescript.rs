@@ -81,6 +81,12 @@ impl Analyzer for AppleScriptAnalyzer {
         }
         if let Some(ctx) = filefacts_ctx {
             Self::add_parsed_facts(ctx, &mut report, self.engine.compact_members());
+            super::declared_sources::append(
+                &ctx.parsed,
+                &self.engine,
+                &mut report,
+                input.cancellation.as_ref(),
+            );
         }
 
         // Analyze embedded code in strings
@@ -115,6 +121,60 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn compiled_jxa_runs_javascript_rules_standalone_and_inside_zip() {
+        use std::io::{Cursor, Write};
+        use std::sync::Arc;
+
+        let mut script = b"JsOsaDAS1.001.00".to_vec();
+        plist::to_writer_binary(
+            &mut script,
+            &serde_json::json!({ "script": "console.log('compiled-jxa-probe');" }),
+        )
+        .unwrap();
+        script.extend_from_slice(b"jscr\0\x01\0\x0c\xfa\xde\xde\xad");
+
+        let rules = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            rules.path(),
+            r#"
+defaults:
+  for: [javascript]
+traits:
+  - id: test/source::compiled-jxa-probe
+    desc: JavaScript literal in compiled wrapper
+    crit: notable
+    if:
+      type: literal
+      exact: compiled-jxa-probe
+"#,
+        )
+        .unwrap();
+        let engine = crate::Engine::from_rules(Arc::new(
+            crate::capabilities::CapabilityMapper::from_yaml(rules.path()).unwrap(),
+        ));
+
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("control.data", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&script).unwrap();
+        let archive = zip.finish().unwrap().into_inner();
+
+        for (data, name) in [(script, "control.data"), (archive, "control.zip")] {
+            let report = engine
+                .analyze_bytes(data, name, &crate::AnalysisOptions::default())
+                .unwrap();
+            assert!(report.files.iter().any(|child| {
+                child.file_type == "javascript"
+                    && child.path.ends_with("control.data!!/scpt/jxa_source")
+                    && child
+                        .findings
+                        .iter()
+                        .any(|finding| finding.id == "test/source::compiled-jxa-probe")
+            }));
+        }
+    }
 
     #[test]
     fn scpt_base64_facts_use_shared_literal_rows_once() {

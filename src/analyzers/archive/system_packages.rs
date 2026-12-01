@@ -156,17 +156,18 @@ pub(crate) fn extract_7z_from_data(
         );
         for password in zip_passwords {
             debug!("Trying 7z password ({}B)", password.len());
-            let password_obj = Password::from(password.as_str());
-            if let Ok(mut sz) = SevenZReader::new(Cursor::new(data), size, password_obj)
-                && sz
-                    .for_each_entries(|entry, reader| {
-                        extract_7z_entry_safe(entry, reader, dest_dir, guard)
-                    })
-                    .is_ok()
-            {
-                info!("✓ Decrypted 7z with password");
-                return Ok(());
+            if !sevenz_password_opens(data, password) {
+                continue;
             }
+            SevenZReader::new(Cursor::new(data), size, Password::from(password.as_str()))
+                .context("Failed to create 7z reader")?
+                .for_each_entries(|entry, reader| {
+                    extract_7z_entry_safe(entry, reader, dest_dir, guard)
+                })
+                .map_err(|e| anyhow::anyhow!(e))
+                .context("Failed to extract 7z archive")?;
+            info!("✓ Decrypted 7z with password");
+            return Ok(());
         }
         anyhow::bail!(
             "Failed to decrypt 7z archive (tried {} passwords). Original error: {}",
@@ -176,6 +177,57 @@ pub(crate) fn extract_7z_from_data(
     }
 
     Err(err).context("7z extraction failed")
+}
+
+/// Whether `password` decrypts the archive, judged by its first member with
+/// contents: read in full, writing nothing, it must come to the size and CRC
+/// the archive records for it.
+///
+/// A password is proven before it extracts anything. Extracting with each
+/// candidate in turn failed on a wrong one only after the member's file had
+/// been created, leaving an empty member per failed attempt whose count told
+/// the submitter which built-in password had worked (ARTEX ATD-01-001). Nor is
+/// a clean read proof: a wrong key can decode to an early end of stream with
+/// no error, which extracted an empty member and stopped trying. One member
+/// decides, because a folder's members share its key.
+fn sevenz_password_opens(data: &[u8], password: &str) -> bool {
+    use sevenz_rust::{Password, SevenZReader};
+
+    let Ok(mut sz) = SevenZReader::new(
+        Cursor::new(data),
+        data.len() as u64,
+        Password::from(password),
+    ) else {
+        return false;
+    };
+    let mut opens = true;
+    let read = sz.for_each_entries(|entry, reader| {
+        if entry.is_directory() || entry.size() == 0 {
+            return Ok(true);
+        }
+        let expected = entry.size().min(MAX_FILE_SIZE);
+        let mut limited = LimitedReader::new(reader, expected);
+        let mut crc = crc32fast::Hasher::new();
+        let mut buf = [0u8; 65536];
+        let mut got = 0u64;
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|e| sevenz_rust::Error::other(format!("read failed: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            crc.update(&buf[..n]);
+            got += n as u64;
+        }
+        // A member past the size cap is read only as far as the cap, so its
+        // CRC cannot be checked; its size still can.
+        let whole = expected == entry.size();
+        opens =
+            got == expected && (!whole || !entry.has_crc || u64::from(crc.finalize()) == entry.crc);
+        Ok(false)
+    });
+    read.is_ok() && opens
 }
 
 /// Read 7z directory metadata without extracting member contents.

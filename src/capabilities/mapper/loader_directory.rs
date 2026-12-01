@@ -633,25 +633,47 @@ fn report_validation(
     Ok(())
 }
 
-/// Save the loaded rules, compiled, for the next process that loads this tree.
-fn save_mapper_cache(cache_path: &Path, dir_path: &Path, set: &crate::compiled_rules::RuleSet) {
+/// Save the loaded rules, compiled, for the next process that loads this
+/// tree, with the whole-set tables, so that a one-file analysis can load its
+/// file type's rules alone (see `from_compiled_subset`). The tables are the
+/// structures this mapper builds anyway on its first analysis, now built
+/// here and kept.
+fn save_mapper_cache(
+    cache_path: &Path,
+    dir_path: &Path,
+    mapper: &super::CapabilityMapper,
+    parse_errors: &[String],
+) {
+    let started = std::time::Instant::now();
+    let tables = super::tables::Tables::of(mapper)
+        .and_then(|tables| tables.encode())
+        .inspect_err(
+            |error| tracing::warn!(%error, "rule tables not built; caching rules without them"),
+        )
+        .ok();
+    let tables_ms = started.elapsed().as_millis();
+    let (traits, composites) = (mapper.rules.all_traits(), mapper.rules.all_composites());
     // Atomic write: another thread or process may read this exact path at any
     // time, and must never see a partial file (see `cache::atomic_write`).
-    match crate::compiled_rules::write(
+    match crate::compiled_rules::write_parts(
         cache_path,
         dir_path,
-        set,
+        crate::compiled_rules::RuleParts {
+            traits,
+            composites,
+            parse_errors,
+        },
         "",
         None,
-        None,
+        tables.as_deref(),
         None,
         crate::source_pack::LOCAL_LEVEL,
     ) {
         Ok(_) => {
-            tracing::info!(cache = %cache_path.display(), "saved mapper cache");
+            tracing::info!(cache = %cache_path.display(), tables_ms, "saved mapper cache");
             crate::cache::prune_mapper_caches();
             // Also save rule stats for fast banner display
-            if let Err(e) = crate::cache::save_rule_stats(set.traits.len(), set.composites.len()) {
+            if let Err(e) = crate::cache::save_rule_stats(traits.len(), composites.len()) {
                 tracing::warn!("Failed to save rule stats: {}", e);
             }
         }
@@ -1151,16 +1173,13 @@ impl super::CapabilityMapper {
             load_started,
         )?;
 
+        let parse_errors = set.parse_errors;
+        let mapper = Self::from_loaded_rules(set.traits, set.composites, dir_path);
         // Save to cache for future runs (only if not in validation mode)
         if use_cache && let Ok(cache_path) = crate::cache::mapper_cache_path_for(dir_path) {
-            save_mapper_cache(&cache_path, dir_path, &set);
+            save_mapper_cache(&cache_path, dir_path, &mapper, &parse_errors);
         }
-
-        Ok(Self::from_loaded_rules(
-            set.traits,
-            set.composites,
-            dir_path,
-        ))
+        Ok(mapper)
     }
 
     /// The rules a fast-mode load of `dir_path` produces from its YAML, with
@@ -1414,22 +1433,24 @@ impl super::CapabilityMapper {
         )
     }
 
-    /// The mapper over `compiled`'s rules for `file_type` alone, each at its
-    /// load-order index: the groups whose `for:` admits it (the exact gate
-    /// traits and composites evaluate under), with every whole-set structure
-    /// from the compiled tables, which a subset cannot build. A run that
-    /// needs more marks the store incomplete (see `store`).
+    /// The mapper over `compiled`'s rules for `file_types` alone, each at its
+    /// load-order index: the groups whose `for:` admits one of them (the
+    /// exact gate traits and composites evaluate under), with every whole-set
+    /// structure from the compiled tables, which a subset cannot build. A run
+    /// that needs more marks the store incomplete (see `store`).
     pub(crate) fn from_compiled_subset(
         compiled: &crate::compiled_rules::CompiledRules,
         dir_path: &Path,
-        file_type: crate::composite_rules::FileType,
+        file_types: &[crate::composite_rules::FileType],
         incomplete: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
         let (selected, tables) = rayon::join(
             || {
                 compiled.load_selected(dir_path, |types| {
-                    crate::composite_rules::FileType::rule_applies_to(types, file_type)
+                    file_types.iter().any(|&file_type| {
+                        crate::composite_rules::FileType::rule_applies_to(types, file_type)
+                    })
                 })
             },
             || {
@@ -1466,7 +1487,7 @@ impl super::CapabilityMapper {
         let (held_traits, held_composites) = (traits.len(), composites.len());
         let mapper = Self::from_store(
             super::store::RuleStore::subset(
-                file_type,
+                file_types.to_vec(),
                 (traits, trait_index, trait_count),
                 (composites, composite_index, composite_count),
                 incomplete,
@@ -1476,7 +1497,7 @@ impl super::CapabilityMapper {
         );
         tables.seed(&mapper)?;
         tracing::info!(
-            ?file_type,
+            ?file_types,
             traits = held_traits,
             of_traits = trait_count,
             composites = held_composites,

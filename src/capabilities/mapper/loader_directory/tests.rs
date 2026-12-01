@@ -236,7 +236,7 @@ fn a_one_type_load_holds_that_types_rules_at_their_indices() {
         let one = CapabilityMapper::from_compiled_subset(
             &compiled,
             &root,
-            file_type,
+            &[file_type],
             std::sync::Arc::default(),
         )
         .expect("one type's rules load");

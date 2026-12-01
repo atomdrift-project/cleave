@@ -155,6 +155,48 @@ pub(crate) fn write(
     derivations: Option<(&str, &[u8])>,
     level: i32,
 ) -> Result<String> {
+    write_parts(
+        path,
+        root,
+        set.parts(),
+        commit,
+        sources,
+        tables,
+        derivations,
+        level,
+    )
+}
+
+/// The rules a compiled file holds, borrowed: a [`RuleSet`]'s, or a mapper's.
+#[derive(Clone, Copy)]
+pub(crate) struct RuleParts<'a> {
+    pub traits: &'a [TraitDefinition],
+    pub composites: &'a [CompositeTrait],
+    pub parse_errors: &'a [String],
+}
+
+impl RuleSet {
+    pub(crate) fn parts(&self) -> RuleParts<'_> {
+        RuleParts {
+            traits: &self.traits,
+            composites: &self.composites,
+            parse_errors: &self.parse_errors,
+        }
+    }
+}
+
+/// [`write`] for rules held elsewhere.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_parts(
+    path: &Path,
+    root: &Path,
+    set: RuleParts<'_>,
+    commit: &str,
+    sources: Option<Vec<crate::source_pack::Entry>>,
+    tables: Option<&[u8]>,
+    derivations: Option<(&str, &[u8])>,
+    level: i32,
+) -> Result<String> {
     let (bytes, digest) = encode(root, set, commit, sources, tables, derivations, level)?;
     crate::cache::atomic_write(path, &bytes)
         .with_context(|| format!("writing {}", path.display()))?;
@@ -164,7 +206,7 @@ pub(crate) fn write(
 /// The compiled file's bytes for `set`, and its content digest.
 fn encode(
     root: &Path,
-    set: &RuleSet,
+    set: RuleParts<'_>,
     commit: &str,
     sources: Option<Vec<crate::source_pack::Entry>>,
     tables: Option<&[u8]>,
@@ -305,7 +347,7 @@ fn encode(
         version: COMPILED_VERSION,
         commit: commit.to_string(),
         content_sha256: content_sha256.clone(),
-        parse_errors: set.parse_errors.clone(),
+        parse_errors: set.parse_errors.to_vec(),
         groups,
         sources,
         tables,

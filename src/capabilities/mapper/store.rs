@@ -112,8 +112,8 @@ impl<T> Rules<T> {
 pub(crate) struct RuleStore {
     traits: Rules<TraitDefinition>,
     composites: Rules<CompositeTrait>,
-    /// For a subset: the file type it holds every rule of.
-    covers: Option<FileType>,
+    /// For a subset: the file types it holds every rule of.
+    covers: Option<Vec<FileType>>,
     /// Set by a read the subset could not serve; shared by clones, which
     /// serve the same run, and by the run itself, which uses it as its
     /// cancellation flag so that it stops at once.
@@ -138,11 +138,11 @@ impl RuleStore {
         }
     }
 
-    /// A store holding every rule `covers` can use: `traits` at load-order
-    /// indices `trait_index` out of `trait_count`, and likewise composites.
-    /// It sets `incomplete` when a run needs more.
+    /// A store holding every rule the `covers` types can use: `traits` at
+    /// load-order indices `trait_index` out of `trait_count`, and likewise
+    /// composites. It sets `incomplete` when a run needs more.
     pub(crate) fn subset(
-        covers: FileType,
+        covers: Vec<FileType>,
         (traits, trait_index, trait_count): (Vec<TraitDefinition>, Vec<u32>, usize),
         (composites, composite_index, composite_count): (Vec<CompositeTrait>, Vec<u32>, usize),
         incomplete: Arc<AtomicBool>,
@@ -172,10 +172,11 @@ impl RuleStore {
         }
     }
 
-    /// Note that rules are being applied to `file_type`. A subset covers one.
+    /// Note that rules are being applied to `file_type`, which a subset must
+    /// cover.
     pub(crate) fn note_file_type(&self, file_type: FileType) {
-        if let Some(covers) = self.covers
-            && covers != file_type
+        if let Some(covers) = &self.covers
+            && !covers.contains(&file_type)
         {
             self.mark_incomplete("file type", &format_args!("{file_type:?}"));
         }
@@ -281,7 +282,7 @@ mod tests {
     #[test]
     fn a_subset_keeps_indices() {
         let store = RuleStore::subset(
-            FileType::Python,
+            vec![FileType::Python],
             (vec![trait_def("b"), trait_def("d")], vec![1, 3], 5),
             (Vec::new(), Vec::new(), 0),
             Arc::default(),
@@ -305,7 +306,7 @@ mod tests {
     #[test]
     fn unserved_reads_mark_a_subset_incomplete() {
         let store = RuleStore::subset(
-            FileType::Python,
+            vec![FileType::Python],
             (vec![trait_def("b")], vec![1], 3),
             (Vec::new(), Vec::new(), 2),
             Arc::default(),
@@ -316,7 +317,7 @@ mod tests {
         assert!(store.incomplete());
 
         let other = RuleStore::subset(
-            FileType::Python,
+            vec![FileType::Python],
             (Vec::new(), Vec::new(), 1),
             (Vec::new(), Vec::new(), 1),
             Arc::default(),
@@ -324,7 +325,7 @@ mod tests {
         let _ = other.composite(0);
         assert!(other.incomplete());
         let typed = RuleStore::subset(
-            FileType::Python,
+            vec![FileType::Python],
             (Vec::new(), Vec::new(), 0),
             (Vec::new(), Vec::new(), 0),
             Arc::default(),

@@ -1022,6 +1022,47 @@ fn test_encrypted_zip_no_passwords_configured() {
 }
 
 #[test]
+fn test_mixed_zip_keeps_plaintext_when_password_is_unavailable() {
+    use zip::write::SimpleFileOptions;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let zip_path = temp_dir.path().join("mixed.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file(
+        "private.txt",
+        options.with_aes_encryption(zip::AesMode::Aes256, "secret"),
+    )
+    .unwrap();
+    zip.write_all(b"encrypted message").unwrap();
+    zip.start_file("public.py", options).unwrap();
+    zip.write_all(b"print('public message')\n").unwrap();
+    zip.finish().unwrap();
+
+    let analyzer = ArchiveAnalyzer::new().with_zip_passwords(vec!["wrong".to_string()]);
+    let report = analyzer.analyze(&zip_path).unwrap();
+    assert!(
+        report
+            .files
+            .iter()
+            .any(|entry| entry.path.ends_with("public.py"))
+    );
+    assert!(
+        report
+            .archive_contents
+            .iter()
+            .any(|entry| entry.path == "private.txt" && entry.encrypted)
+    );
+    assert!(
+        report
+            .metadata
+            .errors
+            .iter()
+            .any(|error| error.contains("tried 1 passwords"))
+    );
+}
+
+#[test]
 fn test_encrypted_zip_multiple_passwords_finds_correct() {
     use zip::unstable::write::FileOptionsExt;
     use zip::write::SimpleFileOptions;
@@ -1106,8 +1147,13 @@ fn test_extract_zip_with_password_helper() {
     let file = File::open(&zip_path).unwrap();
     let mut archive = zip::ZipArchive::new(file).unwrap();
 
-    let result =
-        super::zip::extract_zip_entries_safe(&mut archive, &extract_dir, Some(b"testpass"), &guard);
+    let result = super::zip::extract_zip_entries_safe(
+        &mut archive,
+        &extract_dir,
+        Some(b"testpass"),
+        &guard,
+        false,
+    );
     assert!(result.is_ok(), "Should extract with correct password");
 
     // Verify file was extracted
@@ -1994,6 +2040,41 @@ fn test_extract_7z_encrypted() {
     );
 }
 
+/// Every member reported is one that was extracted, or the listing's own entry
+/// for one that could not be, flagged encrypted. A wrong password used to fail
+/// after the member's file was created, leaving an empty member per failed
+/// attempt whose count told the submitter which built-in password had worked
+/// (ARTEX ATD-01-001). The fixture's names are in the clear; its one 31-byte
+/// member is encrypted with `malware`.
+#[test]
+fn test_7z_failed_passwords_leave_no_members() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/encrypted-contents.7z");
+    let members = |passwords: &[&str]| {
+        let analyzer = ArchiveAnalyzer::new()
+            .with_zip_passwords(passwords.iter().map(|p| (*p).to_string()).collect());
+        analyzer.analyze(&fixture).map(|report| {
+            report
+                .archive_contents
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.size_bytes, entry.encrypted))
+                .collect::<Vec<_>>()
+        })
+    };
+    let opened = vec![("member.txt".to_string(), 31, false)];
+    assert_eq!(members(&["malware"]).unwrap(), opened, "first password");
+    assert_eq!(
+        members(&["infected", "virus", "malware"]).unwrap(),
+        opened,
+        "third password"
+    );
+    if let Ok(listed) = members(&["infected", "virus"]) {
+        assert!(
+            listed.len() <= 1 && listed.iter().all(|(_, _, encrypted)| *encrypted),
+            "no password opened it, yet members were reported: {listed:?}"
+        );
+    }
+}
+
 #[test]
 fn test_7z_mislabeled_zip() {
     // Test that a ZIP file with .7z extension is handled correctly
@@ -2737,8 +2818,14 @@ fn zip_members_with_symlink_mode_are_analyzed() {
 
     let out = tempfile::tempdir().unwrap();
     let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
-    super::zip::extract_zip_entries_safe(&mut archive, out.path(), None, &ExtractionGuard::new())
-        .unwrap();
+    super::zip::extract_zip_entries_safe(
+        &mut archive,
+        out.path(),
+        None,
+        &ExtractionGuard::new(),
+        false,
+    )
+    .unwrap();
     let extracted = out.path().join("pkg/__init__.py");
     assert!(std::fs::symlink_metadata(&extracted).unwrap().is_file());
     assert_eq!(std::fs::read_to_string(extracted).unwrap(), content);

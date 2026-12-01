@@ -422,7 +422,7 @@ dependencies = [
 [[package]]
 name = "binform"
 version = "0.9.2"
-source = "git+https://github.com/atomdrift-project/binform.git#e93ee27043641251204579b180776a5874b24672"
+source = "git+https://github.com/atomdrift-project/binform.git#f41168fabba44aab077822bae5164fe4f7121ddb"
 dependencies = [
  "gimli 0.32.3",
  "iced-x86",
@@ -533,9 +533,9 @@ dependencies = [
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -1806,7 +1806,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.1.1"
-source = "git+https://github.com/atomdrift-project/filefacts.git#29c087d9c10c5b406d91fa1fcddb400ad13c3f92"
+source = "git+https://github.com/atomdrift-project/filefacts.git#de70f2762a1a1205e0ddc515936311c590f2aa32"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -3694,9 +3694,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.268"
+version = "2.1.269"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41c5590d81b765c004bd1e082464d2b3a226b6d3777f345e57d9ef62c80d666c"
+checksum = "26479a87ea843315db315c144b32ce4a45e0ee4d07309e226d4e97cc11c62285"
 dependencies = [
  "psl-types",
 ]
@@ -4743,7 +4743,7 @@ dependencies = [
 [[package]]
 name = "stng"
 version = "3.0.2"
-source = "git+https://github.com/atomdrift-project/stng.git#f9805df1276dcbb671c211477e3e7f686de88fb9"
+source = "git+https://github.com/atomdrift-project/stng.git#394ddd3bddb2bb0d60a116828d9528913a14ef15"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -5305,7 +5305,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#29c087d9c10c5b406d91fa1fcddb400ad13c3f92"
+source = "git+https://github.com/atomdrift-project/filefacts.git#de70f2762a1a1205e0ddc515936311c590f2aa32"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5565,7 +5565,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/unpack.git#1fddd6347a784e1aa57e24d086a217e2a9d8032d"
+source = "git+https://github.com/atomdrift-project/unpack.git#63544b53cdbfa36eada8e36e9355ec80dbfd99b8"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",

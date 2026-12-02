@@ -1264,6 +1264,23 @@ pub(crate) fn mapper_cache_path_for(traits_dir: &Path) -> Result<PathBuf> {
     Ok(cache_dir()?.join(mapper_cache_key_for(traits_dir)?))
 }
 
+thread_local! {
+    /// Whether this thread holds a [`MapperBuildLock`].
+    static HOLDS_BUILD_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The lock on cold builds of a traits tree's mapper, held until dropped.
+pub(crate) struct MapperBuildLock {
+    /// Locked, and unlocked when it closes.
+    _file: fs::File,
+}
+
+impl Drop for MapperBuildLock {
+    fn drop(&mut self) {
+        HOLDS_BUILD_LOCK.set(false);
+    }
+}
+
 /// Serializes cold builds of a traits tree's mapper across processes.
 ///
 /// Processes that start together (nextest's one-per-test processes, a fleet
@@ -1275,11 +1292,15 @@ pub(crate) fn mapper_cache_path_for(traits_dir: &Path) -> Result<PathBuf> {
 /// Lock files are a fixed set of slots, so temporary traits directories cannot
 /// leave one each behind; two trees that share a slot only wait on each other.
 /// A rayon worker never waits: the holder's build may need that worker's pool,
-/// and a worker blocked here could be the one it needs. `None` means build
-/// unlocked (no cache directory, a filesystem without locks, or a worker).
-pub(crate) fn mapper_build_lock(traits_dir: &Path) -> Option<fs::File> {
+/// and a worker blocked here could be the one it needs. Nor does a thread that
+/// holds the lock already: a load whose rules must first be updated compiles
+/// them with a load of its own, and that one, opening the lock file again,
+/// waited for the first forever, with every other load of the process behind
+/// it. `None` means build unlocked (no cache directory, a filesystem without
+/// locks, a worker, or a build inside the holder's).
+pub(crate) fn mapper_build_lock(traits_dir: &Path) -> Option<MapperBuildLock> {
     const SLOTS: u64 = 64;
-    if rayon::current_thread_index().is_some() {
+    if rayon::current_thread_index().is_some() || HOLDS_BUILD_LOCK.get() {
         return None;
     }
     let slot = digest_bytes(traits_dir_tag(traits_dir).as_bytes()) % SLOTS;
@@ -1302,7 +1323,8 @@ pub(crate) fn mapper_build_lock(traits_dir: &Path) -> Option<fs::File> {
         waited_ms = started.elapsed().as_millis(),
         "holding the mapper build lock"
     );
-    Some(file)
+    HOLDS_BUILD_LOCK.set(true);
+    Some(MapperBuildLock { _file: file })
 }
 
 /// Get the path to the rule stats cache file

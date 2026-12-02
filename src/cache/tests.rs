@@ -599,3 +599,27 @@ fn prune_caps_mapper_families_by_last_use() {
         );
     }
 }
+
+/// A thread that holds the mapper build lock and asks for it again builds
+/// unlocked instead of waiting for itself: a load that must first update its
+/// rules compiles them with a load of its own. The lock is its to take again
+/// once it lets go.
+#[test]
+fn the_holder_of_the_mapper_build_lock_does_not_wait_for_itself() {
+    let (done, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let held = mapper_build_lock(dir.path());
+        let again = mapper_build_lock(dir.path());
+        let nested = (held.is_some(), again.is_some());
+        drop((held, again));
+        let after = mapper_build_lock(dir.path()).is_some();
+        let _ = done.send((nested, after));
+    });
+    let ((held, again), after) = waited
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the second request waited for the first");
+    assert!(held, "the test cache directory takes locks");
+    assert!(!again, "a build inside the holder's runs unlocked");
+    assert!(after, "released with the first");
+}

@@ -621,6 +621,7 @@ fn is_decoded_stng_method(method: stng::StringMethod) -> bool {
             | stng::StringMethod::Base85Decode
             | stng::StringMethod::ScriptDecode
             | stng::StringMethod::CfmlDecode
+            | stng::StringMethod::Base64KeystreamDecode
     )
 }
 
@@ -636,8 +637,8 @@ fn push_stng_string(report: &mut AnalysisReport, es: &stng::ExtractedString) {
     // Preserve stng's decoded-string encoding so `type: encoded,
     // encoding: xor` rules can match XOR/base64/hex/etc. content.
     let encoding_chain: Vec<String> = stng_method_encoding(es.method)
-        .map(str::to_string)
-        .into_iter()
+        .iter()
+        .map(|link| (*link).to_string())
         .collect();
 
     // stng reports the decoder that ran, which is one link. When its output is
@@ -670,24 +671,27 @@ fn push_stng_string(report: &mut AnalysisReport, es: &stng::ExtractedString) {
 /// payload grows a link. Non-UTF-8 output (a decompressed binary stage) keeps
 /// the original text -- the chain still records what was found, but the string
 /// corpus stays text.
-/// The encoding-chain step for a string stng recovered by decoding, or `None`
+/// The encoding-chain steps for a string stng recovered by decoding, empty
 /// when the method only located the string. Each name is also the `<encoding>`
 /// of a `metadata/lang/encoding/layer::<encoding>` id, so it must be listed in
 /// `embedded_code_detector::ENCODED_LAYER_NAMES`.
-fn stng_method_encoding(method: stng::StringMethod) -> Option<&'static str> {
+pub(super) fn stng_method_encoding(method: stng::StringMethod) -> &'static [&'static str] {
     use stng::StringMethod as M;
-    Some(match method {
-        M::XorDecode | M::XorStackPair => "xor",
-        M::Base64Decode => "base64",
-        M::Base64ObfuscatedDecode => "base64-obf",
-        M::HexDecode => "hex",
-        M::UrlDecode => "url",
-        M::UnicodeEscapeDecode => "unicode-escape",
-        M::Base32Decode => "base32",
-        M::Base85Decode => "base85",
-        M::ScriptDecode => "script",
-        _ => return None,
-    })
+    match method {
+        M::XorDecode | M::XorStackPair => &["xor"],
+        M::Base64Decode => &["base64"],
+        M::Base64ObfuscatedDecode => &["base64-obf"],
+        M::HexDecode => &["hex"],
+        M::UrlDecode => &["url"],
+        M::UnicodeEscapeDecode => &["unicode-escape"],
+        M::Base32Decode => &["base32"],
+        M::Base85Decode => &["base85"],
+        M::ScriptDecode => &["script"],
+        // Base64 whose bytes were then XORed with a keystream shared by the
+        // whole string table: two links, outermost first.
+        M::Base64KeystreamDecode => &["base64", "xor"],
+        _ => &[],
+    }
 }
 
 pub(crate) fn peel_nested_encoding(value: &str, chain: Vec<String>) -> (String, Vec<String>) {

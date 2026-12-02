@@ -550,27 +550,14 @@ impl UnifiedSourceAnalyzer {
                     | stng::StringMethod::UrlDecode
                     | stng::StringMethod::UnicodeEscapeDecode
                     | stng::StringMethod::ScriptDecode
+                    | stng::StringMethod::Base64KeystreamDecode
             ) {
                 let string_type = es.kind;
 
-                let encoding_method = match es.method {
-                    stng::StringMethod::Base64Decode => "base64",
-                    stng::StringMethod::Base64ObfuscatedDecode => "base64-obf",
-                    stng::StringMethod::Base32Decode => "base32",
-                    stng::StringMethod::Base85Decode => "base85",
-                    stng::StringMethod::XorDecode => "xor",
-                    stng::StringMethod::HexDecode => "hex",
-                    stng::StringMethod::UrlDecode => "url",
-                    stng::StringMethod::UnicodeEscapeDecode => "unicode-escape",
-                    stng::StringMethod::ScriptDecode => "script",
-                    _ => "",
-                };
-
-                let chain = if encoding_method.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![encoding_method.to_string()]
-                };
+                let chain: Vec<String> = super::generic::stng_method_encoding(es.method)
+                    .iter()
+                    .map(|link| (*link).to_string())
+                    .collect();
                 // A decoder's output can itself be encoded. Peel the rest so
                 // the string is the innermost content and the chain records how
                 // it was reached (`base64+base64`) — see the same call in the

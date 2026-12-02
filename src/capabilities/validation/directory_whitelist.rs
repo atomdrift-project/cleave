@@ -289,6 +289,7 @@ const ALLOWED_MB_COMMUNICATIONS: &[&str] = &[
     "tls",      // Transport security operations, independent of HTTP/socket APIs.
     "ssh",
     "url",
+    "webrtc", // WebRTC peer connection, data channel and SDP signaling APIs
     "websocket",
 ];
 

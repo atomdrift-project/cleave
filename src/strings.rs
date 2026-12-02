@@ -67,22 +67,23 @@ fn literal_string(literal: &filefacts::Literal) -> StringInfo {
     }
 }
 
-/// Convert stng StringMethod to a string for encoding_chain tracking
+/// Convert stng StringMethod to its encoding_chain links, outermost first.
 /// Only tracks actual string construction/encoding methods, not extraction sources
-fn stng_method_to_string(method: StringMethod) -> &'static str {
+fn stng_method_to_chain(method: StringMethod) -> &'static [&'static str] {
     match method {
         // String construction/encoding methods - worth tracking
-        StringMethod::StackString => "stack",
-        StringMethod::XorDecode => "xor",
-        StringMethod::Base64Decode => "base64",
-        StringMethod::Base64ObfuscatedDecode => "base64-obf",
-        StringMethod::HexDecode => "hex",
-        StringMethod::UrlDecode => "url",
-        StringMethod::UnicodeEscapeDecode => "unicode-escape",
-        StringMethod::WideString => "wide",
+        StringMethod::StackString => &["stack"],
+        StringMethod::XorDecode => &["xor"],
+        StringMethod::Base64Decode => &["base64"],
+        StringMethod::Base64ObfuscatedDecode => &["base64-obf"],
+        StringMethod::Base64KeystreamDecode => &["base64", "xor"],
+        StringMethod::HexDecode => &["hex"],
+        StringMethod::UrlDecode => &["url"],
+        StringMethod::UnicodeEscapeDecode => &["unicode-escape"],
+        StringMethod::WideString => &["wide"],
 
         // Extraction sources and future variants - not worth tracking
-        _ => "",
+        _ => &[],
     }
 }
 
@@ -422,10 +423,11 @@ impl StringExtractor {
 
         // Track the stng method as an encoding layer if it's a special string construction
         // This captures: StackString, decoded encodings, etc.
-        let method_str = stng_method_to_string(es.method);
-        if !method_str.is_empty() {
-            info.encoding_chain.push(method_str.to_string());
-        }
+        info.encoding_chain.extend(
+            stng_method_to_chain(es.method)
+                .iter()
+                .map(|link| (*link).to_string()),
+        );
 
         // Don't call detect_layers() here - stng already identified the encoding method
         // and the value is already decoded. Calling detect_layers() would look at the

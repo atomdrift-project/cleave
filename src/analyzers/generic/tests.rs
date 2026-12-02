@@ -7,8 +7,18 @@ fn stng_location_methods_add_no_encoding_step() {
     use stng::StringMethod as M;
     // Methods that only locate a string add no encoding step. A recovered
     // repeating XOR key is the key itself, not content decoded with it.
-    assert_eq!(stng_method_encoding(M::WideString), None);
-    assert_eq!(stng_method_encoding(M::XorRepeatingKey), None);
+    assert!(stng_method_encoding(M::WideString).is_empty());
+    assert!(stng_method_encoding(M::XorRepeatingKey).is_empty());
+}
+
+/// A shared-keystream table entry was Base64, then XOR: two links, in the
+/// order they were peeled, so `encoding: base64+xor` rules can select it.
+#[test]
+fn stng_keystream_decode_records_base64_then_xor() {
+    assert_eq!(
+        stng_method_encoding(stng::StringMethod::Base64KeystreamDecode),
+        ["base64", "xor"]
+    );
 }
 
 #[test]

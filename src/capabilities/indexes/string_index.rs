@@ -32,6 +32,10 @@ pub(crate) struct StringMatchIndex {
     pub(super) ci_substr_to_traits: Vec<(String, Vec<usize>)>,
     /// Set of trait indices with substr patterns (for quick lookup)
     pub(super) substr_trait_indices: FxHashSet<usize>,
+    /// The indexed substr traits that also say where the needle must sit
+    /// (`section:`, `offset:`, ...): gated on the needle's presence, but
+    /// never handed the index's evidence, which knows nothing of position.
+    pub(super) located_substr_traits: FxHashSet<usize>,
     /// Set of trait indices with exact patterns (for quick lookup)
     pub(super) exact_trait_indices: FxHashSet<usize>,
 
@@ -49,7 +53,8 @@ pub(crate) struct StringMatchIndex {
     /// AC pattern index → trait indices for `ci_exact_automaton`.
     pub(super) ci_exact_ac_to_traits: Vec<Vec<usize>>,
 
-    /// Set of all trait indices with regex patterns (for lookup)
+    /// Set of all trait indices with regex patterns, or a `word:` whose
+    /// needle is its atom (for lookup)
     pub(super) regex_trait_indices: FxHashSet<usize>,
     /// Mandatory any-of atoms (see `mandatory_atom_set`) of the regex and
     /// `word:` `type: text` traits that `eval_text` sweeps over extracted
@@ -175,6 +180,7 @@ impl StringMatchIndex {
             Vec::with_capacity(estimated_patterns);
         let mut substr_trait_indices: FxHashSet<usize> = FxHashSet::default();
 
+        let mut located_substr_traits: FxHashSet<usize> = FxHashSet::default();
         let mut regex_trait_indices: FxHashSet<usize> = FxHashSet::default();
         let mut exact_trait_indices: FxHashSet<usize> = FxHashSet::default();
 
@@ -297,17 +303,28 @@ impl StringMatchIndex {
                 Condition::Text(TextQuery {
                     substr: Some(substr_str),
                     case_insensitive,
-                    // Skip patterns with location constraints - they need special handling
-                    section: None,
-                    offset: None,
-                    offset_range: None,
-                    section_offset: None,
-                    section_offset_range: None,
+                    section,
+                    offset,
+                    offset_range,
+                    section_offset,
+                    section_offset_range,
                     ..
                 }) => {
                     substr_trait_indices.insert(trait_idx);
                     if !keep(trait_idx) {
                         continue;
+                    }
+                    // A location constraint narrows where the needle may sit,
+                    // never whether it has to be there: no string holding it
+                    // still means no match. What the index found says nothing
+                    // of where, so such a trait takes no evidence from it.
+                    if section.is_some()
+                        || offset.is_some()
+                        || offset_range.is_some()
+                        || section_offset.is_some()
+                        || section_offset_range.is_some()
+                    {
+                        located_substr_traits.insert(trait_idx);
                     }
                     if *case_insensitive {
                         let lower = substr_str.to_lowercase();
@@ -338,6 +355,9 @@ impl StringMatchIndex {
                     case_insensitive,
                     ..
                 }) if !word_str.is_empty() && (!*case_insensitive || word_str.is_ascii()) => {
+                    // Gated on its atom as a regex is: a word no string
+                    // holds is not looked for in every one of them.
+                    regex_trait_indices.insert(trait_idx);
                     if keep(trait_idx) {
                         add_atom(trait_idx, word_str, *case_insensitive);
                     }
@@ -457,6 +477,7 @@ impl StringMatchIndex {
             ci_substr_automaton,
             ci_substr_to_traits,
             substr_trait_indices,
+            located_substr_traits,
             exact_trait_indices,
             exact_automaton,
             exact_ac_to_traits,
@@ -508,11 +529,16 @@ impl StringMatchIndex {
         // Experiment 2: Use parallel processing for large string sets (>1000 strings)
         const PARALLEL_THRESHOLD: usize = 1000;
 
-        if strings.len() >= PARALLEL_THRESHOLD && crate::rayon_nest::inner_work_parallel() {
-            self.find_matches_parallel(strings)
-        } else {
-            self.find_matches_sequential(strings)
+        let (matched, mut evidence) =
+            if strings.len() >= PARALLEL_THRESHOLD && crate::rayon_nest::inner_work_parallel() {
+                self.find_matches_parallel(strings)
+            } else {
+                self.find_matches_sequential(strings)
+            };
+        if !self.located_substr_traits.is_empty() {
+            evidence.retain(|idx, _| !self.located_substr_traits.contains(idx));
         }
+        (matched, evidence)
     }
 
     /// Sequential matching for small string sets
@@ -899,7 +925,8 @@ impl StringMatchIndex {
         (matched, FxHashSet::default())
     }
 
-    /// Check if a trait has a regex string pattern
+    /// Check if a trait has a regex string pattern, or a `word:` gated on
+    /// its needle as a regex is on its atoms
     pub(crate) fn is_regex_trait(&self, trait_idx: usize) -> bool {
         self.regex_trait_indices.contains(&trait_idx)
     }

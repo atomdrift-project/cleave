@@ -39,6 +39,7 @@ All notable changes to cleave. Versions follow [semantic versioning](https://sem
 - Stop probing `PATH` for extractors, fsyncing the cache, and hashing the Windows executable on every run.
 - Drop value-flow data from archive members once their rules have run; it was a third of npm reports.
 - Fingerprint installed rules with one hash of the pack instead of a stat of 55,000 files.
+- Skip a text rule whose needle no extracted string holds even when it has an `unless:` naming another rule, is a `word:`, or names a `section:`. Each swept every string of every binary; an Xcode tree takes a fifth less CPU.
 
 ## 3.2.0 (2026-11-28)
 

@@ -447,8 +447,12 @@ impl super::CapabilityMapper {
 
         let trait_def = self.rules.trait_def(idx);
         let tf = eval_flags[idx];
-        // For dependent traits, skip string-based optimizations since
-        // we're matching on trait: conditions, not strings.
+        // A trait with a dependency (`unless:` naming another trait, say)
+        // still has an `if:` of its own, and one whose indexed needle or
+        // atoms no string holds cannot match whatever it depends on: the
+        // skips below hold for it too. Left out of them, each such regex and
+        // `word:` swept every string of every binary to find nothing. Only
+        // the synthesized finding is not for it: its `unless:` has to run.
         //
         // Extracted-string skips stay off for raw-text source unless
         // `source_text_prefiltered`: `type: text` searches the file bytes,
@@ -456,14 +460,15 @@ impl super::CapabilityMapper {
         // When the raw file was scanned as one haystack, skip-if-absent is
         // sound. The evidence fast path below is PE-only — it would replace
         // `eval_raw` evidence with extracted-string hits.
-        if !dependent_only && use_string_prefilters {
+        if use_string_prefilters {
             // `encoding: none` is invisible to the string prefilter, whose
             // evidence does not record which layer each hit came from. A
             // condition that has opted out of the decoded layers must be
             // evaluated properly, or `analyze` synthesizes a finding here that
             // `test-rules` and `test match` -- neither of which has this fast
             // path -- correctly report as unmatched.
-            if !is_raw_text
+            if !dependent_only
+                && !is_raw_text
                 && (tf & (super::flags::SIMPLE_EXACT | super::flags::SIMPLE_SUBSTR)) != 0
                 && !matches!(
                     &trait_def.r#if,

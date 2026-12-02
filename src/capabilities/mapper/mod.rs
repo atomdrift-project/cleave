@@ -25,6 +25,9 @@
 use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod absent_needle_tests;
+#[cfg(test)]
 mod compiled_text_tests;
 mod content_signature;
 #[cfg(test)]

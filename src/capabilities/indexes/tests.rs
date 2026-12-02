@@ -972,3 +972,58 @@ fn raw_source_prefilter_rejects_tiny_huge_and_non_utf8() {
 fn store_of(traits: &[TraitDefinition]) -> crate::capabilities::mapper::store::RuleStore {
     crate::capabilities::mapper::store::RuleStore::new(traits.to_vec(), Vec::new())
 }
+
+/// A `word:` is looked for only where its needle is, as a regex is where its
+/// atoms are: it is classified with them, and a string table without the
+/// needle does not make it a candidate.
+#[test]
+fn a_word_is_gated_on_its_needle_as_a_regex_is_on_its_atoms() {
+    let traits = vec![
+        make_text_word_trait("word", "solflare", true),
+        make_text_regex_trait("regex", r"pinggy\.(io|link)"),
+    ];
+    let index = StringMatchIndex::build(&traits);
+    assert!(index.is_regex_trait(0));
+    assert!(index.is_regex_trait(1));
+    let (candidates, _) = index.find_regex_candidate_strings(&[&make_string("nothing here")], 1);
+    assert!(candidates.is_empty());
+    let (candidates, _) =
+        index.find_regex_candidate_strings(&[&make_string("a Solflare wallet")], 1);
+    assert_eq!(candidates.into_iter().collect::<Vec<_>>(), vec![0]);
+}
+
+/// A substr that also says where it must sit is still absent from a file no
+/// string of which holds it. The index knows nothing of position, so it
+/// answers only that; its evidence goes to the unconstrained trait alone.
+#[test]
+fn a_located_substr_is_gated_on_its_needle_and_takes_no_evidence() {
+    let substr = |id: &str, section: Option<&str>| {
+        let mut t = make_text_regex_trait(id, "unused");
+        if let Condition::Text(ref mut q) = t.r#if {
+            q.regex = None;
+            q.substr = Some("NSt3__1".to_string());
+            q.section = section.map(str::to_string);
+        }
+        t
+    };
+    let index = StringMatchIndex::build(&[
+        substr("anywhere", None),
+        substr("located", Some("__cstring")),
+    ]);
+    assert!(index.is_substr_trait(0));
+    assert!(index.is_substr_trait(1));
+
+    let (matched, evidence) = index.find_matches_with_evidence(&[&make_string("plain C")]);
+    assert!(matched.is_empty());
+    assert!(evidence.is_empty());
+
+    let mut holder = make_string("NSt3__112basic_stringE");
+    holder.offset = Some(0x40);
+    let (matched, evidence) = index.find_matches_with_evidence(&[&holder]);
+    assert!(matched.contains(&0) && matched.contains(&1));
+    assert!(evidence.contains_key(&0));
+    assert!(
+        !evidence.contains_key(&1),
+        "position is the evaluator's to check"
+    );
+}

@@ -10,6 +10,7 @@
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,14 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long extracting an archive may take.
 pub(crate) const EXTRACT_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long an extractor may run without what it has written changing.
+///
+/// An extractor decoding a real archive writes as it goes. One whose output
+/// has stopped changing is spinning on input it cannot use: a malformed Inno
+/// Setup installer held innoextract's LZMA2 filter re-reading an exhausted
+/// stream at full CPU (ARTEX ATD-01-002), and [`EXTRACT_TIMEOUT`] alone let
+/// each such submission hold an analysis for ten minutes.
+pub(crate) const EXTRACT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often a running tool is checked for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -88,47 +97,78 @@ pub(crate) fn output_with_timeout(
     run(command, timeout, || false)
 }
 
-/// [`output_with_timeout`] for an extractor writing into `out_dir`: the tool is
+/// [`output_with_timeout`] for an extractor writing into `out_dir`. The tool is
 /// also killed once the files under `out_dir` pass `max_bytes`, so a
 /// decompression bomb cannot fill the disk (or a tmpfs, which is RAM) before
-/// the deadline. Returns `Ok(None)` when the tool was killed for either reason.
+/// the deadline; once they have not changed for `stall`, so a tool spinning on
+/// input it cannot use stops costing a CPU and an analysis slot; and once
+/// `cancelled` is raised, so the analysis it serves can actually stop.
+/// Returns `Ok(None)` when the tool was killed for any of these reasons.
 pub(crate) fn extract_with_timeout(
     command: &mut Command,
     timeout: Duration,
+    stall: Duration,
     out_dir: &std::path::Path,
     max_bytes: u64,
+    cancelled: Option<&AtomicBool>,
 ) -> io::Result<Option<Output>> {
     let mut next_check = Instant::now();
+    let mut seen = (0, 0);
+    let mut changed_at = Instant::now();
     run(command, timeout, || {
-        if Instant::now() < next_check {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            tracing::info!(out_dir = %out_dir.display(), "analysis cancelled; killing extractor");
+            return true;
+        }
+        let now = Instant::now();
+        if now < next_check {
             return false;
         }
-        next_check = Instant::now() + OUTPUT_CHECK_INTERVAL;
-        let over = tree_bytes_exceed(out_dir, max_bytes);
-        if over {
+        next_check = now + OUTPUT_CHECK_INTERVAL;
+        let written = tree_written(out_dir, max_bytes);
+        if written.1 > max_bytes {
             tracing::warn!(
                 out_dir = %out_dir.display(),
                 max_bytes,
                 "extractor output passed its size budget; killing it"
             );
+            return true;
         }
-        over
+        if written != seen {
+            seen = written;
+            changed_at = now;
+            return false;
+        }
+        let stalled = now.duration_since(changed_at) >= stall;
+        if stalled {
+            tracing::warn!(
+                out_dir = %out_dir.display(),
+                files = written.0,
+                bytes = written.1,
+                stall_secs = stall.as_secs(),
+                "extractor output stopped changing; killing it"
+            );
+        }
+        stalled
     })
 }
 
-/// Whether the regular files under `dir` (symlinks not followed) hold more
-/// than `max_bytes`. Stops counting at the first byte over.
-fn tree_bytes_exceed(dir: &std::path::Path, max_bytes: u64) -> bool {
-    let mut total: u64 = 0;
-    walkdir::WalkDir::new(dir)
+/// How many regular files are under `dir` (symlinks not followed) and how many
+/// bytes they hold. Stops counting at the first byte past `max_bytes`.
+fn tree_written(dir: &std::path::Path, max_bytes: u64) -> (u64, u64) {
+    let mut written = (0u64, 0u64);
+    for meta in walkdir::WalkDir::new(dir)
         .into_iter()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file())
         .filter_map(|entry| entry.metadata().ok())
-        .any(|meta| {
-            total = total.saturating_add(meta.len());
-            total > max_bytes
-        })
+    {
+        written = (written.0 + 1, written.1.saturating_add(meta.len()));
+        if written.1 > max_bytes {
+            break;
+        }
+    }
+    written
 }
 
 fn run(
@@ -344,5 +384,73 @@ mod tests {
             "an overrunning tool is reported as timed out"
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    fn extract(
+        script: &str,
+        stall: Duration,
+        cancelled: Option<&AtomicBool>,
+    ) -> (Option<Output>, Duration) {
+        let out = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(out.path());
+        let started = Instant::now();
+        let output = extract_with_timeout(
+            &mut command,
+            Duration::from_secs(30),
+            stall,
+            out.path(),
+            u64::MAX,
+            cancelled,
+        )
+        .unwrap();
+        (output, started.elapsed())
+    }
+
+    /// ARTEX ATD-01-002: an extractor spinning on input it cannot use writes
+    /// nothing, and used to hold its analysis for the full deadline.
+    #[test]
+    fn kills_an_extractor_whose_output_stops_changing() {
+        let (output, elapsed) = extract(
+            "echo partial > a; sleep 30",
+            Duration::from_millis(600),
+            None,
+        );
+        assert!(
+            output.is_none(),
+            "a stalled extractor is reported as killed"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "killed after {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn an_extractor_that_keeps_writing_is_not_stalled() {
+        let script = "for i in 1 2 3 4 5 6; do echo $i >> a; : > f$i; sleep 0.3; done";
+        let (output, _) = extract(script, Duration::from_millis(1000), None);
+        assert!(
+            output.is_some_and(|o| o.status.success()),
+            "a progressing extractor ran to completion"
+        );
+    }
+
+    #[test]
+    fn cancelling_the_analysis_kills_its_extractor() {
+        let cancelled = AtomicBool::new(true);
+        let (output, elapsed) = extract(
+            "while :; do echo x >> a; sleep 0.05; done",
+            Duration::from_secs(30),
+            Some(&cancelled),
+        );
+        assert!(
+            output.is_none(),
+            "a cancelled extractor is reported as killed"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "killed after {elapsed:?}"
+        );
     }
 }

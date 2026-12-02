@@ -658,20 +658,44 @@ pub(crate) fn invalidate() {
 
 /// Whether `relative` (a path under the traits root) is a trait file the
 /// loader reads: YAML outside `third-party/`, and not a README or EXAMPLE.
+///
+/// The README test compares the whole stem: a rule file that merely mentions
+/// README in its name (`readme-banner-string.yaml`) is still a rule file.
 pub(crate) fn is_trait_file(relative: &std::path::Path) -> bool {
-    let filename = relative.file_name().and_then(|f| f.to_str()).unwrap_or("");
+    let stem = relative.file_stem().and_then(|f| f.to_str()).unwrap_or("");
     relative.extension().is_some_and(|e| e == "yaml")
         && !relative
             .components()
             .any(|c| c.as_os_str() == "third-party")
-        && !filename.to_lowercase().contains("readme")
-        && !filename.starts_with("EXAMPLE")
+        && !stem.eq_ignore_ascii_case("readme")
+        && !stem.starts_with("EXAMPLE")
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_trait_file_skips_only_readme_example_and_third_party() {
+        for path in [
+            "a/readme-banner-string.yaml",
+            "a/github-readme.yaml",
+            "a/rule.yaml",
+        ] {
+            assert!(is_trait_file(Path::new(path)), "{path}");
+        }
+        for path in [
+            "a/README.yaml",
+            "a/readme.yaml",
+            "a/EXAMPLE-rule.yaml",
+            "third-party/x/rule.yaml",
+            "a/rule.yml",
+            "a/README.md",
+        ] {
+            assert!(!is_trait_file(Path::new(path)), "{path}");
+        }
+    }
 
     #[test]
     fn rule_sources_snapshot_freezes_bytes_and_fresh_detects_preserved_metadata_edits() {

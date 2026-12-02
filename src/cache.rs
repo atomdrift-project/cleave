@@ -64,7 +64,11 @@ pub fn set_skip_cache_override(value: Option<bool>) {
     store_override(&SKIP_CACHE_OVERRIDE, value);
 }
 
-fn skip_cache_override() -> Option<bool> {
+/// The override [`set_skip_cache_override`] last set, `None` when unset, so
+/// a caller that forces the cache for a while can put back exactly what was
+/// there.
+#[must_use]
+pub fn skip_cache_override() -> Option<bool> {
     decode_override(&SKIP_CACHE_OVERRIDE)
 }
 

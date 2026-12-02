@@ -19,6 +19,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 
 /// Known SFX installer kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,30 @@ pub(crate) struct SfxResult {
     /// The extractor this installer needs (7-Zip, innoextract) is not
     /// installed; the caller records `AnalysisGap::ToolMissing`.
     pub tool_missing: bool,
+    /// The extractor that was stopped before it finished (past its deadline,
+    /// stalled, over its size budget, or cancelled), so the installer's
+    /// contents are missing; the caller records `AnalysisGap::ExtractionPartial`.
+    pub extractor_killed: Option<&'static str>,
+}
+
+/// How a run of an external extractor ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolRun {
+    Succeeded,
+    /// Exited unsuccessfully, or could not be started.
+    Failed,
+    /// Stopped by [`crate::subprocess::extract_with_timeout`].
+    Killed,
+}
+
+impl ToolRun {
+    fn of(result: &std::io::Result<Option<std::process::Output>>) -> Self {
+        match result {
+            Ok(Some(output)) if output.status.success() => Self::Succeeded,
+            Ok(Some(_)) | Err(_) => Self::Failed,
+            Ok(None) => Self::Killed,
+        }
+    }
 }
 
 pub(crate) const UNEXPECTED_LOADER_REVISION_ID: &str =
@@ -135,13 +160,29 @@ pub(crate) fn analyze_sfx(
         extraction_findings,
         archive_report: extraction.archive_report,
         tool_missing: extraction.tool_missing,
+        extractor_killed: extraction.extractor_killed,
     }
 }
 
+/// Mark `report` as missing an installer's contents because `tool` was killed
+/// before it finished. Without this the report reads as a complete analysis,
+/// and an installer built to stall its extractor would pass as one with
+/// nothing inside.
+pub(crate) fn record_extractor_killed(report: &mut AnalysisReport, tool: &str) {
+    report
+        .analysis_gaps
+        .record(crate::types::AnalysisGap::ExtractionPartial);
+    report.metadata.errors.push(format!(
+        "installer extraction incomplete: {tool} was stopped (deadline, stall, size budget, or cancellation)"
+    ));
+}
+
+#[derive(Default)]
 struct SfxExtraction {
     archive_report: Option<AnalysisReport>,
     inno_diagnostics: Vec<InnoExtractDiagnostic>,
     tool_missing: bool,
+    extractor_killed: Option<&'static str>,
 }
 
 fn build_innoextract_finding(diagnostic: &InnoExtractDiagnostic) -> Finding {
@@ -183,11 +224,7 @@ fn try_extract(
         && (file_path.to_string_lossy().matches("!!").count() >= 8
             || archive_config.is_some_and(|config| config.depth() >= 3))
     {
-        return SfxExtraction {
-            archive_report: None,
-            inno_diagnostics: vec![],
-            tool_missing: false,
-        };
+        return SfxExtraction::default();
     }
     // PyInstaller path: extract + analyze entirely in memory, no tmpdir.
     if kind == SfxKind::PyInstaller {
@@ -199,8 +236,7 @@ fn try_extract(
                 yara_engine,
                 archive_config,
             ),
-            inno_diagnostics: vec![],
-            tool_missing: false,
+            ..SfxExtraction::default()
         };
     }
 
@@ -212,11 +248,7 @@ fn try_extract(
         .tempdir()
         .ok()
     else {
-        return SfxExtraction {
-            archive_report: None,
-            inno_diagnostics: vec![],
-            tool_missing: false,
-        };
+        return SfxExtraction::default();
     };
 
     // Always give an external extractor a private copy of the bytes Cleave
@@ -228,13 +260,7 @@ fn try_extract(
         SfxKind::Nsis | SfxKind::IExpress | SfxKind::InnoSetup => {
             match materialize_extraction_input(data) {
                 Ok(input) => Some(input),
-                Err(_) => {
-                    return SfxExtraction {
-                        archive_report: None,
-                        inno_diagnostics: vec![],
-                        tool_missing: false,
-                    };
-                }
+                Err(_) => return SfxExtraction::default(),
             }
         }
         SfxKind::Nuitka | SfxKind::InstallShield | SfxKind::PyInstaller => None,
@@ -250,16 +276,25 @@ fn try_extract(
         SfxKind::Nuitka | SfxKind::InstallShield | SfxKind::PyInstaller => false,
     };
 
+    let cancelled = archive_config.and_then(ArchiveAnalyzerConfig::cancellation);
     let mut inno_diagnostics = vec![];
+    let mut extractor_killed = None;
+    let mut sevenzip = |input: &Path| {
+        let run = run_7z(input, tmp.path(), cancelled);
+        if run == ToolRun::Killed {
+            extractor_killed = Some("7-Zip");
+        }
+        run == ToolRun::Succeeded
+    };
     let extracted = match kind {
         SfxKind::Nsis => {
             // The files come from 7-Zip; the install script, which 7-Zip
             // leaves out, is decoded natively from the header.
-            let files = extraction_path.is_some_and(|input| run_7z(input, tmp.path()));
+            let files = extraction_path.is_some_and(&mut sevenzip);
             let script = installer_members::write_nsis_script(data, file_path, tmp.path());
             files || script
         }
-        SfxKind::IExpress => extraction_path.is_some_and(|input| run_7z(input, tmp.path())),
+        SfxKind::IExpress => extraction_path.is_some_and(&mut sevenzip),
         SfxKind::Nuitka => {
             marker_offset.is_some_and(|offset| extract_nuitka_to(data, offset, tmp.path()).is_ok())
         }
@@ -272,19 +307,18 @@ fn try_extract(
             }),
         SfxKind::InnoSetup => match (innoextract_cmd(), extraction_path) {
             (Some(innoextract), Some(input)) => {
-                let result = run_innoextract(&innoextract, input, tmp.path());
+                let result = run_innoextract(&innoextract, input, tmp.path(), cancelled);
                 inno_diagnostics = result.diagnostics;
-                result.extracted
+                if result.run == ToolRun::Killed {
+                    extractor_killed = Some("innoextract");
+                }
+                result.run == ToolRun::Succeeded
             }
             _ => false,
         },
         SfxKind::PyInstaller => {
             // Early return above ensures this is unreachable.
-            return SfxExtraction {
-                archive_report: None,
-                inno_diagnostics: vec![],
-                tool_missing: false,
-            };
+            return SfxExtraction::default();
         }
     };
 
@@ -293,6 +327,7 @@ fn try_extract(
             archive_report: None,
             inno_diagnostics,
             tool_missing,
+            extractor_killed,
         };
     }
 
@@ -300,6 +335,7 @@ fn try_extract(
         archive_report: analyze_dir(tmp.path(), file_path, engine, yara_engine, archive_config),
         inno_diagnostics,
         tool_missing,
+        extractor_killed,
     }
 }
 
@@ -346,9 +382,9 @@ pub(crate) fn sevenzip_cmd() -> Option<std::path::PathBuf> {
     crate::subprocess::probed_tool(&CHOICE, &["7zz", "7z", "7za", "7zr"], &["i"])
 }
 
-pub(crate) fn run_7z(src: &Path, out: &Path) -> bool {
+pub(crate) fn run_7z(src: &Path, out: &Path, cancelled: Option<&AtomicBool>) -> ToolRun {
     let Some(command) = sevenzip_cmd() else {
-        return false;
+        return ToolRun::Failed;
     };
     let mut command = std::process::Command::new(command);
     command
@@ -360,21 +396,27 @@ pub(crate) fn run_7z(src: &Path, out: &Path) -> bool {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     crate::subprocess::scrub_env(&mut command);
-    crate::subprocess::extract_with_timeout(
+    ToolRun::of(&crate::subprocess::extract_with_timeout(
         &mut command,
         crate::subprocess::EXTRACT_TIMEOUT,
+        crate::subprocess::EXTRACT_STALL_TIMEOUT,
         out,
         crate::analyzers::archive::MAX_TOTAL_SIZE,
-    )
-    .is_ok_and(|output| output.is_some_and(|o| o.status.success()))
+        cancelled,
+    ))
 }
 
 struct InnoExtractResult {
-    extracted: bool,
+    run: ToolRun,
     diagnostics: Vec<InnoExtractDiagnostic>,
 }
 
-fn run_innoextract(command: &Path, src: &Path, out: &Path) -> InnoExtractResult {
+fn run_innoextract(
+    command: &Path,
+    src: &Path,
+    out: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> InnoExtractResult {
     let args = [
         std::ffi::OsStr::new("--extract"),
         std::ffi::OsStr::new("--output-dir"),
@@ -389,24 +431,24 @@ fn run_innoextract(command: &Path, src: &Path, out: &Path) -> InnoExtractResult 
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     crate::subprocess::scrub_env(&mut extract);
-    match crate::subprocess::extract_with_timeout(
+    let result = crate::subprocess::extract_with_timeout(
         &mut extract,
         crate::subprocess::EXTRACT_TIMEOUT,
+        crate::subprocess::EXTRACT_STALL_TIMEOUT,
         out,
         crate::analyzers::archive::MAX_TOTAL_SIZE,
-    ) {
+        cancelled,
+    );
+    // Killed, or failed to start: no diagnostics to judge.
+    let diagnostics = match &result {
         Ok(Some(output)) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            InnoExtractResult {
-                extracted: output.status.success(),
-                diagnostics: classify_innoextract_diagnostics(&stderr),
-            }
+            classify_innoextract_diagnostics(&String::from_utf8_lossy(&output.stderr))
         }
-        // Killed past its budget, or failed to start: no diagnostics to judge.
-        Ok(None) | Err(_) => InnoExtractResult {
-            extracted: false,
-            diagnostics: vec![],
-        },
+        Ok(None) | Err(_) => vec![],
+    };
+    InnoExtractResult {
+        run: ToolRun::of(&result),
+        diagnostics,
     }
 }
 

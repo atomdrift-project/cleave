@@ -3,6 +3,18 @@ use super::*;
 use std::io::Write;
 use std::time::Duration;
 
+/// An override reads back exactly as it was stored, unset included, so
+/// [`skip_cache_override`] hands a caller the value to restore. A local atom:
+/// unit tests share one process and must not touch the global override.
+#[test]
+fn an_override_reads_back_as_stored() {
+    let atom = AtomicI8::new(0);
+    for value in [Some(false), Some(true), None] {
+        store_override(&atom, value);
+        assert_eq!(decode_override(&atom), value);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_cache_dir_other_users_can_write_is_refused() {

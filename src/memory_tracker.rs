@@ -608,8 +608,8 @@ pub struct JemallocPurgeStats {
 /// activity, so a quiet period between bursts leaves pages resident. Calling
 /// `arena.<all>.purge` on a wall-clock timer keeps RSS honest.
 ///
-/// Returns `None` when jemalloc is not the active allocator (macOS, FreeBSD,
-/// DragonFly, OpenBSD, or the `jemalloc` feature disabled).
+/// Returns `None` when the purge fails or jemalloc is not linked (the BSDs,
+/// illumos, Solaris, 32-bit ARM, or the `jemalloc` feature disabled).
 #[must_use]
 pub fn purge_jemalloc() -> Option<JemallocPurgeStats> {
     #[cfg(all(
@@ -632,18 +632,25 @@ pub fn purge_jemalloc() -> Option<JemallocPurgeStats> {
 
         let before = jemalloc_stats()?.resident;
 
-        // `arena.<i>.purge` is a write-only command; `()` makes newlen=0 which
-        // jemalloc treats as a pure trigger. Errors are logged but not fatal —
-        // purge is a best-effort hygiene op, not correctness.
-        // SAFETY: mallctl is thread-safe; the key is a valid null-terminated string.
-        let purge_res = unsafe {
-            tikv_jemalloc_ctl::raw::write(
-                format!("arena.{MALLCTL_ARENAS_ALL}.purge\0").as_bytes(),
-                (),
+        // `arena.<i>.purge` is a void command: jemalloc answers EPERM unless
+        // every pointer is NULL and newlen is 0. `raw::write(name, ())` cannot
+        // express that — a pointer to `()` is never NULL — so call mallctl
+        // directly. Errors are logged but not fatal: purge is a best-effort
+        // hygiene op, not correctness.
+        let key = format!("arena.{MALLCTL_ARENAS_ALL}.purge\0");
+        // SAFETY: mallctl is thread-safe; the key is NUL-terminated and a void
+        // command reads and writes nothing.
+        let rc = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                key.as_ptr().cast(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
             )
         };
-        if let Err(e) = purge_res {
-            warn!(error = ?e, "jemalloc purge failed");
+        if rc != 0 {
+            warn!(errno = rc, "jemalloc purge failed");
             return None;
         }
 
@@ -769,6 +776,31 @@ pub fn global_tracker() -> &'static MemoryTracker {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// The purge used to pass a non-NULL pointer to a void mallctl and fail
+    /// with EPERM on every call, silently skipping both the purge and its
+    /// report.
+    #[test]
+    #[cfg(all(
+        unix,
+        feature = "jemalloc",
+        not(any(
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "illumos",
+            target_os = "solaris",
+            target_arch = "arm",
+        ))
+    ))]
+    fn purge_jemalloc_succeeds() {
+        let stats = purge_jemalloc().expect("arena purge should succeed");
+        assert_eq!(
+            stats.reclaimed,
+            stats.resident_before.saturating_sub(stats.resident_after)
+        );
+    }
 
     #[test]
     fn test_current_rss() {

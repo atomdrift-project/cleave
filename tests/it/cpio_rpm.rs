@@ -112,6 +112,6 @@ traits:
             .filefacts
             .as_ref()
             .expect("retain parsed RPM header facts");
-        assert_eq!(facts.values["rpm"]["name"], "fixture");
+        assert_eq!(facts.values.as_json()["rpm"]["name"], "fixture");
     }
 }

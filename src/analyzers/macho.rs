@@ -103,6 +103,9 @@ impl MachOAnalyzer {
                 .analysis_gaps
                 .record(crate::types::AnalysisGap::ToolMissing);
         }
+        if let Some(tool) = sfx.extractor_killed {
+            crate::analyzers::sfx_detector::record_extractor_killed(report, tool);
+        }
         if let Some(child) = sfx.archive_report {
             report.findings.extend(child.findings);
             let parent = path.to_string_lossy();

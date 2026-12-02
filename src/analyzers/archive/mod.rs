@@ -259,6 +259,10 @@ impl ArchiveAnalyzerConfig {
         self.current_depth
     }
 
+    pub(crate) fn cancellation(&self) -> Option<&std::sync::atomic::AtomicBool> {
+        self.cancellation.as_deref()
+    }
+
     #[must_use]
     pub(crate) fn from_analysis_options(options: &crate::AnalysisOptions) -> Self {
         Self {

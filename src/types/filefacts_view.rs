@@ -36,9 +36,10 @@ pub struct FilefactsView {
     /// Structural key-value tree (`pe.*`, `elf.*`, `macho.*`, …). Mirrors
     /// `ctx.parsed.values()`. Retained because host-PE detectors read
     /// `pe.signatures[*].subject` and `pe.debug.pdb.path` from it. Small for
-    /// source members (no binary tree).
+    /// source members (no binary tree). Held as filefacts' own view, which
+    /// serializes as the bare tree, so a consumer reads it without a copy.
     #[serde(skip_serializing_if = "is_null_or_empty_object", default)]
-    pub values: serde_json::Value,
+    pub values: filefacts::Values,
     /// Source-AST symbols only — `Call`, `Member`, `Bind`, `Identifier` —
     /// held as typed `filefacts::Symbol`. These are the four kinds the
     /// `type: symbol, kind: …` evaluators read back from this view (`eval_call`
@@ -93,9 +94,9 @@ impl FilefactsView {
     /// symbol/flow evaluators and compact reference projection.
     #[must_use]
     pub(crate) fn of(ctx: &crate::analysis_context::AnalysisContext<'_>, compact: bool) -> Self {
-        let values = ctx.parsed.values().as_json();
+        let values = ctx.parsed.values();
         let values = if compact {
-            retained_dependency_values(values)
+            retained_dependency_values(values.as_json()).into()
         } else {
             values.clone()
         };
@@ -104,7 +105,7 @@ impl FilefactsView {
 
     fn from_ctx_with_values(
         ctx: &crate::analysis_context::AnalysisContext<'_>,
-        values: serde_json::Value,
+        values: filefacts::Values,
     ) -> Self {
         let parsed = &ctx.parsed;
         Self {
@@ -132,7 +133,7 @@ impl FilefactsView {
 
     /// Release native values with no compact-output reader after evaluation.
     pub(crate) fn retain_compact_values(&mut self) {
-        self.values = retained_dependency_values(&self.values);
+        self.values = retained_dependency_values(self.values.as_json()).into();
     }
 }
 
@@ -251,7 +252,8 @@ pub(super) fn retained_dependency_values(tree: &serde_json::Value) -> serde_json
     }
 }
 
-fn is_null_or_empty_object(v: &serde_json::Value) -> bool {
+fn is_null_or_empty_object(v: &filefacts::Values) -> bool {
+    let v = v.as_json();
     v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
@@ -331,21 +333,30 @@ mod tests {
             "command_sites_truncated":true, "unrelated":"discard"}, "other":"discard"}});
         let retained = retained_dependency_values(&tree);
         let view = FilefactsView {
-            values: retained,
+            values: retained.into(),
             ..Default::default()
         };
         let view: FilefactsView =
             serde_json::from_slice(&serde_json::to_vec(&view).unwrap()).unwrap();
         assert_eq!(
-            view.values.pointer("/source/batch/command_sites/0/name"),
+            view.values
+                .as_json()
+                .pointer("/source/batch/command_sites/0/name"),
             Some(&"mshta".into())
         );
         assert_eq!(
-            view.values.pointer("/source/batch/command_sites_truncated"),
+            view.values
+                .as_json()
+                .pointer("/source/batch/command_sites_truncated"),
             Some(&true.into())
         );
-        assert!(view.values.pointer("/source/batch/unrelated").is_none());
-        assert!(view.values.pointer("/source/other").is_none());
+        assert!(
+            view.values
+                .as_json()
+                .pointer("/source/batch/unrelated")
+                .is_none()
+        );
+        assert!(view.values.as_json().pointer("/source/other").is_none());
     }
 
     #[test]
@@ -354,18 +365,25 @@ mod tests {
             values: serde_json::json!({"jar":{"pom":{
                 "group_id":"g", "dependencies":[{"purl":"pkg:maven/g/a@1"}],
                 "dependency_gaps":[{"member":"META-INF/maven/g/a/pom.xml","reason":"version unresolved"}]
-            }}}),
+            }}})
+            .into(),
             ..Default::default()
         };
         view.retain_compact_values();
         assert_eq!(
             view.values
+                .as_json()
                 .pointer("/jar/pom/dependency_gaps/0/reason")
                 .and_then(|v| v.as_str()),
             Some("version unresolved")
         );
-        assert!(view.values.pointer("/jar/pom/dependencies").is_none());
-        assert!(view.values.pointer("/jar/pom/group_id").is_none());
+        assert!(
+            view.values
+                .as_json()
+                .pointer("/jar/pom/dependencies")
+                .is_none()
+        );
+        assert!(view.values.as_json().pointer("/jar/pom/group_id").is_none());
     }
 
     #[test]

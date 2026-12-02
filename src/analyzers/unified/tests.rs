@@ -1022,7 +1022,9 @@ fn js_xor_command_yields_a_batch_layer_with_source_facts() {
     );
     let view = child.filefacts.as_ref().unwrap();
     assert_eq!(
-        view.values.pointer("/source/batch/command_sites/0/text"),
+        view.values
+            .as_json()
+            .pointer("/source/batch/command_sites/0/text"),
         Some(&XOR_COMMAND.into())
     );
 }

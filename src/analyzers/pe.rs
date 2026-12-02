@@ -752,6 +752,9 @@ impl PEAnalyzer {
                     .analysis_gaps
                     .record(crate::types::AnalysisGap::ToolMissing);
             }
+            if let Some(tool) = sfx_result.extractor_killed {
+                crate::analyzers::sfx_detector::record_extractor_killed(&mut report, tool);
+            }
             if let Some(archive_report) = sfx_result.archive_report {
                 report.findings.extend(archive_report.findings);
                 report.files.extend(archive_report.files);

@@ -336,7 +336,12 @@ pub(crate) fn extract_vhd_from_data(
     if crate::analyzers::sfx_detector::sevenzip_cmd().is_none() {
         guard.note_tool_missing("7-Zip");
     }
-    if !crate::analyzers::sfx_detector::run_7z(temp.path(), dest_dir) {
+    if crate::analyzers::sfx_detector::run_7z(
+        temp.path(),
+        dest_dir,
+        guard.cancellation().as_deref(),
+    ) != crate::analyzers::sfx_detector::ToolRun::Succeeded
+    {
         guard.add_extraction_note("VHD extraction incomplete: 7-Zip unavailable, unsupported filesystem, or missing parent image".to_string());
     }
     Ok(())
@@ -392,7 +397,8 @@ pub(crate) fn extract_dmg_from_data(
     if crate::analyzers::sfx_detector::sevenzip_cmd().is_none() {
         guard.note_tool_missing("7-Zip");
     }
-    crate::analyzers::sfx_detector::run_7z(temp.path(), dest_dir);
+    let cancelled = guard.cancellation();
+    crate::analyzers::sfx_detector::run_7z(temp.path(), dest_dir, cancelled.as_deref());
     if dir_has_real_content(dest_dir) {
         return Ok(()); // HFS+ file tree or APFS Mach-O carve
     }
@@ -412,7 +418,7 @@ pub(crate) fn extract_dmg_from_data(
         .map_or(MAX_TOTAL_SIZE, |n| n.min(MAX_TOTAL_SIZE));
     match reconstruct_dmg_raw(data, raw.path(), budget) {
         Ok(Reconstruction::Done) => {
-            crate::analyzers::sfx_detector::run_7z(raw.path(), dest_dir);
+            crate::analyzers::sfx_detector::run_7z(raw.path(), dest_dir, cancelled.as_deref());
         }
         Ok(Reconstruction::OverBudget) => {
             guard.add_hostile_reason(HostileArchiveReason::ExcessiveTotalSize(budget));

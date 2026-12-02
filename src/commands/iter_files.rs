@@ -47,17 +47,26 @@ pub struct IterFilesConfig<'a> {
 /// for every file whose detected type is a recognized program type. Files
 /// larger than `max_file_size` (when nonzero) are skipped. Per-file errors
 /// are logged at debug level and otherwise ignored.
+///
+/// A target that does not exist is skipped with a warning, not an error:
+/// callers hand over files found by their own walk, and a writer can move or
+/// delete one before it is read here. One vanished file must not cost the
+/// classification of every other target in the batch.
 pub fn run(config: &IterFilesConfig<'_>, out: impl Write) -> Result<()> {
     let mut out = BufWriter::new(out);
 
     for target in config.targets {
         let path = Path::new(target.as_str());
-        if !path.exists() {
-            anyhow::bail!("Path does not exist: {}", target);
-        }
-        if path.is_dir() {
+        let metadata = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(path = %target, error = %e, "skipping unreadable target");
+                continue;
+            }
+        };
+        if metadata.is_dir() {
             walk_directory(path, config, &mut out);
-        } else if path.is_file()
+        } else if metadata.is_file()
             && let Err(e) = list_file(path, config, &mut out)
         {
             tracing::debug!(path = %path.display(), error = %e, "list_file failed");
@@ -166,6 +175,35 @@ mod tests {
             assert!(v.get("type").is_some());
             assert!(v.get("sz").is_some());
         }
+    }
+
+    #[test]
+    fn missing_target_does_not_fail_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh_path = dir.path().join("hello.sh");
+        std::fs::write(&sh_path, b"#!/bin/sh\necho hello\n").unwrap();
+
+        let targets = vec![
+            dir.path().join("gone.tar.xz").display().to_string(),
+            sh_path.display().to_string(),
+        ];
+        let mut buf: Vec<u8> = Vec::new();
+        run(
+            &IterFilesConfig {
+                targets: &targets,
+                max_file_size: 0,
+                newer_than: None,
+            },
+            &mut buf,
+        )
+        .unwrap();
+
+        let out = String::from_utf8(buf).unwrap();
+        assert!(
+            out.contains("hello.sh"),
+            "the surviving target should still be listed, got: {out}"
+        );
+        assert!(!out.contains("gone.tar.xz"), "got: {out}");
     }
 
     #[test]

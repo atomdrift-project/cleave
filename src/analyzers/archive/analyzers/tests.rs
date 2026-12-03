@@ -696,3 +696,39 @@ fn members_fold_in_item_order_however_they_finish() {
         assert_eq!(folded, want);
     }
 }
+
+/// Members sampled under a cap are taken in this order: the archive's own
+/// manifests, entrypoints and code before vendored dependencies' manifests,
+/// and media last.
+#[test]
+fn member_signal_rank_puts_own_code_before_vendored_and_media() {
+    use std::path::Path;
+    let rank = |p: &str| super::member_signal_rank(Path::new(p));
+    let ordered = [
+        "pkg/package.json",
+        "pkg/index.js",
+        "app/src/main/java/com/x/Bot.java",
+        "app/src/main/smali/a/B.smali",
+        "pkg/node_modules/dep/package.json",
+        "app/src/main/res/values/strings.xml",
+        "pkg/node_modules/dep/lib/util.js",
+        "pkg/node_modules/dep/README.md",
+        "app/build/res/merged/icon.png.flat",
+        "pkg/assets/logo.png",
+    ];
+    for pair in ordered.windows(2) {
+        assert!(
+            rank(pair[0]) <= rank(pair[1]),
+            "{} (rank {}) must sort no later than {} (rank {})",
+            pair[0],
+            rank(pair[0]),
+            pair[1],
+            rank(pair[1])
+        );
+    }
+    assert!(rank("app/src/main/java/com/x/Bot.java") < rank("pkg/node_modules/dep/package.json"));
+    assert!(rank("pkg/node_modules/dep/package.json") < rank("pkg/node_modules/dep/lib/util.js"));
+    assert!(rank("pkg/node_modules/dep/README.md") < rank("pkg/assets/logo.png"));
+    // A manifest's name is matched case-insensitively.
+    assert_eq!(rank("META-INF/MANIFEST.MF"), rank("pkg/package.json"));
+}

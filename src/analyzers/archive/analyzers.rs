@@ -1156,41 +1156,109 @@ const JAR_RESOURCE_SAMPLE: usize = 1_000;
 
 /// Rank a member by how much its absence would change a verdict, lowest first.
 /// Used to order members before a cap truncates them, so the files a verdict
-/// actually rests on survive a sample taken for size reasons.
+/// actually rests on survive a sample taken for size reasons. `path` is the
+/// member's path inside the archive.
+///
+/// The archive's own manifests, entrypoints and code come first, then the
+/// manifests of dependencies it vendors (`node_modules/…`, whose install hooks
+/// still matter), then its other files, then vendored code and files, and
+/// media last. Ranking every `package.json` first let a source tree with a
+/// vendored `node_modules` spend the whole sample on dependency manifests,
+/// and an Android bot's own `src/main/java` was never read.
 fn member_signal_rank(path: &std::path::Path) -> u8 {
+    const VENDOR_DIRS: [&str; 6] = [
+        "node_modules",
+        "bower_components",
+        "jspm_packages",
+        "site-packages",
+        "dist-packages",
+        "vendor",
+    ];
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    // Package manifests: they carry install hooks, dependencies and entrypoint
-    // declarations, and every ecosystem keeps exactly one at a known name.
-    const MANIFESTS: [&str; 12] = [
-        "package.json",
-        "manifest.mf",
-        "androidmanifest.xml",
-        "setup.py",
-        "pyproject.toml",
-        "cargo.toml",
-        "composer.json",
-        "build.gradle",
-        "pom.xml",
-        "bower.json",
-        "gemspec",
-        "extension.vsixmanifest",
-    ];
-    if MANIFESTS.contains(&name.as_str()) {
-        return 0;
+    let vendored = path.parent().is_some_and(|dir| {
+        dir.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|c| VENDOR_DIRS.iter().any(|v| c.eq_ignore_ascii_case(v)))
+        })
+    });
+    match (vendored, MemberKind::of(&name)) {
+        (_, MemberKind::Media) => 7,
+        (false, MemberKind::Manifest) => 0,
+        (false, MemberKind::Entrypoint) => 1,
+        (false, MemberKind::Code) => 2,
+        (true, MemberKind::Manifest) => 3,
+        (false, MemberKind::Other) => 4,
+        (true, MemberKind::Entrypoint | MemberKind::Code) => 5,
+        (true, MemberKind::Other) => 6,
     }
-    // Conventional entrypoints -- the file a manifest's `main` or install hook
-    // most often names, and so the usual home of an install-time payload.
-    if matches!(
-        name.as_str(),
-        "index.js" | "main.js" | "install.js" | "setup.js" | "preinstall.js" | "postinstall.js"
-    ) {
-        return 1;
+}
+
+/// What a member is, by its name, for [`member_signal_rank`].
+enum MemberKind {
+    Manifest,
+    Entrypoint,
+    Code,
+    Other,
+    Media,
+}
+
+impl MemberKind {
+    /// The kind of a member whose lowercase file name is `name`.
+    fn of(name: &str) -> Self {
+        // Package manifests: they carry install hooks, dependencies and
+        // entrypoint declarations, and every ecosystem keeps exactly one at a
+        // known name.
+        const MANIFESTS: [&str; 12] = [
+            "package.json",
+            "manifest.mf",
+            "androidmanifest.xml",
+            "setup.py",
+            "pyproject.toml",
+            "cargo.toml",
+            "composer.json",
+            "build.gradle",
+            "pom.xml",
+            "bower.json",
+            "gemspec",
+            "extension.vsixmanifest",
+        ];
+        // Source, scripts, bytecode, native code and nested containers.
+        const CODE: [&str; 52] = [
+            "java", "kt", "kts", "smali", "scala", "groovy", "gradle", "js", "mjs", "cjs", "jsx",
+            "ts", "tsx", "vue", "py", "pyw", "sh", "bash", "zsh", "bat", "cmd", "ps1", "psm1",
+            "vbs", "vbe", "wsf", "hta", "php", "rb", "pl", "pm", "lua", "go", "rs", "c", "cc",
+            "cpp", "cs", "swift", "m", "html", "htm", "jsp", "aspx", "dex", "so", "dll", "exe",
+            "dylib", "jar", "apk", "aar",
+        ];
+        // Images, fonts, audio/video, source maps and compiled Android
+        // resources (`*.png.flat`): bulk that rules rarely judge.
+        const MEDIA: [&str; 21] = [
+            "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff", "ttf", "otf",
+            "woff", "woff2", "eot", "mp3", "mp4", "wav", "ogg", "webm", "map", "flat",
+        ];
+        if MANIFESTS.contains(&name) {
+            return Self::Manifest;
+        }
+        // Conventional entrypoints -- the file a manifest's `main` or install
+        // hook most often names, and so the usual home of an install-time
+        // payload.
+        if matches!(
+            name,
+            "index.js" | "main.js" | "install.js" | "setup.js" | "preinstall.js" | "postinstall.js"
+        ) {
+            return Self::Entrypoint;
+        }
+        match name.rsplit_once('.').map(|(_, ext)| ext) {
+            Some(ext) if CODE.contains(&ext) => Self::Code,
+            Some(ext) if MEDIA.contains(&ext) => Self::Media,
+            _ => Self::Other,
+        }
     }
-    2
 }
 
 /// Maximum members held in one window. Caps the per-window report transient

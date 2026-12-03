@@ -387,8 +387,15 @@ impl ArchiveAnalyzer {
             // persistent cache refuses (a gap another analysis of these bytes
             // would not have) is not shared in-process either: the waiter
             // may sit shallower, or run after the failure has passed.
+            // Nor is a member analyzed under one file type's rules (see
+            // `mapper::store`): the run holding them can still prove to need
+            // every rule and analyze again, and its members must then be
+            // evaluated again, not replayed from the subset. The standalone
+            // pipeline keeps nothing nested under a subset either.
             Ok(Some(report))
-                if self.is_cancelled() || crate::analysis_cache::evaluation_incomplete(report) =>
+                if self.is_cancelled()
+                    || self.engine.rules().is_subset()
+                    || crate::analysis_cache::evaluation_incomplete(report) =>
             {
                 flight.complete(None)
             }

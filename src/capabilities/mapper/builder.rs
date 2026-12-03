@@ -46,6 +46,46 @@ impl super::CapabilityMapper {
     /// Default slow rule warning threshold in milliseconds.
     pub const DEFAULT_SLOW_RULE_MS: u64 = 4000;
 
+    /// The `tests/fixtures/compiled_rules` rules loaded from compiled rules:
+    /// for `file_types` alone, as a one-file-type run loads them (with the
+    /// whole-set tables seeded), or every rule with `None`. Keyed under the
+    /// ambient traits revision, as a run on the installed rules is, so the
+    /// analysis cache serves what it stores. For tests of what a run keeps.
+    #[cfg(test)]
+    #[allow(clippy::expect_used)]
+    pub(crate) fn fixture_compiled(file_types: Option<&[crate::composite_rules::FileType]>) -> Self {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/compiled_rules");
+        let set = Self::compile(&root).expect("fixture compiles");
+        let tables = crate::capabilities::RuleTables::of(&Self::from_rule_set(set.clone(), &root))
+            .expect("tables")
+            .encode()
+            .expect("encode");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rules.compiled");
+        crate::compiled_rules::write(
+            &path,
+            &root,
+            &set,
+            "fixture",
+            None,
+            Some(&tables),
+            None,
+            crate::source_pack::LOCAL_LEVEL,
+        )
+        .expect("write");
+        let compiled = crate::compiled_rules::CompiledRules::open(&path).expect("open");
+        let mut mapper = match file_types {
+            Some(file_types) => {
+                Self::from_compiled_subset(&compiled, &root, file_types, std::sync::Arc::default())
+            }
+            None => Ok(Self::from_rule_set(set, &root)),
+        }
+        .expect("compiled rules load");
+        mapper.traits_revision = crate::cache::traits_revision_fingerprint();
+        mapper
+    }
+
     /// Create an empty capability mapper for testing
     #[must_use]
     pub(crate) fn empty() -> Self {

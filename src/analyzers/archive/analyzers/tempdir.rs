@@ -390,7 +390,10 @@ impl ArchiveAnalyzer {
         // Path breaks rank ties so the selection is reproducible; walkdir
         // order is filesystem order, which is not.
         non_class_files
-            .sort_by_cached_key(|e| (member_signal_rank(e.path()), e.path().to_path_buf()));
+            .sort_by_cached_key(|e| {
+                let inside = e.path().strip_prefix(temp_dir).unwrap_or(e.path());
+                (member_signal_rank(inside), e.path().to_path_buf())
+            });
         non_class_files.truncate(JAR_RESOURCE_SAMPLE);
 
         let member_count = non_class_files.len();

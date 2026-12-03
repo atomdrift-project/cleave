@@ -4118,3 +4118,111 @@ fn directoryless_zip_with_damaged_member_keeps_its_neighbours() {
         "{paths:?}"
     );
 }
+
+/// A member analyzed under one file type's rules (the speculative subset a
+/// one-file run starts on) is not kept: the run that holds the subset may
+/// prove to need every rule and analyze again, and its members must then be
+/// evaluated again rather than served from what the subset produced. A PAR
+/// executable's Perl script, analyzed under ELF's rules only, was cached
+/// without any Perl rule and replayed into the full-rule rerun.
+#[test]
+fn a_member_analyzed_under_a_rule_subset_is_not_cached() {
+    let nonce = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let script = format!(
+        "#!/usr/bin/perl\nuse strict;\nmy $id = \"{nonce}\";\nprint \"$id\\n\";\nsub run {{ return 1; }}\nrun();\n"
+    );
+    let sha = crate::analyzers::utils::calculate_sha256(script.as_bytes());
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("bundle.zip");
+    {
+        let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        writer
+            .start_file("script/run.pl", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(script.as_bytes()).unwrap();
+        writer.finish().unwrap();
+    }
+    let cached = |analyzer: &ArchiveAnalyzer| {
+        crate::analysis_cache::file_analysis_cache_lookup(
+            &sha,
+            FileType::Perl.label(),
+            analyzer.options_or_default().as_ref(),
+            analyzer.engine.settings(),
+            "script/run.pl",
+            None,
+        )
+        .is_some()
+    };
+
+    let subset = CapabilityMapper::fixture_compiled(Some(&[crate::composite_rules::FileType::Elf]));
+    assert!(subset.is_subset());
+    let speculative = ArchiveAnalyzer::new().with_capability_mapper(subset);
+    let report = speculative.analyze(&zip_path).unwrap();
+    assert!(
+        report.files.iter().any(|f| f.path.ends_with("script/run.pl")),
+        "the member is analyzed"
+    );
+    assert!(
+        !cached(&speculative),
+        "a member analyzed under a rule subset was cached"
+    );
+
+    // Under every rule the same member is kept, so the check above is not
+    // vacuous.
+    let full = ArchiveAnalyzer::new().with_capability_mapper(CapabilityMapper::fixture_compiled(None));
+    full.analyze(&zip_path).unwrap();
+    assert!(cached(&full), "a member analyzed under every rule is cached");
+}
+
+/// A zip routed to the Java path (it carries bytecode) samples its non-class
+/// members under a cap. A source tree that vendors `node_modules` has more
+/// dependency manifests than the cap, and ranking every `package.json` first
+/// spent the whole sample on them: an Android bot's own `src/main/java`
+/// sources were never analyzed. The project's own code must survive the cap.
+#[test]
+fn java_zip_sample_keeps_own_sources_over_vendored_manifests() {
+    use zip::unstable::write::FileOptionsExt;
+    let temp_dir = tempfile::tempdir().unwrap();
+    let zip_path = temp_dir.path().join("project.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+    // Encrypted, as malware-corpus zips are: an encrypted zip is extracted to
+    // disk and sampled there rather than streamed from memory.
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .with_deprecated_encryption(b"infected")
+        .unwrap();
+    zip.start_file("app/build/classes/Main.class", options)
+        .unwrap();
+    zip.write_all(b"\xca\xfe\xba\xbe\x00\x00\x00\x34").unwrap();
+    for i in 0..1_100 {
+        zip.start_file(format!("panel/node_modules/dep{i:04}/package.json"), options)
+            .unwrap();
+        zip.write_all(format!(r#"{{"name":"dep{i}","version":"1.0.0"}}"#).as_bytes())
+            .unwrap();
+    }
+    zip.start_file("app/src/main/java/com/example/bot/Bot.java", options)
+        .unwrap();
+    zip.write_all(b"package com.example.bot;\npublic class Bot { void run() {} }\n")
+        .unwrap();
+    zip.finish().unwrap();
+
+    let report = ArchiveAnalyzer::new()
+        .with_capability_mapper(CapabilityMapper::empty())
+        .with_zip_passwords(vec!["infected".to_string()])
+        .analyze(&zip_path)
+        .expect("analysis succeeds");
+    assert!(
+        report
+            .files
+            .iter()
+            .any(|f| f.path.ends_with("app/src/main/java/com/example/bot/Bot.java")),
+        "the project's own source was sampled out; {} members analyzed",
+        report.files.len()
+    );
+}

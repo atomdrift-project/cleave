@@ -235,25 +235,29 @@ pub(super) fn graft_reference_outcome_container(
     });
     container.findings = parent.findings.clone();
     container.filefacts_metrics = parent.filefacts_metrics.clone();
-    let mut nested = Vec::new();
-    let mut members = Vec::new();
     let mut origins = rustc_hash::FxHashMap::default();
     let bit = crate::composite_rules::FileType::from_str(&parent.file_type).type_bit();
-    for finding in &parent.findings {
+    // After finalize, a finding copied up from a child names it in `src`;
+    // only the parent's own findings carry the parent's type.
+    for finding in parent.findings.iter().filter(|f| f.src.is_none()) {
         *origins.entry(finding.id.to_string()).or_default() |= bit;
     }
-    for member in report.files.iter().filter(|f| {
-        f.path
-            .rsplit_once("!!")
-            .is_some_and(|(p, _)| p == parent.path)
-    }) {
-        let bit = crate::composite_rules::FileType::from_str(&member.file_type).type_bit();
-        for finding in &member.findings {
-            *origins.entry(finding.id.to_string()).or_default() |= bit;
-            nested.push(finding);
-        }
-        members.push(member);
-    }
+    let members: Vec<_> = report
+        .files
+        .iter()
+        .filter(|f| {
+            f.path
+                .rsplit_once("!!")
+                .is_some_and(|(p, _)| p == parent.path)
+        })
+        .collect();
+    crate::types::core::stamp_child_origins(
+        &container.target,
+        &report.files,
+        members.iter().copied(),
+        &mut origins,
+    );
+    let nested: Vec<_> = members.iter().flat_map(|member| &member.findings).collect();
     // Grafting runs after analysis, when the member's bytes are gone; rules
     // that read container bytes see none here, as they would in a report.
     let fresh = mapper.evaluate_container_composites_with_members(

@@ -13,6 +13,8 @@ use super::traits_findings::{ContextLine, Finding, StructuralFeature, Suppressio
 use crate::analyzers::FileType;
 
 mod archive_kv;
+mod child_origins;
+pub(crate) use child_origins::stamp_child_origins;
 
 mod finalize;
 
@@ -315,6 +317,16 @@ pub struct AnalysisReport {
     /// serialized.
     #[serde(skip)]
     pub(crate) parent_type: Option<crate::composite_rules::FileType>,
+    /// Where each finding id came from, as a type mask, for a container whose
+    /// analyzer pooled its members' findings into [`Self::findings`]. The
+    /// analyzer stamps it where the members are in hand: member findings carry
+    /// their member's type bit, and only the container's own findings carry
+    /// its bit. The shared container pass reuses it rather than stamping every
+    /// pooled copy with the container's type, which made `for: [jar]` admit a
+    /// leg found only in a `.class` member. Transient: never serialized.
+    #[serde(skip)]
+    pub(crate) child_origins:
+        Option<rustc_hash::FxHashMap<String, crate::composite_rules::TypeMask>>,
     /// For a leaf decoded out of its parent, the chain it was decoded
     /// through (`["base64", "zlib"]`): rules read it as `file.encoding`
     /// (`base64+zlib`), and its file entry keeps it. Transient: never
@@ -484,6 +496,7 @@ impl AnalysisReport {
             cached_member_kv: None,
             engine: None,
             parent_type: None,
+            child_origins: None,
             encoding: None,
             member: false,
             filefacts_metrics: None,
@@ -742,6 +755,7 @@ impl AnalysisReport {
             cached_member_kv: _,
             engine: _,
             parent_type: _,
+            child_origins: _,
             encoding: _,
             member: _,
             filefacts_metric_spans: _,
@@ -854,6 +868,7 @@ impl AnalysisReport {
             cached_member_kv,
             engine: _,
             parent_type: _,
+            child_origins: _,
             encoding,
             member: _,
             files: nested_files,

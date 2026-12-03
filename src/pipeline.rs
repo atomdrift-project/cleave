@@ -536,26 +536,44 @@ pub(crate) fn process_encoded_payloads(
     evaluate_child_composites(report, source, engine);
 }
 
+/// The type bits each finding id of `report` may satisfy a container
+/// composite's `for:` with, for the shared container pass. `test-rules`
+/// traces a container with this same map, so it cannot disagree with a scan
+/// about what a member contributes.
+///
+/// An analyzer that pooled its members' findings into `report.findings`
+/// (archives) stamped their origins where the members were in hand, in
+/// [`AnalysisReport::child_origins`]; stamping every pooled copy with the
+/// parent's type let a rule `for: [jar]` count a leg found only in a
+/// `.class` member. A finding no child produced and the analyzer did not
+/// stamp is the parent's own. A finding of an anonymous leaf (an ELF's
+/// embedded script) also counts as its host's type, so the parent's own copy
+/// of it keeps the parent's bit through the leaf.
+pub(crate) fn container_origins(
+    report: &AnalysisReport,
+) -> rustc_hash::FxHashMap<String, crate::composite_rules::TypeMask> {
+    let root_bit = crate::composite_rules::FileType::from_str(&report.target.file_type).type_bit();
+    let mut origins = report.child_origins.clone().unwrap_or_default();
+    types::core::stamp_child_origins(&report.target, &report.files, &report.files, &mut origins);
+    for finding in &report.findings {
+        origins.entry(finding.id.to_string()).or_insert(root_bit);
+    }
+    origins
+}
+
 /// Shared container pass: format analyzers supply children, never their own
 /// pooling policy. Run before low-tier filtering, with the parent's real bytes.
 fn evaluate_child_composites(report: &mut AnalysisReport, source: &[u8], engine: &Engine) {
     if report.files.is_empty() {
         return;
     }
-    let mut origins = rustc_hash::FxHashMap::default();
-    let root_bit = crate::composite_rules::FileType::from_str(&report.target.file_type).type_bit();
-    for finding in &report.findings {
-        *origins.entry(finding.id.to_string()).or_default() |= root_bit;
-    }
-    let mut nested = Vec::new();
+    let origins = container_origins(report);
+    let nested: Vec<_> = report
+        .files
+        .iter()
+        .flat_map(|child| &child.findings)
+        .collect();
     let members: Vec<_> = report.files.iter().collect();
-    for child in &report.files {
-        let bit = crate::composite_rules::FileType::from_str(&child.file_type).type_bit();
-        for finding in &child.findings {
-            *origins.entry(finding.id.to_string()).or_default() |= bit;
-            nested.push(finding);
-        }
-    }
     let findings = engine.rules().evaluate_container_composites_with_members(
         report,
         source,

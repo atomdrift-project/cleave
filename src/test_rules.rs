@@ -85,12 +85,48 @@ pub(crate) struct RuleDebugResult {
     /// of which can change or remove the finding — and a bare "MATCHED" with no
     /// trace of that is the most misleading output this command can produce.
     pub emission_notes: Vec<String>,
-    /// Nested leaves (decoded payloads, embedded files) where a production
-    /// analysis of the target emitted this rule, with the criticality it
-    /// got there. Filled only for a rule the top-level trace reports NOT
-    /// MATCHED: a scan analyzes each decoded layer as its own leaf, and the
-    /// trace above covers the top-level file alone.
-    pub leaf_matches: Vec<String>,
+    /// What a production analysis of the target emitted for this rule. The
+    /// verdict comes from here, never from the trace: the trace re-evaluates
+    /// one rule against one file and explains a result, but only the scan's
+    /// own passes decide it. `None` when the production analysis failed.
+    pub production: Option<Production>,
+}
+
+/// What a production analysis emitted for one rule.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Production {
+    /// The top-level file emitted it. For an archive this includes a
+    /// member's finding pooled into the archive's.
+    pub root: bool,
+    /// Nested files (archive members, decoded leaves) that emitted it, each
+    /// with the criticality it got there.
+    pub leaves: Vec<String>,
+}
+
+/// The verdict test-rules prints for a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The scan emits it for the top-level file.
+    Matched,
+    /// The scan emits it only for nested files.
+    MatchedInLeaf,
+    NotMatched,
+}
+
+impl RuleDebugResult {
+    /// The scan's verdict for this rule. Only when the production analysis
+    /// failed does it fall back to the trace, and the output says so.
+    pub(crate) fn verdict(&self) -> Verdict {
+        let (root, in_leaf) = match &self.production {
+            Some(p) => (p.root, !p.leaves.is_empty()),
+            None => (self.matched, false),
+        };
+        match (root, in_leaf) {
+            (_, true) => Verdict::MatchedInLeaf,
+            (true, false) => Verdict::Matched,
+            (false, false) => Verdict::NotMatched,
+        }
+    }
 }
 
 /// Mirror of `CapabilityMapper::is_low_value_any_rule` for a single rule: a
@@ -137,57 +173,6 @@ pub(crate) struct RuleDebugger<'a> {
     /// `for:` mask of the composite whose legs are being traced, so a leg the
     /// origin filter drops is shown as ✗ rather than "found in findings".
     leg_for_mask: std::cell::Cell<TypeMask>,
-}
-
-/// Origin masks for a container report, mirroring
-/// `analyzers::archive` (member findings carry their member's type bit;
-/// anything no member produced belongs to the container itself).
-///
-/// Without this, test-rules evaluated container composites with every origin
-/// allowed and reported MATCHED for correlators whose legs a real scan drops
-/// because the leg's member type is missing from the rule's `for:`.
-///
-/// What the container node finds itself -- its own atomic pass over its
-/// bytes, and the path traits run over its entry list -- carries the
-/// container's bit even when a member found the same id, as it does in the
-/// scan. Both are recomputed here rather than read off `report.findings`,
-/// where they sit beside the members' rolled-up findings. Leaving the bit off
-/// reported such a leg as dropped by the origin filter when it was not.
-fn container_finding_origins(
-    report: &AnalysisReport,
-    mapper: &CapabilityMapper,
-    container_data: &[u8],
-) -> Option<rustc_hash::FxHashMap<String, TypeMask>> {
-    if report.files.is_empty() {
-        return None;
-    }
-    let mut origins: rustc_hash::FxHashMap<String, TypeMask> = rustc_hash::FxHashMap::default();
-    for member in &report.files {
-        let bit = RuleFileType::from_str(&member.file_type).type_bit();
-        for finding in &member.findings {
-            *origins.entry(finding.id.to_string()).or_default() |= bit;
-        }
-    }
-    let container_bit = RuleFileType::from_str(&report.target.file_type).type_bit();
-    for finding in &report.findings {
-        origins
-            .entry(finding.id.to_string())
-            .or_insert(container_bit);
-    }
-    for finding in mapper.evaluate_traits_with_ast(report, container_data, None, None) {
-        *origins.entry(finding.id.to_string()).or_default() |= container_bit;
-    }
-    let entry_names: Vec<String> = report
-        .archive_contents
-        .iter()
-        .map(|entry| entry.path.clone())
-        .collect();
-    if !entry_names.is_empty() {
-        for finding in mapper.evaluate_basename_traits_for_entries(&entry_names) {
-            *origins.entry(finding.id.to_string()).or_default() |= container_bit;
-        }
-    }
-    Some(origins)
 }
 
 impl<'a> RuleDebugger<'a> {
@@ -250,7 +235,8 @@ impl<'a> RuleDebugger<'a> {
             section_map,
             inline_yara_results,
             parsed,
-            finding_origins: container_finding_origins(report, mapper, binary_data),
+            finding_origins: (!report.files.is_empty())
+                .then(|| crate::pipeline::container_origins(report)),
             leg_for_mask: std::cell::Cell::new(TypeMask::ALL),
         }
     }
@@ -524,7 +510,7 @@ impl<'a> RuleDebugger<'a> {
                 precision_details: precision_detail_lines(None, Some(trait_def)),
                 low_value_any: false,
                 emission_notes: Vec::new(),
-                leaf_matches: Vec::new(),
+                production: None,
             };
         }
 
@@ -558,7 +544,7 @@ impl<'a> RuleDebugger<'a> {
             precision_details: precision_detail_lines(None, Some(trait_def)),
             low_value_any: false,
             emission_notes: Vec::new(),
-            leaf_matches: Vec::new(),
+            production: None,
         }
     }
 
@@ -607,7 +593,7 @@ impl<'a> RuleDebugger<'a> {
                 precision_details: precision_detail_lines(Some(composite), None),
                 low_value_any: composite_is_low_value_any(composite),
                 emission_notes: Vec::new(),
-                leaf_matches: Vec::new(),
+                production: None,
             };
         }
 
@@ -734,7 +720,7 @@ impl<'a> RuleDebugger<'a> {
             precision_details: precision_detail_lines(Some(composite), None),
             low_value_any: composite_is_low_value_any(composite),
             emission_notes: Vec::new(),
-            leaf_matches: Vec::new(),
+            production: None,
         }
     }
 
@@ -1745,6 +1731,23 @@ fn precision_detail_lines(
     details
 }
 
+/// How the top-level trace disagrees with what the scan emitted, if it
+/// does. The trace follows the top-level file alone, so a rule a nested file
+/// emits needs no note beyond the files listed.
+fn trace_divergence(trace_matched: bool, production: &Production) -> Option<&'static str> {
+    match (trace_matched, production.root, production.leaves.is_empty()) {
+        (true, false, _) => {
+            Some("conditions match the top-level file, but the scan does not emit it there")
+        }
+        (false, true, true) => Some(
+            "conditions below do not match, but the scan emits it: the trace is \
+             incomplete here, report it as a test-rules bug",
+        ),
+        (false, _, false) => Some("conditions below trace the top-level file only"),
+        _ => None,
+    }
+}
+
 /// Format the debug results for terminal output
 pub(crate) fn format_debug_output(results: &[RuleDebugResult]) -> String {
     let mut output = String::new();
@@ -1752,22 +1755,18 @@ pub(crate) fn format_debug_output(results: &[RuleDebugResult]) -> String {
     let mut not_matched_count = 0;
 
     for result in results {
-        // A rule that fires only on a nested leaf is a match: the scan
-        // reports it, even though the top-level trace below does not.
-        let matched_in_leaf = !result.matched && !result.leaf_matches.is_empty();
-        if result.matched || matched_in_leaf {
-            matched_count += 1;
-        } else {
+        let verdict = result.verdict();
+        if verdict == Verdict::NotMatched {
             not_matched_count += 1;
+        } else {
+            matched_count += 1;
         }
 
         // Rule header
-        let status = if result.matched {
-            "MATCHED".green().bold()
-        } else if matched_in_leaf {
-            "MATCHED IN LEAF".green().bold()
-        } else {
-            "NOT MATCHED".red().bold()
+        let status = match verdict {
+            Verdict::Matched => "MATCHED".green().bold(),
+            Verdict::MatchedInLeaf => "MATCHED IN LEAF".green().bold(),
+            Verdict::NotMatched => "NOT MATCHED".red().bold(),
         };
 
         output.push_str(&format!(
@@ -1797,14 +1796,19 @@ pub(crate) fn format_debug_output(results: &[RuleDebugResult]) -> String {
             output.push_str(&format!("  {} {}\n", "Emission:".yellow().bold(), note));
         }
 
-        for leaf in &result.leaf_matches {
-            output.push_str(&format!("  {} {}\n", "Fires in leaf:".green().bold(), leaf));
-        }
-        if matched_in_leaf {
-            output.push_str(&format!(
-                "  {} conditions below trace the top-level file only\n",
-                "Note:".yellow().bold()
-            ));
+        match &result.production {
+            Some(production) => {
+                for leaf in &production.leaves {
+                    output.push_str(&format!("  {} {}\n", "Fires in:".green().bold(), leaf));
+                }
+                if let Some(note) = trace_divergence(result.matched, production) {
+                    output.push_str(&format!("  {} {}\n", "Trace:".yellow().bold(), note));
+                }
+            }
+            None => output.push_str(&format!(
+                "  {} production analysis failed; verdict is the trace's\n",
+                "Warning:".yellow().bold()
+            )),
         }
 
         if let Some(precision) = result.precision {

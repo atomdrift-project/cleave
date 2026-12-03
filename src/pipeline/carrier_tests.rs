@@ -322,12 +322,16 @@ composite_rules:
                     2,
                     "{kind} {delimiter}"
                 );
-                assert!(
-                    !root
-                        .findings
+                // A named (`!!`) member counts as its own type only; an
+                // anonymous (`##`) leaf also counts as the file it came out
+                // of, so `unknown` children satisfy `for: [python]` only as
+                // anonymous leaves of a Python file.
+                assert_eq!(
+                    root.findings
                         .iter()
                         .any(|f| f.id == "test/carrier::python-only"),
-                    "child origin restriction lost: {kind} {delimiter}"
+                    delimiter == "##" && kind == "python",
+                    "child origin restriction: {kind} {delimiter} nested={nested}"
                 );
                 for child in report
                     .files
@@ -340,4 +344,74 @@ composite_rules:
             }
         }
     }
+}
+
+/// A scan counts a named archive member's finding only toward a composite
+/// whose `for:` lists the member's type. The archive analyzer pools member
+/// findings into the archive's own, and the shared container pass once
+/// stamped those pooled copies with the archive's type, so `for: [zip]`
+/// fired on legs found only in a `.py` member.
+#[test]
+fn named_member_legs_need_the_member_type_in_for() {
+    use std::io::Write as _;
+    let dir = TempDir::new().unwrap();
+    let rules = dir.path().join("rules.yaml");
+    fs::write(
+        &rules,
+        r#"
+defaults:
+  platforms: [unix, windows]
+  crit: notable
+  conf: 1.0
+traits:
+  - id: test/member::left
+    desc: Left behavior
+    for: [python]
+    if: {type: raw, substr: leftmarker}
+  - id: test/member::right
+    desc: Right behavior
+    for: [python]
+    if: {type: raw, substr: rightmarker}
+composite_rules:
+  - id: test/member::zip-only
+    desc: Names only the archive
+    for: [zip]
+    scope: archive
+    all: [{id: test/member::left}, {id: test/member::right}]
+  - id: test/member::zip-python
+    desc: Names the member type too
+    for: [zip, python]
+    scope: archive
+    all: [{id: test/member::left}, {id: test/member::right}]
+"#,
+    )
+    .unwrap();
+    let path = dir.path().join("pkg.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    zip.start_file("pkg/run.py", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"leftmarker = 1\nrightmarker = 2\n").unwrap();
+    zip.finish().unwrap();
+
+    let mapper =
+        std::sync::Arc::new(crate::capabilities::CapabilityMapper::from_yaml(&rules).unwrap());
+    let engine = crate::Engine::from_rules(mapper);
+    let report = super::analyze_file_with_engine(
+        &path,
+        &crate::AnalysisOptions::default(),
+        &engine,
+        None,
+        None,
+    )
+    .unwrap();
+    let fired = |id: &str| report.findings.iter().any(|f| f.id == id);
+    assert!(
+        fired("test/member::left"),
+        "member legs pooled into the zip"
+    );
+    assert!(
+        !fired("test/member::zip-only"),
+        "a .py leg counted for for: [zip]"
+    );
+    assert!(fired("test/member::zip-python"));
 }

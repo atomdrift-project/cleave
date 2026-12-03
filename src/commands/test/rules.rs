@@ -175,47 +175,105 @@ pub fn run(
         }
     }
 
-    // A real scan analyzes each decoded payload of a file (a string table, a
-    // base64 blob, an overlay) as its own leaf, and a rule can fire only
-    // there. The trace above covers the top-level file alone, so a rule it
-    // reports NOT MATCHED is checked against a production analysis of the
-    // target. Archives already go through the archive pipeline above.
-    let unmatched = results
-        .iter()
-        .any(|r| !r.matched && r.skipped_reason.is_none());
-    if unmatched && !file_type.is_archive() {
-        let options = crate::AnalysisOptions {
-            platforms,
-            ..Default::default()
-        };
-        match crate::pipeline::analyze_file_with_engine(path, &options, &engine, None, None) {
-            Ok(full) => {
-                for result in results.iter_mut().filter(|r| !r.matched) {
-                    result.leaf_matches = leaf_matches(&full, &result.rule_id);
-                }
+    // The verdict is what a production analysis of the target emits; the
+    // trace above only explains it. A scan analyzes each decoded payload
+    // (a string table, a base64 blob, an overlay) and each archive member as
+    // its own file, and runs container passes the trace re-creates from the
+    // same code, but only the scan decides. Deriving the verdict from the
+    // scan is what keeps test-rules from ever disagreeing with it.
+    let options = crate::AnalysisOptions {
+        platforms,
+        ..Default::default()
+    };
+    match crate::pipeline::analyze_file_with_engine(path, &options, &engine, None, None) {
+        Ok(full) => {
+            for result in &mut results {
+                result.production = Some(production(&full, &result.rule_id));
             }
-            Err(error) => eprintln!("Warning: production cross-check failed: {error:#}"),
         }
+        Err(error) => eprintln!("Warning: production analysis failed: {error:#}"),
     }
 
     // Format and return output
     Ok(test_rules::format_debug_output(&results))
 }
 
-/// The nested leaves of `report` where `rule_id` was emitted, each with the
-/// criticality it got there.
-fn leaf_matches(report: &crate::types::AnalysisReport, rule_id: &str) -> Vec<String> {
-    report
-        .files
-        .iter()
-        .filter(|file| file.path != report.target.path)
-        .filter_map(|file| {
-            let finding = file.findings.iter().find(|f| f.id.as_str() == rule_id)?;
-            Some(format!(
-                "{} ({})",
-                file.path,
-                format!("{:?}", finding.crit).to_lowercase()
-            ))
-        })
-        .collect()
+/// What `report`, a production analysis, emitted for `rule_id`: whether the
+/// top-level file did, and each nested file that did, with the criticality it
+/// got there.
+fn production(report: &crate::types::AnalysisReport, rule_id: &str) -> test_rules::Production {
+    test_rules::Production {
+        root: report.findings.iter().any(|f| f.id.as_str() == rule_id),
+        leaves: report
+            .files
+            .iter()
+            .filter(|file| file.path != report.target.path)
+            .filter_map(|file| {
+                let finding = file.findings.iter().find(|f| f.id.as_str() == rule_id)?;
+                Some(format!(
+                    "{} ({})",
+                    file.path,
+                    format!("{:?}", finding.crit).to_lowercase()
+                ))
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::production;
+    use crate::types::{AnalysisReport, Criticality, FileAnalysis, Finding, TargetInfo};
+
+    fn finding(id: &str, crit: Criticality) -> Finding {
+        Finding {
+            id: id.to_string().into(),
+            crit,
+            ..Default::default()
+        }
+    }
+
+    /// Only nested files that emitted the rule are listed, with their
+    /// criticality; the root's own record is not a leaf, and a rule only a
+    /// leaf emits is not the root's.
+    #[test]
+    fn production_lists_only_emitting_leaves() {
+        let mut report = AnalysisReport::new(TargetInfo {
+            path: "a.js".into(),
+            file_type: "javascript".into(),
+            size_bytes: 1,
+            sha256: String::new(),
+            architectures: None,
+        });
+        let rule = "fixture/leaf::rule";
+        report.files = vec![
+            FileAnalysis {
+                path: "a.js".into(),
+                findings: vec![finding(rule, Criticality::Hostile)],
+                ..Default::default()
+            },
+            FileAnalysis {
+                path: "a.js##js-constant-string-table@0x0".into(),
+                findings: vec![finding(rule, Criticality::Hostile)],
+                ..Default::default()
+            },
+            FileAnalysis {
+                path: "a.js##base64@0x40".into(),
+                findings: vec![finding("fixture/leaf::other", Criticality::Notable)],
+                ..Default::default()
+            },
+        ];
+        let found = production(&report, rule);
+        assert!(!found.root);
+        assert_eq!(
+            found.leaves,
+            vec!["a.js##js-constant-string-table@0x0 (hostile)".to_string()]
+        );
+        report.findings.push(finding(rule, Criticality::Hostile));
+        assert!(production(&report, rule).root);
+        assert_eq!(
+            production(&report, "fixture/leaf::absent"),
+            Default::default()
+        );
+    }
 }

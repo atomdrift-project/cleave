@@ -639,6 +639,14 @@ composite_rules:
         findings: vec![a],
         ..Default::default()
     }];
+    // As the archive analyzer stamps it: the member's own type, and the
+    // container's for its path pass over the entry list.
+    let bit = |t: &str| crate::composite_rules::FileType::from_str(t).type_bit();
+    report.child_origins = Some(
+        [("fixture/origin::leg-a".to_string(), bit("xml") | bit("zip"))]
+            .into_iter()
+            .collect(),
+    );
 
     let debugger = RuleDebugger::new(&mapper, &report, b"", vec![Platform::All], None);
     let rule = debugger
@@ -824,4 +832,168 @@ fn test_debug_trait_reference_prefix_match_mirrors_eval() {
         "Should mention 2 findings matched, got: {}",
         detail_text
     );
+}
+
+/// Named members are strict and anonymous leaves lenient, in the trace as in
+/// the scan (both stamp through `pipeline::container_origins`): a `.py` inside
+/// a zip satisfies `for: [zip, python]` but not `for: [zip]`, and a Python
+/// script carved out of an ELF counts as both `python` and `elf`, so it
+/// satisfies `for: [elf]` (a `for: [python]` rule fires on the leaf itself).
+#[test]
+fn member_origins_strict_leaf_origins_lenient() {
+    let yaml = r#"
+defaults:
+  crit: notable
+  conf: 0.9
+
+traits:
+  - id: "fixture/scope::py-leg"
+    desc: "python leg"
+    for: [python]
+    if:
+      type: text
+      exact: "PYPY"
+  - id: "fixture/scope::host-leg"
+    desc: "host leg"
+    for: [zip, elf]
+    if:
+      type: text
+      exact: "HOST"
+
+composite_rules:
+  - id: "fixture/scope::zip-only"
+    desc: "names only the zip"
+    for: [zip]
+    scope: archive
+    all:
+      - id: "fixture/scope::py-leg"
+      - id: "fixture/scope::host-leg"
+  - id: "fixture/scope::zip-python"
+    desc: "names the member type too"
+    for: [zip, python]
+    scope: archive
+    all:
+      - id: "fixture/scope::py-leg"
+      - id: "fixture/scope::host-leg"
+"#;
+    let (_dir, path) = create_test_yaml(yaml);
+    let mapper = CapabilityMapper::from_yaml(&path).unwrap();
+    let py = create_test_finding("fixture/scope::py-leg");
+    let host = create_test_finding("fixture/scope::host-leg");
+    let child = |path: &str| crate::types::FileAnalysis {
+        path: path.into(),
+        file_type: "python".into(),
+        findings: vec![py.clone()],
+        ..Default::default()
+    };
+
+    // The zip's own finding plus its member's pooled copy, as the archive
+    // analyzer leaves them.
+    let mut zip = create_test_report_with_findings(vec![host.clone(), py.clone()]);
+    zip.target.path = "pkg.zip".into();
+    zip.target.file_type = "zip".into();
+    zip.files = vec![child("pkg.zip!!run.py")];
+    let debugger = RuleDebugger::new(&mapper, &zip, b"", vec![Platform::All], None);
+    assert!(
+        !debugger
+            .debug_rule("fixture/scope::zip-only")
+            .unwrap()
+            .matched
+    );
+    assert!(
+        debugger
+            .debug_rule("fixture/scope::zip-python")
+            .unwrap()
+            .matched
+    );
+
+    // A leaf exists only in the scan, which decides the verdict; the trace
+    // never sees one. The scan's shared pass stamps it from this map.
+    let mut elf = create_test_report_with_findings(vec![host]);
+    elf.target.path = "tool.elf".into();
+    elf.target.file_type = "elf".into();
+    elf.files = vec![child("tool.elf##python@0x40")];
+    let origins = crate::pipeline::container_origins(&elf);
+    let bit = |t: &str| crate::composite_rules::FileType::from_str(t).type_bit();
+    assert_eq!(origins["fixture/scope::py-leg"], bit("python") | bit("elf"));
+    assert_eq!(origins["fixture/scope::host-leg"], bit("elf"));
+}
+
+/// The verdict is the scan's, whatever the trace says: a rule the top-level
+/// trace does not see but a scan emitted on a decoded layer is MATCHED IN LEAF
+/// (obfuscated JavaScript fires its launcher rules only on its decoded
+/// `##js-constant-string-table` leaf), and a trace match the scan does not
+/// emit is NOT MATCHED. Each disagreement is printed, never hidden.
+#[test]
+fn verdict_comes_from_production_not_the_trace() {
+    let yaml = r#"
+defaults:
+  for: [javascript]
+  crit: hostile
+  conf: 0.9
+
+traits:
+  - id: "fixture/leaf::decoded-marker"
+    desc: "decoded marker"
+    if:
+      type: text
+      substr: decoded-only-marker
+"#;
+    let (_dir, path) = create_test_yaml(yaml);
+    let mapper = CapabilityMapper::from_yaml(&path).unwrap();
+    let mut report = create_test_report_with_findings(vec![]);
+    report.target.file_type = "javascript".into();
+    let render = |bytes: &[u8], production: Option<Production>| {
+        let debugger = RuleDebugger::new(&mapper, &report, bytes, vec![Platform::All], None);
+        let mut rule = debugger.debug_rule("fixture/leaf::decoded-marker").unwrap();
+        rule.production = production;
+        (
+            rule.verdict(),
+            format_debug_output(std::slice::from_ref(&rule)),
+        )
+    };
+    let leaf = "/test/file.php##js-constant-string-table@0x0 (hostile)".to_string();
+
+    let (verdict, text) = render(b"plain", Some(Production::default()));
+    assert_eq!(verdict, Verdict::NotMatched);
+    assert!(text.contains("0 matched, 1 not matched"), "{text}");
+    assert!(!text.contains("Trace:"), "{text}");
+
+    let (verdict, text) = render(
+        b"plain",
+        Some(Production {
+            root: true,
+            leaves: vec![leaf.clone()],
+        }),
+    );
+    assert_eq!(verdict, Verdict::MatchedInLeaf);
+    assert!(text.contains("MATCHED IN LEAF"), "{text}");
+    assert!(
+        text.contains("##js-constant-string-table@0x0 (hostile)"),
+        "{text}"
+    );
+    assert!(text.contains("trace the top-level file only"), "{text}");
+    assert!(text.contains("1 matched, 0 not matched"), "{text}");
+
+    let (verdict, text) = render(b"decoded-only-marker", Some(Production::default()));
+    assert_eq!(
+        verdict,
+        Verdict::NotMatched,
+        "a trace match alone is no verdict"
+    );
+    assert!(text.contains("the scan does not emit it there"), "{text}");
+
+    let (verdict, text) = render(
+        b"plain",
+        Some(Production {
+            root: true,
+            leaves: vec![],
+        }),
+    );
+    assert_eq!(verdict, Verdict::Matched);
+    assert!(text.contains("report it as a test-rules bug"), "{text}");
+
+    let (verdict, text) = render(b"decoded-only-marker", None);
+    assert_eq!(verdict, Verdict::Matched);
+    assert!(text.contains("production analysis failed"), "{text}");
 }

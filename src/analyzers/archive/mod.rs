@@ -1206,12 +1206,12 @@ impl ArchiveAnalyzer {
             crate::composite_rules::FileType::from_str(&report.target.file_type).type_bit();
         let mut finding_origins: rustc_hash::FxHashMap<String, crate::composite_rules::TypeMask> =
             rustc_hash::FxHashMap::default();
-        for member in &report.files {
-            let bit = crate::composite_rules::FileType::from_str(&member.file_type).type_bit();
-            for finding in &member.findings {
-                *finding_origins.entry(finding.id.to_string()).or_default() |= bit;
-            }
-        }
+        crate::types::core::stamp_child_origins(
+            &report.target,
+            &report.files,
+            &report.files,
+            &mut finding_origins,
+        );
         // The container's own atomics, and the basename traits derived from its
         // entry list, are findings *of the container node* -- they belong to
         // its own type, not to any member.
@@ -1271,6 +1271,15 @@ impl ArchiveAnalyzer {
             &report.target.file_type,
             Some(&finding_origins),
         );
+        // Hand the stamped origins to the shared container pass
+        // (`pipeline::evaluate_child_composites`), which runs after this
+        // analyzer: it cannot tell a pooled member copy in `report.findings`
+        // from the archive's own finding. The composites that just fired are
+        // the archive's own.
+        for finding in &container_findings {
+            *finding_origins.entry(finding.id.to_string()).or_default() |= container_bit;
+        }
+        report.child_origins = Some(finding_origins);
         let container_suppression_targets: rustc_hash::FxHashSet<String> = archive_atomic_findings
             .iter()
             .chain(container_findings.iter())

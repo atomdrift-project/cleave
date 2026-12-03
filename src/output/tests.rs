@@ -1061,6 +1061,7 @@ fn create_test_report(findings: Vec<Finding>, yara_matches: Vec<YaraMatch>) -> A
         cached_member_kv: None,
         engine: None,
         parent_type: None,
+        child_origins: None,
         encoding: None,
         member: false,
         filefacts_metrics: None,

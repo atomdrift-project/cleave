@@ -849,10 +849,12 @@ const ALLOWED_EXECUTION: &[&str] = &[
     "exploit",     // Exploitation for client execution             E1203
     "file-exec",   // Execution of a file through a command, process, or installer
     "interpreter", // Script/code interpreters                      E1059
+    "interpreter-stdin", // Source supplied through interpreter stdin
     "lnk",         // LNK-based execution                           E1204
     "lolbin",      // Living-off-the-land binaries                  T1218
     "lure",        // User execution via social engineering          E1204
     "payload",     // Admitted payload chains by activation sink; migrating from c2/dropper
+    "script-eval", // Dynamic evaluation of script source
     "staging",     // Admitted executable-payload preparation without activation
     "trigger",     // Document exploitation triggers                 E1203
     "wmi",         // WMI execution                                  E1569

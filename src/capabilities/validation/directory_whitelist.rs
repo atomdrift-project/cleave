@@ -794,6 +794,7 @@ const ALLOWED_C2: &[&str] = &[
     "remote-command", // Command dispatch                              B0011
     "reverse-shell",  // Reverse shell patterns                        B0030
     "trigger",        // Activation triggers
+    "webshell",       // Web-accessible backdoors and request handlers
 ];
 
 /// Allowed subdirectories in objectives/lateral-movement/
@@ -846,6 +847,7 @@ const ALLOWED_EXECUTION: &[&str] = &[
     "condition",   // Conditional execution / guardrails            B0025
     "database",    // Database-hosted code execution (CLR, xp_cmdshell, OLE)
     "exploit",     // Exploitation for client execution             E1203
+    "file-exec",   // Execution of a file through a command, process, or installer
     "interpreter", // Script/code interpreters                      E1059
     "lnk",         // LNK-based execution                           E1204
     "lolbin",      // Living-off-the-land binaries                  T1218

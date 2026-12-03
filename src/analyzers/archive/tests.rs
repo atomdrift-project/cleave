@@ -4171,7 +4171,10 @@ fn a_member_analyzed_under_a_rule_subset_is_not_cached() {
     let speculative = ArchiveAnalyzer::new().with_capability_mapper(subset);
     let report = speculative.analyze(&zip_path).unwrap();
     assert!(
-        report.files.iter().any(|f| f.path.ends_with("script/run.pl")),
+        report
+            .files
+            .iter()
+            .any(|f| f.path.ends_with("script/run.pl")),
         "the member is analyzed"
     );
     assert!(
@@ -4181,9 +4184,13 @@ fn a_member_analyzed_under_a_rule_subset_is_not_cached() {
 
     // Under every rule the same member is kept, so the check above is not
     // vacuous.
-    let full = ArchiveAnalyzer::new().with_capability_mapper(CapabilityMapper::fixture_compiled(None));
+    let full =
+        ArchiveAnalyzer::new().with_capability_mapper(CapabilityMapper::fixture_compiled(None));
     full.analyze(&zip_path).unwrap();
-    assert!(cached(&full), "a member analyzed under every rule is cached");
+    assert!(
+        cached(&full),
+        "a member analyzed under every rule is cached"
+    );
 }
 
 /// A zip routed to the Java path (it carries bytecode) samples its non-class
@@ -4207,8 +4214,11 @@ fn java_zip_sample_keeps_own_sources_over_vendored_manifests() {
         .unwrap();
     zip.write_all(b"\xca\xfe\xba\xbe\x00\x00\x00\x34").unwrap();
     for i in 0..1_100 {
-        zip.start_file(format!("panel/node_modules/dep{i:04}/package.json"), options)
-            .unwrap();
+        zip.start_file(
+            format!("panel/node_modules/dep{i:04}/package.json"),
+            options,
+        )
+        .unwrap();
         zip.write_all(format!(r#"{{"name":"dep{i}","version":"1.0.0"}}"#).as_bytes())
             .unwrap();
     }
@@ -4224,10 +4234,9 @@ fn java_zip_sample_keeps_own_sources_over_vendored_manifests() {
         .analyze(&zip_path)
         .expect("analysis succeeds");
     assert!(
-        report
-            .files
-            .iter()
-            .any(|f| f.path.ends_with("app/src/main/java/com/example/bot/Bot.java")),
+        report.files.iter().any(|f| f
+            .path
+            .ends_with("app/src/main/java/com/example/bot/Bot.java")),
         "the project's own source was sampled out; {} members analyzed",
         report.files.len()
     );

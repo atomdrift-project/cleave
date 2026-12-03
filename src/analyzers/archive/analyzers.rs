@@ -1238,8 +1238,8 @@ impl MemberKind {
         // Images, fonts, audio/video, source maps and compiled Android
         // resources (`*.png.flat`): bulk that rules rarely judge.
         const MEDIA: [&str; 21] = [
-            "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff", "ttf", "otf",
-            "woff", "woff2", "eot", "mp3", "mp4", "wav", "ogg", "webm", "map", "flat",
+            "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff", "ttf", "otf", "woff",
+            "woff2", "eot", "mp3", "mp4", "wav", "ogg", "webm", "map", "flat",
         ];
         if MANIFESTS.contains(&name) {
             return Self::Manifest;

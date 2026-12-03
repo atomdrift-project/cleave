@@ -53,9 +53,11 @@ impl super::CapabilityMapper {
     /// analysis cache serves what it stores. For tests of what a run keeps.
     #[cfg(test)]
     #[allow(clippy::expect_used)]
-    pub(crate) fn fixture_compiled(file_types: Option<&[crate::composite_rules::FileType]>) -> Self {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/compiled_rules");
+    pub(crate) fn fixture_compiled(
+        file_types: Option<&[crate::composite_rules::FileType]>,
+    ) -> Self {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compiled_rules");
         let set = Self::compile(&root).expect("fixture compiles");
         let tables = crate::capabilities::RuleTables::of(&Self::from_rule_set(set.clone(), &root))
             .expect("tables")

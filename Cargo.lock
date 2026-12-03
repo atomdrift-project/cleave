@@ -5565,7 +5565,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/unpack.git#8bfc5b3d64078132cde0a0d518edb65431022c1e"
+source = "git+https://github.com/atomdrift-project/unpack.git#fa6fc539b29b36efefe7210be7306a4238b6adbb"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",

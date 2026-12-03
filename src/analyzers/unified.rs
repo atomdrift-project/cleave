@@ -667,23 +667,45 @@ impl UnifiedSourceAnalyzer {
             if matches!(self.config.name, "javascript" | "typescript")
                 && let Some(ast) =
                     source_ctx.and_then(crate::analysis_context::AnalysisContext::source_ast)
-                && let Some(decoded) = unpack::js_string_table::decode(ast.source, ast.tree)
-                && let Some(layer) =
-                    crate::analyzers::embedded_code_detector::analyze_decoded_script_layer(
-                        &parent,
-                        &decoded,
-                        0,
-                        FileType::JavaScript,
-                        &crate::analyzers::Lineage::new(
-                            self.file_type,
-                            Some(vec!["js-constant-string-table".to_string()]),
-                        ),
-                        &self.engine,
-                        0,
-                        false,
-                    )
             {
-                report.files.push(layer);
+                let table = unpack::js_string_table::decode(ast.source, ast.tree);
+                if let Some(decoded) = &table
+                    && let Some(layer) =
+                        crate::analyzers::embedded_code_detector::analyze_decoded_script_layer(
+                            &parent,
+                            decoded,
+                            0,
+                            FileType::JavaScript,
+                            &crate::analyzers::Lineage::new(
+                                self.file_type,
+                                Some(vec!["js-constant-string-table".to_string()]),
+                            ),
+                            &self.engine,
+                            0,
+                            false,
+                        )
+                {
+                    report.files.push(layer);
+                }
+                // js-confuser layers (Function bodies, concealed strings,
+                // nested programs), stacked over the table reduction above.
+                for layer in unpack::js_confuser::layers(ast.source, table.as_deref()) {
+                    let chain = layer.chain.iter().map(|m| (*m).to_string()).collect();
+                    if let Some(found) =
+                        crate::analyzers::embedded_code_detector::analyze_decoded_script_layer(
+                            &parent,
+                            &layer.text,
+                            layer.offset as u64,
+                            FileType::JavaScript,
+                            &crate::analyzers::Lineage::new(self.file_type, Some(chain)),
+                            &self.engine,
+                            0,
+                            false,
+                        )
+                    {
+                        report.files.push(found);
+                    }
+                }
             }
             if matches!(self.config.name, "javascript" | "typescript")
                 && let Some(ast) =

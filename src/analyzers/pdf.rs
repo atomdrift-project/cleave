@@ -271,6 +271,7 @@ impl Analyzer for PdfAnalyzer {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -282,8 +283,8 @@ mod tests {
         use std::io::Write;
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         z.write_all(b"BT /F1 12 Tf 72 700 Td (send bitcoin to this wallet) Tj ET")
-            .unwrap();
-        let body = z.finish().unwrap();
+            .expect("compress page text");
+        let body = z.finish().expect("finish zlib stream");
         let mut pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
 2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
 3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R \

@@ -111,17 +111,19 @@ fn deflated_docx_body_text_reaches_report_strings() {
         let mut w = zip::ZipWriter::new(&mut buf);
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
-        w.start_file("[Content_Types].xml", opts).unwrap();
+        w.start_file("[Content_Types].xml", opts)
+            .expect("start content types");
         w.write_all(
             br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
         )
-        .unwrap();
-        w.start_file("word/document.xml", opts).unwrap();
+        .expect("write content types");
+        w.start_file("word/document.xml", opts)
+            .expect("start document");
         w.write_all(
             br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>You have won the lottery</w:t></w:r></w:p></w:body></w:document>"#,
         )
-        .unwrap();
-        w.finish().unwrap();
+        .expect("write document");
+        w.finish().expect("finish zip");
     }
     let report = OfficeAnalyzer::new().analyze_office(
         Path::new("/samples/lure.docx"),

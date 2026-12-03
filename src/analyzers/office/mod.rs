@@ -488,4 +488,5 @@ fn located_payloads(embedded: Option<&serde_json::Value>) -> Vec<ole2::LocatedPa
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests;

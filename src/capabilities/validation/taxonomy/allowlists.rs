@@ -83,6 +83,8 @@ pub(crate) const ALL_PLATFORM_DIRECTORY_ALLOWLIST: &[&str] = &[
     "objectives/supply-chain/security-hold",
     // Host syntax and spelling do not depend on the OS consuming a URL.
     "micro-behaviors/communications/url/host",
+    // SIS firmware contents can be inspected on endpoints of any platform.
+    "objectives/impact/destroy/firmware",
 ];
 
 /// Reviewed directory/platform-set contracts, not permission to use `all`.

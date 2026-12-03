@@ -168,20 +168,33 @@ impl ElfAnalyzer {
                 .filter_map(crate::analysis_context::project_filefacts_function)
                 .collect();
             // An archive appended past the ELF image, as filefacts measured
-            // and named it (an AppImage's squashfs is identified, not unpacked).
+            // and named it: a self-extractor's zip, an AppImage's squashfs,
+            // or a zip filefacts located behind other overlay data
+            // (PAR::Packer), which comes with its own extent.
             let overlay_size = ctx
                 .parsed
                 .metrics()
                 .get("binary.overlay_size")
                 .map(|size| size as usize);
-            if let Some(archive_type) = ctx
-                .parsed
-                .values()
+            let values = ctx.parsed.values();
+            let located_archive = values
+                .get("binary.overlay_archive_offset")
+                .and_then(serde_json::Value::as_u64)
+                .zip(
+                    values
+                        .get("binary.overlay_archive_size")
+                        .and_then(serde_json::Value::as_u64),
+                )
+                .and_then(|(offset, size)| {
+                    let start = usize::try_from(offset).ok()?;
+                    data.get(start..start.checked_add(usize::try_from(size).ok()?)?)
+                });
+            if let Some(archive_type) = values
                 .get("binary.overlay_archive")
                 .and_then(serde_json::Value::as_str)
-                .filter(|kind| *kind != "squashfs")
-                && let Some(overlay) =
+                && let Some(overlay) = located_archive.or_else(|| {
                     overlay_size.and_then(|size| data.get(data.len().saturating_sub(size)..))
+                })
                 && let Ok(ov) = crate::analyzers::overlay::analyze_overlay(
                     overlay,
                     archive_type,

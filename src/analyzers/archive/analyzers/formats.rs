@@ -26,8 +26,22 @@ impl ArchiveAnalyzer {
             );
         }
 
+        // A member filefacts listed but could not locate (its directory
+        // record points at no local header) is skipped when the `zip` crate
+        // cannot open the archive either: there is no better reader to defer
+        // to, and the members it did locate are still worth analyzing.
+        let mut crate_opens = None;
         for entry in indexed_entries {
             if entry.entry_type.as_deref() == Some("directory") && entry.size_bytes == 0 {
+                continue;
+            }
+            if entry.data_offset.is_none()
+                && entry.compressed_size.is_some()
+                && entry.compression_method.is_some()
+                && !*crate_opens.get_or_insert_with(|| {
+                    ::zip::ZipArchive::new(std::io::Cursor::new(data)).is_ok()
+                })
+            {
                 continue;
             }
             if entry.data_offset.is_none()
@@ -75,6 +89,12 @@ impl ArchiveAnalyzer {
                 }
 
                 let entry_name = entry.path.clone();
+                if entry.data_offset.is_none() {
+                    guard.add_extraction_note(format!(
+                        "{entry_name}: listed but not located in the archive, skipped"
+                    ));
+                    continue;
+                }
                 if entry_name.len() > MAX_PATH_COMPONENT_LEN {
                     guard.add_hostile_reason(HostileArchiveReason::ExcessiveEntryName {
                         len: entry_name.len(),
@@ -151,10 +171,34 @@ impl ArchiveAnalyzer {
                 // check trusted: a few KB of deflate can otherwise inflate to
                 // gigabytes in memory. A member that inflates past it keeps
                 // its declared bytes, as readers that trust the header do.
-                let Ok((file_data, overran)) =
-                    super::super::zip::read_indexed_member_prefix(data, entry, uncompressed)
-                else {
-                    return Ok(false);
+                let (file_data, overran) = match super::super::zip::read_indexed_member_prefix(
+                    data,
+                    entry,
+                    uncompressed,
+                ) {
+                    Ok(read) => read,
+                    // A damaged stream (a hole a partial download left) costs
+                    // the bytes past the damage, not the member or the archive.
+                    Err(error) => match super::super::zip::read_indexed_member_salvage(
+                        data,
+                        entry,
+                        uncompressed,
+                    ) {
+                        Ok(Some(read)) => {
+                            guard.add_extraction_note(format!(
+                                "{relative_path}: member stream failed after {} bytes ({error:#}); kept them",
+                                read.0.len()
+                            ));
+                            read
+                        }
+                        Ok(None) => {
+                            guard.add_extraction_note(format!(
+                                "{relative_path}: unreadable ({error:#}), skipped"
+                            ));
+                            continue;
+                        }
+                        Err(_) => return Ok(false),
+                    },
                 };
                 if overran {
                     guard.add_extraction_note(format!(

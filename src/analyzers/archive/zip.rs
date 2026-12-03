@@ -30,6 +30,22 @@ pub(crate) fn extract_zip_from_data(
     use std::io::Cursor;
     use tracing::{debug, info, trace};
 
+    // A split or cut-off archive has no central directory; filefacts
+    // rebuilds one from its local headers, so the password path below
+    // (which needs the directory) still reads it.
+    let rebuilt;
+    let data = if zip::ZipArchive::new(Cursor::new(data)).is_err()
+        && let Some(bytes) = filefacts::recover::zip::with_rebuilt_directory(data)
+    {
+        guard.add_extraction_note(
+            "ZIP has no central directory; read through one rebuilt from its local headers"
+                .to_string(),
+        );
+        rebuilt = bytes;
+        rebuilt.as_slice()
+    } else {
+        data
+    };
     let mut archive =
         zip::ZipArchive::new(Cursor::new(data)).context("Failed to read ZIP archive")?;
     if archive.len() > super::guards::MAX_ZIP_ENTRIES {
@@ -164,6 +180,28 @@ pub(crate) fn read_indexed_member_prefix(
     entry: &ArchiveEntry,
     cap: u64,
 ) -> Result<(Vec<u8>, bool)> {
+    read_indexed(data, entry, cap, false)
+}
+
+/// [`read_indexed_member_prefix`] for a member whose compressed stream is
+/// damaged (a hole a partial download left): the bytes decoded before the
+/// damage. `Ok(None)` when nothing decoded; `Err` when the listed extent
+/// itself is unusable.
+pub(crate) fn read_indexed_member_salvage(
+    data: &[u8],
+    entry: &ArchiveEntry,
+    cap: u64,
+) -> Result<Option<(Vec<u8>, bool)>> {
+    let (bytes, overran) = read_indexed(data, entry, cap, true)?;
+    Ok((!bytes.is_empty()).then_some((bytes, overran)))
+}
+
+fn read_indexed(
+    data: &[u8],
+    entry: &ArchiveEntry,
+    cap: u64,
+    salvage: bool,
+) -> Result<(Vec<u8>, bool)> {
     let data_offset = entry
         .data_offset
         .ok_or_else(|| anyhow::anyhow!("missing member data offset"))?;
@@ -185,7 +223,11 @@ pub(crate) fn read_indexed_member_prefix(
     let compressed = &data[start..end];
     let inflate = |decoder: &mut dyn Read| -> Result<(Vec<u8>, bool)> {
         let mut out = Vec::with_capacity(entry.size_bytes.min(16 * 1024 * 1024) as usize);
-        decoder.take(cap.saturating_add(1)).read_to_end(&mut out)?;
+        if let Err(error) = decoder.take(cap.saturating_add(1)).read_to_end(&mut out)
+            && !salvage
+        {
+            return Err(error.into());
+        }
         let truncated = out.len() > cap_len;
         out.truncate(cap_len);
         Ok((out, truncated))

@@ -114,6 +114,11 @@ impl OfficeAnalyzer {
         // conditions can search container bytes.
         report.strings =
             crate::strings::StringExtractor::new().convert_stng_strings(office_ctx.text_rows());
+        // Body text filefacts read from the deflated document parts
+        // (literals), so text rules see the lure a reader sees.
+        report
+            .strings
+            .extend(crate::strings::parser_literal_strings(&office_ctx));
 
         // VBA `Declare` imports, `CreateObject` ProgIDs and Sub/Function
         // declarations, before the capability mapper runs, so `type: symbol`

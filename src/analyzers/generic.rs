@@ -800,7 +800,47 @@ impl Analyzer for GenericAnalyzer {
             entry.compute_summary();
             report.files.push(entry);
         }
+        // A static library is an `ar` archive: filefacts lists its members
+        // and the archive analyzer reads them, so a payload stored there
+        // (a PE named `virus`) is analyzed rather than hidden.
+        if self.detect_embedded && self.file_type == FileType::StaticLib {
+            self.attach_static_library_members(input, &mut report);
+        }
         Ok(report)
+    }
+}
+
+impl GenericAnalyzer {
+    /// Analyze the members of the static library `input` and attach them
+    /// (and their findings not already on the library) to `report`.
+    fn attach_static_library_members(
+        &self,
+        input: &AnalysisInput<'_>,
+        report: &mut AnalysisReport,
+    ) {
+        let mut analyzer = crate::analyzers::archive::ArchiveAnalyzer::new()
+            .with_engine(self.engine.clone())
+            .with_depth(input.depth as usize);
+        if let Some(flag) = input.cancellation.clone() {
+            analyzer = analyzer.with_cancellation(flag);
+        }
+        match analyzer.analyze_input(input) {
+            Ok(members) => {
+                let known: std::collections::HashSet<_> =
+                    report.findings.iter().map(|f| f.id.clone()).collect();
+                report.findings.extend(
+                    members
+                        .findings
+                        .into_iter()
+                        .filter(|f| !known.contains(&f.id)),
+                );
+                report.files.extend(members.files);
+            }
+            Err(error) => report
+                .metadata
+                .errors
+                .push(format!("static library members unreadable: {error:#}")),
+        }
     }
 }
 

@@ -66,6 +66,14 @@ impl PdfAnalyzer {
         let filefacts_ctx = Some(crate::analysis_context::AnalysisContext::open(
             file_path, data,
         ));
+        // Page text filefacts decoded through each font's ToUnicode CMap
+        // (literals), so `type: text` rules read what the page says even
+        // when its content streams are compressed or glyph-coded.
+        if let Some(ctx) = filefacts_ctx.as_ref() {
+            report
+                .strings
+                .extend(crate::strings::parser_literal_strings(ctx));
+        }
         self.engine.evaluate_and_merge_findings_with_precomputed(
             &mut report,
             data,
@@ -266,6 +274,41 @@ impl Analyzer for PdfAnalyzer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Text drawn from a compressed content stream reaches `report.strings`
+    /// through filefacts' page-text literals.
+    #[test]
+    fn compressed_page_text_reaches_report_strings() {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(b"BT /F1 12 Tf 72 700 Td (send bitcoin to this wallet) Tj ET")
+            .unwrap();
+        let body = z.finish().unwrap();
+        let mut pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R \
+/Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n\
+5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+            .to_vec();
+        pdf.extend(
+            format!(
+                "4 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend(&body);
+        pdf.extend(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+        let report = PdfAnalyzer::new().analyze_pdf(Path::new("x.pdf"), &pdf);
+        assert!(
+            report
+                .strings
+                .iter()
+                .any(|s| s.value.contains("send bitcoin to this wallet")),
+            "{:?}",
+            report.strings
+        );
+    }
 
     /// `collect_js_payloads` returns an empty list when filefacts didn't
     /// populate `pdf.javascript[]` (PDF without any /JS sites).

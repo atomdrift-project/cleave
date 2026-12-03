@@ -1427,7 +1427,11 @@ impl ArchiveAnalyzer {
         }
 
         match file_type {
-            FileType::Cpio => cpio::extract_from_data(data, filefacts_members, dest_dir, guard),
+            // A static library's `ar` members are stored extents filefacts
+            // indexed, materialized the same way as CPIO's.
+            FileType::Cpio | FileType::StaticLib => {
+                cpio::extract_from_data(data, filefacts_members, dest_dir, guard)
+            }
             FileType::Rpa => rpa::extract_from_data(data, dest_dir, guard),
             // A gem is an uncompressed `ustar` tar (members: metadata.gz,
             // data.tar.gz, checksums.yaml.gz); recursion descends into

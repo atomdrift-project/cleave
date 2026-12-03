@@ -354,3 +354,49 @@ fn dos_word_xor_com_yields_a_single_bounded_child() {
     );
     assert!(report.files[0].path.contains("##dos-word-xor@64"));
 }
+
+/// A static library (`ar` archive) holding something other than object
+/// files: filefacts lists its members and each is analyzed as a child, so a
+/// PE stored as a member named `virus` is seen as a PE.
+#[test]
+fn static_library_members_are_analyzed_as_children() {
+    let mut pe = vec![0u8; 1024];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+    let mut ar = b"!<arch>\n".to_vec();
+    for (name, body) in [("/", &b"\0\0\0\0"[..]), ("virus/", &pe[..])] {
+        ar.extend_from_slice(
+            format!(
+                "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                0,
+                0,
+                0,
+                "100644",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        ar.extend_from_slice(body);
+        if ar.len() % 2 == 1 {
+            ar.push(b'\n');
+        }
+    }
+    let path = PathBuf::from("libpayload.a");
+    let input = AnalysisInput::new(&path, &ar, FileType::StaticLib);
+    let report = GenericAnalyzer::new(FileType::StaticLib)
+        .analyze_input(&input)
+        .unwrap();
+    let member = report
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("virus"))
+        .unwrap_or_else(|| {
+            panic!(
+                "no member: {:?}",
+                report.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(member.file_type, "pe");
+}

@@ -100,3 +100,42 @@ fn packaged_executables_are_analyzed_as_members() {
         "packaged payload missing: {files:?}"
     );
 }
+
+/// A deflated `word/document.xml`'s body text reaches `report.strings`
+/// through filefacts' document-text literals.
+#[test]
+fn deflated_docx_body_text_reaches_report_strings() {
+    use std::io::Write;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        w.start_file("[Content_Types].xml", opts).unwrap();
+        w.write_all(
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        )
+        .unwrap();
+        w.start_file("word/document.xml", opts).unwrap();
+        w.write_all(
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>You have won the lottery</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+    let report = OfficeAnalyzer::new().analyze_office(
+        Path::new("/samples/lure.docx"),
+        &buf.into_inner(),
+        &FileType::Ooxml,
+        0,
+        None,
+    );
+    assert!(
+        report
+            .strings
+            .iter()
+            .any(|s| s.value.contains("You have won the lottery")),
+        "{:?}",
+        report.strings
+    );
+}

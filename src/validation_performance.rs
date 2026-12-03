@@ -548,6 +548,14 @@ fn record(id: &str, path: &str, issue: ValidationIssue) {
         .insert((id.to_owned(), path.to_owned()), issue);
 }
 
+/// How long a thread's CPU reading stands in for a fresh one at a rule's start.
+const CPU_READING_AGE: Duration = Duration::from_millis(1);
+
+thread_local! {
+    /// This thread's CPU time and when it was read: see [`RuleTimer::start`].
+    static CPU_READING: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+}
+
 /// Covers positive, unless, downgrade, and early-return paths. CPU time avoids
 /// charging a rule for OS descheduling; unsupported clocks fall back to wall time.
 pub(crate) struct RuleTimer<'a> {
@@ -556,23 +564,42 @@ pub(crate) struct RuleTimer<'a> {
     source: &'a Path,
     threshold: Duration,
     probe_cpu: Duration,
+    /// The thread's CPU time `stale` before `wall`.
     cpu: Duration,
+    stale: Duration,
     wall: Instant,
 }
 impl<'a> RuleTimer<'a> {
+    /// Reading the thread's CPU clock is a kernel call, and a file starts
+    /// thousands of rules a millisecond: 3% of a validation run went to it.
+    /// A start within [`CPU_READING_AGE`] of the thread's last reading reuses
+    /// it, and the rule is not charged for the time between the two, so its
+    /// cost is understated by at most that age.
     pub(crate) fn start(
         id: &'a str,
         source: &'a Path,
         ctx: &'a EvaluationContext<'_>,
     ) -> Option<Self> {
-        active().then(|| Self {
-            id,
-            path: &ctx.report.target.path,
-            source,
-            threshold: Duration::from_millis(ctx.slow_rule_ms),
-            probe_cpu: PROBE_CPU.with(Cell::get),
-            cpu: thread_cpu_time(),
-            wall: Instant::now(),
+        active().then(|| {
+            let wall = Instant::now();
+            let (read, cpu) = CPU_READING.with(|reading| match reading.get() {
+                Some(last) if wall.duration_since(last.0) < CPU_READING_AGE => last,
+                _ => {
+                    let fresh = (wall, thread_cpu_time());
+                    reading.set(Some(fresh));
+                    fresh
+                }
+            });
+            Self {
+                id,
+                path: &ctx.report.target.path,
+                source,
+                threshold: Duration::from_millis(ctx.slow_rule_ms),
+                probe_cpu: PROBE_CPU.with(Cell::get),
+                cpu,
+                stale: wall.duration_since(read),
+                wall,
+            }
         })
     }
 }
@@ -580,7 +607,7 @@ impl Drop for RuleTimer<'_> {
     fn drop(&mut self) {
         // A thread spends no more CPU than the wall time that passed, so a
         // rule within the threshold by the wall clock is within it: skip the
-        // thread-CPU read, a kernel call that every rule on every file made.
+        // thread-CPU read.
         let wall = self.wall.elapsed();
         if wall <= self.threshold {
             return;
@@ -588,7 +615,9 @@ impl Drop for RuleTimer<'_> {
         let elapsed = if self.cpu.is_zero() {
             wall
         } else {
-            thread_cpu_time().saturating_sub(self.cpu)
+            thread_cpu_time()
+                .saturating_sub(self.cpu)
+                .saturating_sub(self.stale)
         };
         let elapsed =
             elapsed.saturating_sub(PROBE_CPU.with(Cell::get).saturating_sub(self.probe_cpu));

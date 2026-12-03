@@ -50,31 +50,37 @@ use rustc_hash::FxBuildHasher;
 /// 128-core host a tighter ceiling was slower *and* used more memory, as cache
 /// eviction and relearning inflated the rest of the heap. The 4 GiB clamp prevents wider hosts from
 /// turning that throughput allowance into unbounded retention.
+///
+/// Validation gets 16 MiB per thread, and no less than 128 MiB: its fixtures
+/// are mostly short, but each lane meets every regex in the corpus. It was
+/// once 128 MiB flat, which a 16-thread host spread to 8 MiB per thread. Swept there
+/// over the 26,619 fixtures, per-thread MiB against caches built and wall:
+/// 8 built 1.48M (58 s), 12 0.99M, 16 0.69M, 24 0.42M, 32 0.30M (all 54 to
+/// 55 s). Past 12 the rebuilding no longer shows in the wall time, and each
+/// further step only adds resident memory (5.4 GB at 16, 5.9 GB at 32).
 fn global_budget_bytes() -> usize {
     static BYTES: OnceLock<(usize, usize)> = OnceLock::new();
-    let &(normal, fixtures) = BYTES.get_or_init(|| {
+    let &(scans, fixtures) = BYTES.get_or_init(|| {
         const MIB: usize = 1024 * 1024;
         const FOUR_GIB: usize = 4usize.saturating_mul(1024 * MIB);
         let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
-        let default = if usize::BITS >= 64 {
-            threads.saturating_mul(32 * MIB).clamp(512 * MIB, FOUR_GIB)
-        } else {
-            64 * MIB
-        };
         match crate::env::parse::<usize>("CLEAVE_REGEX_SCRATCH_MB") {
             Some(mb) => {
                 let bytes = mb.saturating_mul(MIB).saturating_mul(threads);
                 (bytes, bytes)
             }
-            // Fixtures exercise thousands of different regexes on short
-            // inputs. Retaining GiBs of scratch competes with active parsers.
-            None => (default, default.min(128 * MIB)),
+            None if usize::BITS >= 64 => {
+                let scans = threads.saturating_mul(32 * MIB).clamp(512 * MIB, FOUR_GIB);
+                let fixtures = threads.saturating_mul(16 * MIB).clamp(128 * MIB, scans);
+                (scans, fixtures)
+            }
+            None => (64 * MIB, 64 * MIB),
         }
     });
     if crate::validation_performance::running_fixtures() {
         fixtures
     } else {
-        normal
+        scans
     }
 }
 

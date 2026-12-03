@@ -10,8 +10,12 @@
 //! report as its match and `X` the strings an exception matches somewhere
 //! inside. The exception is dead when no string in `M` contains a match of
 //! `X`, and the exceptions together exclude every match when every string in
-//! `M` does. Both are decided by walking the two DFAs in lockstep
-//! ([`super::convictions::product_walk`]).
+//! `M` does. Both are decided by walking the two DFAs in lockstep ([`walk`]).
+//!
+//! The automata are determinized only as far as a walk reaches. Nearly every
+//! exception is alive, and the string that shows it lies a few states from
+//! the start; building both automata out in full before the first step was
+//! half the cost of linting a trait tree.
 //!
 //! `M` is over-approximated, never under: the condition is compiled from its
 //! syntax tree with every word-boundary assertion dropped, because a match's
@@ -25,11 +29,10 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-use super::convictions::{ValueSetDfa, product_walk};
 use crate::composite_rules::CommentQuery;
 use crate::composite_rules::condition::NotException;
 use crate::composite_rules::condition::NotExceptionStructured;
-use regex_automata::dfa::dense;
+use regex_automata::hybrid::{LazyStateID, dfa};
 use regex_automata::nfa::thompson;
 use regex_syntax::hir::{Capture, Hir, HirKind, Look, Repetition};
 use std::path::Path;
@@ -145,11 +148,11 @@ fn rule_problems(rule: &RuleConditions<'_>) -> Vec<String> {
             if own.is_empty() && inherited.is_empty() {
                 return Some(());
             }
-            let matched = match_language(&pattern)?;
-            problems.extend(leg_problems(&pattern, &matched, &own, inherited));
+            let mut matched = match_language(&pattern)?;
+            problems.extend(leg_problems(&pattern, &mut matched, &own, inherited));
             for (state, exception) in applies.iter_mut().zip(inherited) {
                 if *state == Some(false) {
-                    *state = can_apply(&matched, exception);
+                    *state = can_apply(&mut matched, exception);
                 }
             }
             if !inherited.is_empty() {
@@ -265,7 +268,7 @@ fn matcher(condition: &Condition) -> Option<(String, Option<&Vec<NotException>>)
 /// excluding every match.
 fn leg_problems(
     pattern: &str,
-    matched: &ValueSetDfa,
+    matched: &mut Lazy,
     own: &[&NotException],
     inherited: &[&NotException],
 ) -> Vec<String> {
@@ -284,8 +287,15 @@ fn leg_problems(
         .map(|regex| format!("(?:{regex})"))
         .collect();
     if !alternatives.is_empty()
-        && let Some(contains) = containing(&alternatives.join("|"))
-        && product_walk(matched, &contains, true, |m, x| m && !x, false) == Some(false)
+        && let Some(mut contains) = containing(&alternatives.join("|"))
+        // Deepest first: nearly every string the condition matches is free of
+        // the exceptions, so the first one completed settles it.
+        && walk(
+            matched,
+            &mut contains,
+            |m, x| m && !x,
+            |depth, _| Some(u32::MAX - depth),
+        ) == Some(false)
     {
         return vec![format!(
             "not: exceptions exclude every match of regex '{pattern}', so it can never fire"
@@ -296,9 +306,168 @@ fn leg_problems(
 
 /// Whether `exception` applies to some string in `matched`; `None` when the
 /// automata cannot settle it.
-fn can_apply(matched: &ValueSetDfa, exception: &NotException) -> Option<bool> {
-    let contains = containing(&exception_regex(exception)?)?;
-    product_walk(matched, &contains, true, |m, x| m && x, false)
+fn can_apply(matched: &mut Lazy, exception: &NotException) -> Option<bool> {
+    let mut contains = containing(&exception_regex(exception)?)?;
+    let remaining = remaining_bytes(&mut contains);
+    walk(
+        matched,
+        &mut contains,
+        |m, x| m && x,
+        |_, state| match &remaining {
+            Some(remaining) => remaining.get(&state).copied(),
+            None => Some(0),
+        },
+    )
+}
+
+/// States of an exception's automaton mapped before a walk goes unguided.
+const GUIDE_STATES: usize = 4096;
+
+/// For every state of `contains` that can still accept, the fewest bytes
+/// until it does. `None` when the automaton has more than [`GUIDE_STATES`]
+/// states or outgrows its cache.
+fn remaining_bytes(contains: &mut Lazy) -> Option<rustc_hash::FxHashMap<LazyStateID, u32>> {
+    let mut seen_classes = rustc_hash::FxHashSet::default();
+    let alphabet: Vec<u8> = (0..=255u8)
+        .filter(|&byte| seen_classes.insert(contains.dfa.byte_classes().get(byte)))
+        .collect();
+    let start = contains.start()?;
+    let mut index = rustc_hash::FxHashMap::default();
+    index.insert(start, 0usize);
+    let mut states = vec![start];
+    // `into[s]`: the states with a transition to state `s`.
+    let mut into: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut next = 0;
+    while let Some(&state) = states.get(next) {
+        for &byte in &alphabet {
+            let target = contains.next(state, byte)?;
+            if target.is_dead() || target.is_quit() {
+                continue;
+            }
+            let id = match index.get(&target) {
+                Some(&id) => id,
+                None => {
+                    if states.len() == GUIDE_STATES {
+                        return None;
+                    }
+                    index.insert(target, states.len());
+                    states.push(target);
+                    into.push(Vec::new());
+                    states.len() - 1
+                }
+            };
+            into[id].push(next);
+        }
+        next += 1;
+    }
+    let mut remaining = rustc_hash::FxHashMap::default();
+    let mut queue = std::collections::VecDeque::new();
+    for (id, &state) in states.iter().enumerate() {
+        if contains.accepts(state)? {
+            remaining.insert(state, 0u32);
+            queue.push_back((id, 0u32));
+        }
+    }
+    while let Some((id, bytes)) = queue.pop_front() {
+        for &source in &into[id] {
+            if let std::collections::hash_map::Entry::Vacant(slot) = remaining.entry(states[source])
+            {
+                slot.insert(bytes + 1);
+                queue.push_back((source, bytes + 1));
+            }
+        }
+    }
+    Some(remaining)
+}
+
+/// A language read whole, determinized as it is walked. The cache keeps what
+/// earlier walks reached, so a condition's automaton is worked out once
+/// however many exceptions are judged against it.
+struct Lazy {
+    dfa: dfa::DFA,
+    cache: dfa::Cache,
+}
+
+impl Lazy {
+    fn start(&mut self) -> Option<LazyStateID> {
+        let anchored =
+            regex_automata::util::start::Config::new().anchored(regex_automata::Anchored::Yes);
+        self.dfa.start_state(&mut self.cache, &anchored).ok()
+    }
+
+    fn next(&mut self, state: LazyStateID, byte: u8) -> Option<LazyStateID> {
+        self.dfa.next_state(&mut self.cache, state, byte).ok()
+    }
+
+    /// Whether the string that led to `state` is in the language.
+    fn accepts(&mut self, state: LazyStateID) -> Option<bool> {
+        let end = self.dfa.next_eoi_state(&mut self.cache, state).ok()?;
+        Some(end.is_match())
+    }
+}
+
+/// Whether some string, read whole by both automata, is a `witness` given
+/// which of them accept it. `None` when the search outgrows its budget or
+/// either automaton its cache.
+///
+/// `rank` orders the search. It is given a pair's depth and its `b` state:
+/// the pair ranked lowest is expanded first, the shallowest among equals, and
+/// a pair without a rank is not expanded at all. A search told where its
+/// witness lies heads straight for it; breadth-first, a witness forty bytes
+/// deep cost every pair of states nearer the start, each of them determinized
+/// on the way, and those searches were most of this check's time.
+fn walk(
+    a: &mut Lazy,
+    b: &mut Lazy,
+    witness: impl Fn(bool, bool) -> bool,
+    rank: impl Fn(u32, LazyStateID) -> Option<u32>,
+) -> Option<bool> {
+    use std::cmp::Reverse;
+    // Two bytes are interchangeable only when both automata treat them
+    // alike: one representative per distinct pair of byte classes, typically
+    // a dozen bytes rather than 256.
+    let mut seen_classes = rustc_hash::FxHashSet::default();
+    let alphabet: Vec<u8> = (0..=255u8)
+        .filter(|&byte| {
+            seen_classes.insert((
+                a.dfa.byte_classes().get(byte),
+                b.dfa.byte_classes().get(byte),
+            ))
+        })
+        .collect();
+
+    let start = (a.start()?, b.start()?);
+    let mut seen = rustc_hash::FxHashSet::default();
+    seen.insert(start);
+    let mut queue = std::collections::BinaryHeap::new();
+    if let Some(first) = rank(0, start.1) {
+        queue.push(Reverse((first, 0u32, start.0, start.1)));
+    }
+    let mut budget = 250_000usize;
+    while let Some(Reverse((_, depth, state_a, state_b))) = queue.pop() {
+        budget = budget.checked_sub(1)?;
+        if witness(a.accepts(state_a)?, b.accepts(state_b)?) {
+            return Some(true);
+        }
+        for &byte in &alphabet {
+            let next_a = a.next(state_a, byte)?;
+            if next_a.is_dead() || next_a.is_quit() {
+                continue;
+            }
+            // A dead `b` stays in the walk: it is what a witness that needs
+            // `b` not to match is looking for.
+            let next_b = b.next(state_b, byte)?;
+            if next_b.is_quit() {
+                continue;
+            }
+            if let Some(ranked) = rank(depth + 1, next_b)
+                && seen.insert((next_a, next_b))
+            {
+                queue.push(Reverse((ranked, depth + 1, next_a, next_b)));
+            }
+        }
+    }
+    Some(false)
 }
 
 /// An exception as the regex its `matches` applies to the matched span.
@@ -323,19 +492,25 @@ fn exception_regex(exception: &NotException) -> Option<String> {
 }
 
 /// The strings with a match of `regex` somewhere in them, read whole.
-fn containing(regex: &str) -> Option<ValueSetDfa> {
+fn containing(regex: &str) -> Option<Lazy> {
     let syntax = syntax_for(regex);
     let any = if syntax.get_unicode() {
         "(?s:.)"
     } else {
         "(?s-u:.)"
     };
-    build(&format!("{any}*(?:{regex}){any}*"), syntax)
+    let dfa = dfa::Builder::new()
+        .configure(dfa_config())
+        .syntax(syntax)
+        .thompson(thompson::Config::new().utf8(syntax.get_utf8()))
+        .build(&format!("{any}*(?:{regex}){any}*"))
+        .ok()?;
+    Some(lazy(dfa))
 }
 
 /// The strings `pattern` can report as its match, read whole, with
 /// word-boundary assertions dropped (see the module docs).
-fn match_language(pattern: &str) -> Option<ValueSetDfa> {
+fn match_language(pattern: &str) -> Option<Lazy> {
     let syntax = syntax_for(pattern);
     let hir = regex_syntax::ParserBuilder::new()
         .unicode(syntax.get_unicode())
@@ -344,13 +519,18 @@ fn match_language(pattern: &str) -> Option<ValueSetDfa> {
         .parse(pattern)
         .ok()?;
     let nfa = thompson::Compiler::new()
-        .configure(thompson::Config::new().utf8(syntax.get_utf8()))
+        .configure(
+            thompson::Config::new()
+                .utf8(syntax.get_utf8())
+                .which_captures(thompson::WhichCaptures::None),
+        )
         .build_from_hir(&without_word_boundaries(&hir))
         .ok()?;
-    dense::Builder::new()
+    let dfa = dfa::Builder::new()
         .configure(dfa_config())
-        .build_from_nfa(&nfa)
-        .ok()
+        .build_from_nfa(nfa)
+        .ok()?;
+    Some(lazy(dfa))
 }
 
 /// The engine's choice of semantics: bytes for an ASCII pattern that parses
@@ -366,21 +546,20 @@ fn syntax_for(pattern: &str) -> regex_automata::util::syntax::Config {
     }
 }
 
-fn build(pattern: &str, syntax: regex_automata::util::syntax::Config) -> Option<ValueSetDfa> {
-    dense::Builder::new()
-        .configure(dfa_config())
-        .syntax(syntax)
-        .thompson(thompson::Config::new().utf8(syntax.get_utf8()))
-        .build(pattern)
-        .ok()
+fn lazy(dfa: dfa::DFA) -> Lazy {
+    let cache = dfa.create_cache();
+    Lazy { dfa, cache }
 }
 
-fn dfa_config() -> dense::Config {
-    dense::Config::new()
+/// Every match is reported, not only the leftmost, which is what "does any
+/// string satisfy this" needs. A full cache is an error rather than a reset:
+/// a reset would hand the states a walk still holds to other states, and a
+/// pattern that large is one the automata cannot settle.
+fn dfa_config() -> dfa::Config {
+    dfa::Config::new()
         .match_kind(regex_automata::MatchKind::All)
-        .start_kind(regex_automata::dfa::StartKind::Both)
-        .dfa_size_limit(Some(1 << 22))
-        .determinize_size_limit(Some(1 << 22))
+        .cache_capacity(1 << 24)
+        .minimum_cache_clear_count(Some(0))
 }
 
 /// `hir` with every assertion other than text and line boundaries replaced by

@@ -27,7 +27,7 @@ fn exact(text: &str) -> NotException {
 fn problems(pattern: &str, exceptions: &[NotException]) -> Vec<String> {
     let own: Vec<&NotException> = exceptions.iter().collect();
     match_language(pattern)
-        .map(|matched| leg_problems(pattern, &matched, &own, &[]))
+        .map(|mut matched| leg_problems(pattern, &mut matched, &own, &[]))
         .unwrap_or_default()
 }
 
@@ -166,4 +166,28 @@ fn an_unsettled_leg_keeps_a_rule_level_not_alive() {
         serde_json::json!({"type": "text", "substr": "wget localhost"}),
     ];
     assert!(composite_problems(legs, vec![shorthand("localhost")]).is_empty());
+}
+
+/// Breadth-first, this product outgrew the search budget before it was
+/// exhausted. Pairs the exception can no longer match from are not expanded.
+#[test]
+fn an_exception_that_cannot_begin_is_dead_however_wide_the_condition() {
+    let found = problems(
+        r#"(?m)(^|[;&|(])\s*(sudo\s+)?rm\s.{0,60}--no-preserve-root.{0,40}\s/([\s*;&|)"']|$)"#,
+        &[regex(r"^Bash\(")],
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("can never apply"), "{found:?}");
+}
+
+#[test]
+fn a_witness_deep_inside_bounded_gaps_is_found() {
+    let found = problems(
+        r"(?i)\bdelete\b[^\r\n.?]{0,40}\s(all|your)\s[^\r\n.?]{0,20}\b(files?|documents?)\b",
+        &[
+            regex(r"(?i)\bdelete\s+all\s+your\s+existing\s+log\s+files\b"),
+            shorthand("delete all types of files"),
+        ],
+    );
+    assert!(found.is_empty(), "{found:?}");
 }

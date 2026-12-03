@@ -1202,6 +1202,21 @@ impl CapabilityMapper {
         self.warm_for_analysis();
     }
 
+    /// The qualified id (`family::leaf`) of every trait and composite held,
+    /// traits first, in load order.
+    ///
+    /// For consumers that name rules by id and must notice when the taxonomy
+    /// moves them: the installed rules may be a packed bundle with no
+    /// directory tree to inspect, so the loaded rules are the only authority.
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        let traits = self.rules.loaded_traits().map(|(_, rule)| rule.id.as_str());
+        let composites = self
+            .rules
+            .loaded_composites()
+            .map(|(_, rule)| rule.id.as_str());
+        traits.chain(composites)
+    }
+
     /// Force the lazy match indexes to build now, on the calling thread.
     ///
     /// Callers about to fan a scan out across the rayon pool warm them here so the

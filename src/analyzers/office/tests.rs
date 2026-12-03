@@ -133,6 +133,7 @@ fn deflated_docx_body_text_reaches_report_strings() {
         &FileType::Ooxml,
         0,
         None,
+        None,
     );
     assert!(
         report

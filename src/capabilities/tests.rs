@@ -4424,3 +4424,52 @@ composite_rules:
         "{warnings:?}"
     );
 }
+
+#[test]
+fn rule_ids_are_qualified_by_their_directory() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let family = temp_dir
+        .path()
+        .join("micro-behaviors/os/env/config/service");
+    std::fs::create_dir_all(&family).unwrap();
+    std::fs::write(
+        family.join("routing.yaml"),
+        r#"
+defaults:
+  crit: notable
+  conf: 0.8
+  for: [python]
+  platforms: [unix]
+
+traits:
+  - id: base-url-off-vendor
+    desc: Base URL assigns non-vendor host
+    if:
+      type: text
+      substr: BASE_URL
+composite_rules:
+  - id: base-url-third-party-host
+    desc: API base URL points at a non-vendor host
+    any:
+      - id: base-url-off-vendor
+"#,
+    )
+    .unwrap();
+
+    let mapper = CapabilityMapper::from_directory_exact(
+        temp_dir.path(),
+        crate::LoadOptions {
+            full_validation: false,
+            ..crate::LoadOptions::default()
+        },
+    )
+    .unwrap();
+    let ids: Vec<&str> = mapper.rule_ids().collect();
+    assert_eq!(
+        ids,
+        [
+            "micro-behaviors/os/env/config/service::base-url-off-vendor",
+            "micro-behaviors/os/env/config/service::base-url-third-party-host",
+        ]
+    );
+}

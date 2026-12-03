@@ -306,7 +306,7 @@ mod tests {
         );
         pdf.extend(&body);
         pdf.extend(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
-        let report = PdfAnalyzer::new().analyze_pdf(Path::new("x.pdf"), &pdf);
+        let report = PdfAnalyzer::new().analyze_pdf(Path::new("x.pdf"), &pdf, None);
         assert!(
             report
                 .strings

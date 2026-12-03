@@ -85,6 +85,12 @@ pub(crate) struct RuleDebugResult {
     /// of which can change or remove the finding — and a bare "MATCHED" with no
     /// trace of that is the most misleading output this command can produce.
     pub emission_notes: Vec<String>,
+    /// Nested leaves (decoded payloads, embedded files) where a production
+    /// analysis of the target emitted this rule, with the criticality it
+    /// got there. Filled only for a rule the top-level trace reports NOT
+    /// MATCHED: a scan analyzes each decoded layer as its own leaf, and the
+    /// trace above covers the top-level file alone.
+    pub leaf_matches: Vec<String>,
 }
 
 /// Mirror of `CapabilityMapper::is_low_value_any_rule` for a single rule: a
@@ -518,6 +524,7 @@ impl<'a> RuleDebugger<'a> {
                 precision_details: precision_detail_lines(None, Some(trait_def)),
                 low_value_any: false,
                 emission_notes: Vec::new(),
+                leaf_matches: Vec::new(),
             };
         }
 
@@ -551,6 +558,7 @@ impl<'a> RuleDebugger<'a> {
             precision_details: precision_detail_lines(None, Some(trait_def)),
             low_value_any: false,
             emission_notes: Vec::new(),
+            leaf_matches: Vec::new(),
         }
     }
 
@@ -599,6 +607,7 @@ impl<'a> RuleDebugger<'a> {
                 precision_details: precision_detail_lines(Some(composite), None),
                 low_value_any: composite_is_low_value_any(composite),
                 emission_notes: Vec::new(),
+                leaf_matches: Vec::new(),
             };
         }
 
@@ -725,6 +734,7 @@ impl<'a> RuleDebugger<'a> {
             precision_details: precision_detail_lines(Some(composite), None),
             low_value_any: composite_is_low_value_any(composite),
             emission_notes: Vec::new(),
+            leaf_matches: Vec::new(),
         }
     }
 
@@ -1742,7 +1752,10 @@ pub(crate) fn format_debug_output(results: &[RuleDebugResult]) -> String {
     let mut not_matched_count = 0;
 
     for result in results {
-        if result.matched {
+        // A rule that fires only on a nested leaf is a match: the scan
+        // reports it, even though the top-level trace below does not.
+        let matched_in_leaf = !result.matched && !result.leaf_matches.is_empty();
+        if result.matched || matched_in_leaf {
             matched_count += 1;
         } else {
             not_matched_count += 1;
@@ -1751,6 +1764,8 @@ pub(crate) fn format_debug_output(results: &[RuleDebugResult]) -> String {
         // Rule header
         let status = if result.matched {
             "MATCHED".green().bold()
+        } else if matched_in_leaf {
+            "MATCHED IN LEAF".green().bold()
         } else {
             "NOT MATCHED".red().bold()
         };
@@ -1780,6 +1795,16 @@ pub(crate) fn format_debug_output(results: &[RuleDebugResult]) -> String {
         // or removed the finding.
         for note in &result.emission_notes {
             output.push_str(&format!("  {} {}\n", "Emission:".yellow().bold(), note));
+        }
+
+        for leaf in &result.leaf_matches {
+            output.push_str(&format!("  {} {}\n", "Fires in leaf:".green().bold(), leaf));
+        }
+        if matched_in_leaf {
+            output.push_str(&format!(
+                "  {} conditions below trace the top-level file only\n",
+                "Note:".yellow().bold()
+            ));
         }
 
         if let Some(precision) = result.precision {

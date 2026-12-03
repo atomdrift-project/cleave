@@ -133,7 +133,7 @@ pub fn run(
         capability_mapper,
         &prepared.report,
         eval_data,
-        platforms,
+        platforms.clone(),
         inline_yara_ref,
         ctx.parsed,
     );
@@ -175,6 +175,47 @@ pub fn run(
         }
     }
 
+    // A real scan analyzes each decoded payload of a file (a string table, a
+    // base64 blob, an overlay) as its own leaf, and a rule can fire only
+    // there. The trace above covers the top-level file alone, so a rule it
+    // reports NOT MATCHED is checked against a production analysis of the
+    // target. Archives already go through the archive pipeline above.
+    let unmatched = results
+        .iter()
+        .any(|r| !r.matched && r.skipped_reason.is_none());
+    if unmatched && !file_type.is_archive() {
+        let options = crate::AnalysisOptions {
+            platforms,
+            ..Default::default()
+        };
+        match crate::pipeline::analyze_file_with_engine(path, &options, &engine, None, None) {
+            Ok(full) => {
+                for result in results.iter_mut().filter(|r| !r.matched) {
+                    result.leaf_matches = leaf_matches(&full, &result.rule_id);
+                }
+            }
+            Err(error) => eprintln!("Warning: production cross-check failed: {error:#}"),
+        }
+    }
+
     // Format and return output
     Ok(test_rules::format_debug_output(&results))
+}
+
+/// The nested leaves of `report` where `rule_id` was emitted, each with the
+/// criticality it got there.
+fn leaf_matches(report: &crate::types::AnalysisReport, rule_id: &str) -> Vec<String> {
+    report
+        .files
+        .iter()
+        .filter(|file| file.path != report.target.path)
+        .filter_map(|file| {
+            let finding = file.findings.iter().find(|f| f.id.as_str() == rule_id)?;
+            Some(format!(
+                "{} ({})",
+                file.path,
+                format!("{:?}", finding.crit).to_lowercase()
+            ))
+        })
+        .collect()
 }

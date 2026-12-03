@@ -277,6 +277,24 @@ fn leaf_returns_exact_location() {
 }
 
 #[test]
+fn anonymous_leaf_locations_join_the_file_but_keep_their_own_leaf() {
+    for leaf in [
+        "anon:##pe@0x2bff",
+        "anon:##shell@0x1f40",
+        "anon:##base64@0x200",
+        "anon:##elf@0x10##pe@0x20",
+        "anon:##elf@0x10##xor@0x20",
+    ] {
+        assert_eq!(Scope::File.key(Some(leaf), &[], ""), "", "{leaf}");
+        assert_eq!(Scope::Leaf.key(Some(leaf), &[], ""), leaf, "{leaf}");
+    }
+    assert_ne!(
+        Scope::Leaf.key(Some("anon:##pe@0x2bff"), &[], ""),
+        Scope::Leaf.key(Some("anon:##pe@0xd1ed"), &[], "")
+    );
+}
+
+#[test]
 fn leaf_collapses_byte_offset_locations_to_containing_unit() {
     // Byte offsets identify where evidence was found inside the
     // leaf; they are not separate analysis-tree leaves.

@@ -5,7 +5,7 @@
 //! - AST-based extraction for source files
 //! - Multiple encoding detection (UTF-8, UTF-16, base64, etc.)
 //! - String classification (URLs, IPs, emails, paths, shell commands)
-//! - Layer filtering (e.g., --layer upx@0 for UPX-unpacked content)
+//! - Layer filtering (e.g., --layer upx@0x0 for UPX-unpacked content)
 
 use crate::Engine;
 use crate::analyzers::{FileType, detect_file_type};

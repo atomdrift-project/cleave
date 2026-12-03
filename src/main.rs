@@ -330,6 +330,9 @@ fn run() -> Result<()> {
 
     let disabled = args.disabled_components();
     apply_runtime_overrides(args.traits_dir.as_deref());
+    if let Some(dir) = args.leaves_dir.clone() {
+        cleave::leaves::set_sink(dir);
+    }
     // The rule feed: `--feed`, else the best the login opens. A named paid
     // feed with no login is asked for one here, once, rather than by
     // whichever rules download would otherwise need it first. `cleave login`

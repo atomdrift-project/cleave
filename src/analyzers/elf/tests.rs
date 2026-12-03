@@ -297,58 +297,6 @@ fn test_non_upx_data_no_upx_finding() {
 }
 
 #[test]
-fn test_upx_path_encoding_format() {
-    use crate::types::file_analysis::encode_upx_path;
-
-    // Test basic path encoding
-    assert_eq!(
-        encode_upx_path("/path/to/file.elf"),
-        "/path/to/file.elf!!upx@0"
-    );
-
-    // Test path with special characters
-    assert_eq!(
-        encode_upx_path("/tmp/test-file_v1.2.elf"),
-        "/tmp/test-file_v1.2.elf!!upx@0"
-    );
-
-    // Test path that already has archive delimiter
-    assert_eq!(
-        encode_upx_path("archive.zip!!inner.elf"),
-        "archive.zip!!inner.elf!!upx@0"
-    );
-}
-
-#[test]
-fn test_upx_file_analysis_fields() {
-    use crate::types::file_analysis::{FileAnalysis, encode_upx_path};
-
-    // Create a FileAnalysis as if from UPX unpacking
-    let parent_path = "/test/sample.elf";
-    let virtual_path = encode_upx_path(parent_path);
-
-    let mut file = FileAnalysis::new(
-        1, // id (unpacked is typically id=1)
-        virtual_path.clone(),
-        "elf".to_string(),
-        "abc123def456".to_string(),
-        1000,
-    );
-    file.parent_id = Some(0);
-    file.depth = 1;
-    file.encoding = Some(vec!["upx".to_string()]);
-    file.compute_summary();
-
-    // Verify all UPX-specific fields
-    assert_eq!(file.id, 1);
-    assert_eq!(file.path, "/test/sample.elf!!upx@0");
-    assert_eq!(file.parent_id, Some(0));
-    assert_eq!(file.depth, 1);
-    assert_eq!(file.encoding, Some(vec!["upx".to_string()]));
-    assert_eq!(file.file_type, "elf");
-}
-
-#[test]
 fn test_upx_tampered_magic_detection() {
     // Test tampered UPX magic variants (APX!, BPX!, etc.)
     let mut data_apx = vec![0u8; 256];

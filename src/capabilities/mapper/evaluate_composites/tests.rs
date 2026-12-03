@@ -57,7 +57,7 @@ traits:
         },
         crate::types::FileAnalysis {
             id: 2,
-            path: "bundle.zip!!reference.json##hex@100".into(),
+            path: "bundle.zip!!reference.json##hex@0x64".into(),
             parent_id: Some(1),
             depth: 2,
             findings: vec![command.clone()],
@@ -72,14 +72,14 @@ traits:
         },
         crate::types::FileAnalysis {
             id: 4,
-            path: "bundle.zip!!public/shell.php##hex@0".into(),
+            path: "bundle.zip!!public/shell.php##hex@0x0".into(),
             parent_id: Some(3),
             depth: 2,
             findings: vec![command],
             ..Default::default()
         },
     ];
-    mapper.recheck_decoded_file_exclusions(&mut report);
+    mapper.recheck_anonymous_leaf_exclusions(&mut report);
     assert!(report.files[1].findings.is_empty());
     assert_eq!(report.files[2].findings.len(), 1);
     assert_eq!(report.files[3].findings.len(), 1);
@@ -842,7 +842,7 @@ traits:
     let file = write_test_traits(yaml);
     let mapper =
         super::super::CapabilityMapper::from_yaml(file.path()).expect("load path-trait mapper");
-    let path = "bundle.tar.gz!!PayloadsAllTheThings-4.2/payload.php##base64@12";
+    let path = "bundle.tar.gz!!PayloadsAllTheThings-4.2/payload.php##base64@0xc";
     assert!(
         mapper
             .evaluate_path_traits_for_file(path, "php", None)
@@ -1588,7 +1588,7 @@ composite_rules:
     // Parent has the marker, so the depth-two child must be downgraded.
     let child = crate::types::FileAnalysis {
         id: 2,
-        path: "root.zip!!tests/data/bcj_3.bin##embedded:pe@0x1000".to_string(),
+        path: "root.zip!!tests/data/bcj_3.bin##pe@0x1000".to_string(),
         depth: 2,
         file_type: "pe".to_string(),
         findings: vec![make_test_finding(
@@ -1619,7 +1619,7 @@ composite_rules:
     };
     let unaffected_child = crate::types::FileAnalysis {
         id: 5,
-        path: "root.zip!!tests/data/plain.exe##embedded:pe@0x2000".to_string(),
+        path: "root.zip!!tests/data/plain.exe##pe@0x2000".to_string(),
         depth: 2,
         file_type: "pe".to_string(),
         findings: vec![make_test_finding(

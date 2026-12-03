@@ -90,17 +90,16 @@ impl Analyzer for AppleScriptAnalyzer {
         }
 
         // Analyze embedded code in strings
-        let (encoded_layers, plain_findings) =
-            crate::analyzers::embedded_code_detector::process_all_strings(
-                &input.path.display().to_string(),
-                &report.strings,
-                &self.engine,
-                0,
-                Some(&crate::FileType::AppleScript),
-                input.cancellation.as_deref(),
-            );
-        report.files.extend(encoded_layers);
-        report.findings.extend(plain_findings);
+        let layers = crate::analyzers::embedded_code_detector::process_all_strings(
+            &input.path.display().to_string(),
+            &report.strings,
+            &self.engine,
+            0,
+            Some(&crate::FileType::AppleScript),
+            input.cancellation.as_deref(),
+        );
+        report.files.extend(layers);
+        input.mark_parent(&mut report);
 
         self.engine.evaluate_and_merge_findings_with_precomputed(
             &mut report,

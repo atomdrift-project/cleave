@@ -2,7 +2,7 @@
 //!
 //! Extracts symbols (imports, exports, functions) from binary files and source code.
 //! Supports ELF, PE, Mach-O binaries as well as various script languages.
-//! Supports layer filtering (e.g., --layer upx@0 for UPX-unpacked content).
+//! Supports layer filtering (e.g., --layer upx@0x0 for UPX-unpacked content).
 
 use crate::Engine;
 use crate::analyzers::{self, FileType, detect_file_type};

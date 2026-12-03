@@ -34,6 +34,7 @@ fn msg_attachments_attach_as_named_members() {
         &FileType::OleDoc,
         0,
         None,
+        None,
     );
     assert_eq!(report.target.file_type, "msg");
     let files: Vec<(&str, &str, u32)> = report
@@ -87,6 +88,7 @@ fn packaged_executables_are_analyzed_as_members() {
         &doc,
         &FileType::OleDoc,
         0,
+        None,
         None,
     );
     assert_eq!(report.target.file_type, "doc");

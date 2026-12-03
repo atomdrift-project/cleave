@@ -4,7 +4,7 @@
 //! - Binary metrics (entropy, section sizes, import/export counts)
 //! - Source code metrics (lines of code, cyclomatic complexity, etc.)
 //! - Structural metrics (function counts, string statistics)
-//! - Supports layer filtering (e.g., --layer upx@0 for UPX-unpacked content)
+//! - Supports layer filtering (e.g., --layer upx@0x0 for UPX-unpacked content)
 
 use crate::Engine;
 use crate::analyzers::{self, FileType, detect_file_type};

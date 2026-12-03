@@ -44,7 +44,12 @@ impl PdfAnalyzer {
         self
     }
 
-    fn analyze_pdf(&self, file_path: &Path, data: &[u8]) -> AnalysisReport {
+    fn analyze_pdf(
+        &self,
+        file_path: &Path,
+        data: &[u8],
+        lineage: Option<&crate::analyzers::Lineage>,
+    ) -> AnalysisReport {
         let mut hasher = Sha256::new();
         hasher.update(data);
         let sha256 = hex::encode(hasher.finalize());
@@ -57,6 +62,7 @@ impl PdfAnalyzer {
             architectures: None,
         };
         let mut report = AnalysisReport::new(target);
+        crate::analyzers::Lineage::mark(lineage, &mut report);
         report.metadata.tools_used.push("pdf-analyzer".to_string());
 
         // Filefacts's dual-emission inside `evaluate_and_merge_findings`
@@ -151,8 +157,8 @@ impl PdfAnalyzer {
             let object_label = payload
                 .source_object_id
                 .map_or_else(|| "anon".to_string(), |id| format!("object{id}"));
-            let member_path = format!("javascript@{}", payload.offset);
-            let virtual_path_str = format!("{doc_name}##{member_path}");
+            let virtual_path_str = crate::types::leaf_path(doc_name, "javascript", payload.offset);
+            let member_path = &virtual_path_str[doc_name.len() + 2..];
             let virtual_path = Path::new(&virtual_path_str);
 
             // filefacts is the string-extraction authority and the source
@@ -175,7 +181,7 @@ impl PdfAnalyzer {
                     sub_report,
                     js_bytes,
                     FileType::JavaScript,
-                    &member_path,
+                    member_path,
                     &virtual_path_str,
                     &self.engine,
                 ),
@@ -261,12 +267,12 @@ impl Default for PdfAnalyzer {
 
 impl Analyzer for PdfAnalyzer {
     fn analyze_input(&self, input: &AnalysisInput<'_>) -> Result<AnalysisReport> {
-        Ok(self.analyze_pdf(input.path, input.data))
+        Ok(self.analyze_pdf(input.path, input.data, input.lineage.as_ref()))
     }
 
     fn analyze(&self, file_path: &Path) -> Result<AnalysisReport> {
         let data = std::fs::read(file_path)?;
-        Ok(self.analyze_pdf(file_path, &data))
+        Ok(self.analyze_pdf(file_path, &data, None))
     }
 }
 
@@ -364,7 +370,7 @@ mod tests {
     fn pdf_with_inline_javascript_emits_subfile() {
         let pdf = b"%PDF-1.5\n5 0 obj << /Type /Action /S /JavaScript /JS (app.alert('hi from inline')) >> endobj\n%%EOF";
         let analyzer = PdfAnalyzer::new();
-        let report = analyzer.analyze_pdf(Path::new("/tmp/inline.pdf"), pdf);
+        let report = analyzer.analyze_pdf(Path::new("/tmp/inline.pdf"), pdf, None);
         assert!(
             !report.files.is_empty(),
             "expected at least one JS sub-file entry, got {} files",
@@ -410,7 +416,7 @@ mod tests {
         pdf.extend_from_slice(&flate);
         pdf.extend_from_slice(b"\nendstream endobj\n%%EOF\n");
         let analyzer = PdfAnalyzer::new();
-        let report = analyzer.analyze_pdf(Path::new("/tmp/stream.pdf"), &pdf);
+        let report = analyzer.analyze_pdf(Path::new("/tmp/stream.pdf"), &pdf, None);
         assert!(
             !report.files.is_empty(),
             "expected JS sub-file for FlateDecode'd /JS stream, got {} files",
@@ -431,7 +437,7 @@ mod tests {
     fn pdf_without_javascript_has_no_subfiles() {
         let pdf = b"%PDF-1.5\n5 0 obj << /Type /Page /MediaBox [0 0 100 100] >> endobj\n%%EOF";
         let analyzer = PdfAnalyzer::new();
-        let report = analyzer.analyze_pdf(Path::new("/tmp/nojs.pdf"), pdf);
+        let report = analyzer.analyze_pdf(Path::new("/tmp/nojs.pdf"), pdf, None);
         assert!(
             report.files.is_empty(),
             "expected no sub-files for PDF without JavaScript, got {:?}",
@@ -449,7 +455,7 @@ mod tests {
                     8 0 obj << /Type /Action /S /JavaScript /JS (var second = 2;) >> endobj\n\
                     %%EOF";
         let analyzer = PdfAnalyzer::new();
-        let report = analyzer.analyze_pdf(Path::new("/tmp/two.pdf"), pdf);
+        let report = analyzer.analyze_pdf(Path::new("/tmp/two.pdf"), pdf, None);
         let paths: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(
             report.files.len(),
@@ -476,7 +482,7 @@ mod tests {
             (function pwn() { eval(atob('YWxlcnQoMSk=')); document.write('x'); }) \
             >> endobj\n%%EOF";
         let analyzer = PdfAnalyzer::new();
-        let report = analyzer.analyze_pdf(Path::new("/tmp/realjs.pdf"), pdf);
+        let report = analyzer.analyze_pdf(Path::new("/tmp/realjs.pdf"), pdf, None);
         assert_eq!(report.files.len(), 1);
         let js_file = &report.files[0];
         // file_type was set by AnalysisInput::with_strings(... JavaScript).
@@ -512,7 +518,7 @@ mod tests {
             (function pwn() { eval(atob('YWxlcnQoMSk=')); document.write('x'); }) \
             >> endobj\n%%EOF";
         let analyzer = PdfAnalyzer::new();
-        let report = analyzer.analyze_pdf(Path::new("/tmp/loc.pdf"), pdf);
+        let report = analyzer.analyze_pdf(Path::new("/tmp/loc.pdf"), pdf, None);
         // Walk every top-level finding's evidence list. Any evidence
         // whose location was set by the sub-file path must start with
         // the expected prefix.

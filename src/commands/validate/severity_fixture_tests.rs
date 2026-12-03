@@ -125,7 +125,7 @@ fn severity_uses_members_and_ignores_scores_and_filtered_findings() {
     report.finalize();
     assert_eq!(report_severity(&report).unwrap(), Criticality::Baseline);
     let mut member = report.files[0].clone();
-    member.path = "bundle.zip!!member.js##base64@1".into();
+    member.path = "bundle.zip!!member.js##base64@0x1".into();
     let mut finding = cleave::types::Finding::new("test", Default::default(), "test", 1.0);
     finding.crit = Criticality::Hostile;
     member.findings.push(finding);

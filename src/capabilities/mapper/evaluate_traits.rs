@@ -338,7 +338,9 @@ impl super::CapabilityMapper {
         Some(cache)
     }
 
-    fn boolean_ast_queries<'a>(&'a self) -> &'a FxHashSet<String> {
+    pub(in crate::capabilities) fn boolean_ast_queries<'a>(&'a self) -> &'a FxHashSet<String> {
+        // Read before the cell is touched: a cold build fans out.
+        let eval_flags = self.trait_eval_flags();
         self.boolean_ast_queries.get_or_init(|| {
             let mut requirements: FxHashMap<&str, bool> = FxHashMap::default();
             let mut add = |condition: &'a Condition, full: bool| {
@@ -347,7 +349,7 @@ impl super::CapabilityMapper {
                 }
             };
             for (idx, t) in self.rules.loaded_traits() {
-                let full = self.trait_eval_flags()[idx]
+                let full = eval_flags[idx]
                     & (super::flags::NEEDS_COUNT | super::flags::NEEDS_LOCATIONS)
                     != 0;
                 add(&t.r#if, full);

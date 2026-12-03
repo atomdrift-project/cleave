@@ -16,11 +16,13 @@ use std::sync::Arc;
 ///
 /// For languages with tree-sitter support, extracts symbols via AST.
 /// For all files, extracts strings and runs trait matching.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct GenericAnalyzer {
     file_type: FileType,
     engine: crate::Engine,
     detect_embedded: bool,
+    /// Where the source sits when it is a leaf of another file.
+    lineage: Option<crate::analyzers::Lineage>,
 }
 
 impl GenericAnalyzer {
@@ -31,6 +33,7 @@ impl GenericAnalyzer {
             file_type,
             engine: crate::Engine::empty(),
             detect_embedded: true,
+            lineage: None,
         }
     }
 
@@ -45,6 +48,14 @@ impl GenericAnalyzer {
     /// embedded detection at depth zero inside the fallback analyzer.
     pub(crate) fn without_embedded_detection(mut self) -> Self {
         self.detect_embedded = false;
+        self
+    }
+
+    /// Mark the analyzed source as a leaf of a `parent` file, decoded out of
+    /// it through `encoding` when it was: its rules read `parent.type` and
+    /// `file.encoding`.
+    pub(crate) fn with_parent(mut self, parent: FileType, encoding: Option<Vec<String>>) -> Self {
+        self.lineage = Some(crate::analyzers::Lineage::new(parent, encoding));
         self
     }
 
@@ -84,7 +95,7 @@ impl GenericAnalyzer {
 
     /// Analyze `content` as this analyzer's file type, forcing it instead of
     /// identifying from `file_path`. A decoded layer's virtual path
-    /// (`x.bat##batch-expansion@0`) names no real extension, so identifying
+    /// (`x.bat##batch-expansion@0x0`) names no real extension, so identifying
     /// from it reports the layer's own content as mismatching its "extension".
     pub(crate) fn analyze_source_as_configured(
         &self,
@@ -157,6 +168,7 @@ impl GenericAnalyzer {
         tracing::debug!("GenericAnalyzer: Target created in {:?}", start.elapsed());
 
         let mut report = AnalysisReport::new(target);
+        crate::analyzers::Lineage::mark(self.lineage.as_ref(), &mut report);
         let eval_bytes = analysis_bytes
             .or(original_bytes)
             .unwrap_or(content.as_bytes());
@@ -187,9 +199,8 @@ impl GenericAnalyzer {
                 if let Some(files) = crate::analyzers::utils::analyze_embedded_as_child(
                     &bytes,
                     host,
-                    &image.family,
-                    &image.display_kind(),
-                    image.offset,
+                    self.file_type,
+                    &image,
                     self.engine.clone(),
                     None,
                     &report.analysis_gaps,
@@ -286,7 +297,7 @@ impl GenericAnalyzer {
             if self.detect_embedded {
                 // Analyze embedded code in strings
                 let t_embedded = std::time::Instant::now();
-                let (encoded_layers, plain_findings) =
+                let layers =
                     crate::analyzers::embedded_code_detector::process_all_strings_with_host(
                         &file_path.display().to_string(),
                         &report.strings,
@@ -297,14 +308,14 @@ impl GenericAnalyzer {
                         false,
                         (self.file_type == FileType::Batch).then_some(content),
                     );
-                report.files.extend(encoded_layers);
-                report.findings.extend(plain_findings);
+                report.files.extend(layers);
                 // HTML script islands can carry a complete literal-table program;
                 // extracting its individual strings loses the reconstruction order.
                 if matches!(self.file_type, FileType::Html | FileType::Vbs) {
                     report.files.extend(
                     crate::analyzers::embedded_code_detector::analyze_script_deobfuscation_layers(
                         &file_path.display().to_string(),
+                        self.file_type,
                         content,
                         &self.engine,
                         0,
@@ -318,6 +329,7 @@ impl GenericAnalyzer {
                     report.files.extend(
                         crate::analyzers::embedded_code_detector::analyze_batch_expansion_layer(
                             &file_path.display().to_string(),
+                            self.file_type,
                             eval_bytes,
                             &self.engine,
                         ),
@@ -711,7 +723,12 @@ pub(crate) fn peel_nested_encoding(value: &str, chain: Vec<String>) -> (String, 
 
 impl Analyzer for GenericAnalyzer {
     fn analyze_input(&self, input: &AnalysisInput<'_>) -> Result<AnalysisReport> {
-        if self.file_type == FileType::Cfml
+        // A leaf's input says where it sits.
+        let this = &Self {
+            lineage: input.lineage.clone().or_else(|| self.lineage.clone()),
+            ..self.clone()
+        };
+        if this.file_type == FileType::Cfml
             && let Some(decoded) = unpack::cfml::decrypt_template(input.data)
         {
             let content = String::from_utf8_lossy(&decoded);
@@ -720,14 +737,14 @@ impl Analyzer for GenericAnalyzer {
                 input.path,
                 &decoded,
             );
-            let report = self.analyze_source_internal(
+            let report = this.analyze_source_internal(
                 input.path,
                 &content,
                 Some(source_ctx.text_rows()),
                 Some(input.data),
                 Some(&decoded),
                 input.sha256.clone(),
-                self.engine.compact_members(),
+                this.engine.compact_members(),
                 Some(&source_ctx),
                 input.cancellation.as_ref(),
             );
@@ -740,26 +757,26 @@ impl Analyzer for GenericAnalyzer {
         let source_ctx = input.parsed_ctx.or(fallback.as_ref());
         // A model is gigabytes of weights past its header. Rules see the
         // header; the parts worth reading are analyzed as decoded layers.
-        let header = (self.file_type == FileType::Gguf).then(|| {
+        let header = (this.file_type == FileType::Gguf).then(|| {
             crate::extractors::encoded_payload::gguf_header(
                 source_ctx.map(|c| &c.parsed),
                 input.data,
             )
         });
         let content = String::from_utf8_lossy(header.unwrap_or(input.data));
-        let mut report = self.analyze_source_internal(
+        let mut report = this.analyze_source_internal(
             input.path,
             &content,
             Some(input.strings),
             Some(input.data),
             header,
             input.sha256.clone(),
-            self.engine.compact_members(),
+            this.engine.compact_members(),
             source_ctx,
             input.cancellation.as_ref(),
         );
-        if self.detect_embedded
-            && self.file_type == FileType::DosCom
+        if this.detect_embedded
+            && this.file_type == FileType::DosCom
             && let Some(unpack::dos_word_xor::Decoded {
                 offset,
                 recipe,
@@ -767,10 +784,10 @@ impl Analyzer for GenericAnalyzer {
             }) = unpack::dos_word_xor::decode(input.data)
         {
             let encoding = vec![recipe.name().to_owned()];
-            let name = crate::types::encode_decoded_path(
+            let name = crate::types::leaf_path(
                 &input.path.display().to_string(),
-                &encoding,
-                offset,
+                recipe.name(),
+                offset as u64,
             );
             let path = Path::new(&name);
             let child_ctx = crate::analysis_context::AnalysisContext::open_with(
@@ -779,7 +796,7 @@ impl Analyzer for GenericAnalyzer {
                 &decoded,
             );
             let child = GenericAnalyzer::new(FileType::DosCom)
-                .with_engine(self.engine.clone())
+                .with_engine(this.engine.clone())
                 .without_embedded_detection();
             let text = String::from_utf8_lossy(&decoded);
             let child_report = child.analyze_source_internal(
@@ -789,16 +806,15 @@ impl Analyzer for GenericAnalyzer {
                 Some(&decoded),
                 Some(&decoded),
                 None,
-                self.engine.compact_members(),
+                this.engine.compact_members(),
                 Some(&child_ctx),
                 input.cancellation.as_ref(),
             );
-            let (mut entry, _, _) = child_report.into_file_analysis(0, &self.engine);
-            entry.path = name;
-            entry.depth = input.depth.saturating_add(1);
-            entry.encoding = Some(encoding);
-            entry.compute_summary();
-            report.files.push(entry);
+            let mut child_report = child_report;
+            child_report.encoding = Some(encoding);
+            let (leaf, _) =
+                child_report.into_leaf(&this.engine, name, input.depth.saturating_add(1), &decoded);
+            report.files.push(leaf);
         }
         // A static library is an `ar` archive: filefacts lists its members
         // and the archive analyzer reads them, so a payload stored there

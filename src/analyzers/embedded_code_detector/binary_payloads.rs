@@ -118,8 +118,8 @@ pub(super) fn detect_base64_binary(
         return Vec::new();
     }
     let offset = string_info.offset.unwrap_or(0);
-    let virtual_path = format!("{}##base64@{:#x}", parent_path, offset);
-    let sha256 = crate::analyzers::utils::calculate_sha256(&decoded);
+    let virtual_path = crate::types::leaf_path(parent_path, "base64", offset);
+    let sha256 = crate::leaves::digest(&decoded);
 
     // Encoding plus archive magic establishes a format property, not evasion.
     // Use the same archive classification as payload_magic so formats such as
@@ -171,37 +171,38 @@ pub(super) fn detect_base64_binary(
         downgraded: false,
     };
 
-    let mut entry = FileAnalysis::new(
-        0,
-        virtual_path.clone(),
-        inner_type.to_string(),
-        sha256,
-        decoded.len() as u64,
-    );
-    entry.depth = depth + 1;
-    entry.encoding = Some(vec!["base64".to_string()]);
-    entry.findings = vec![finding];
-    entry.compute_summary();
-
-    // For container payloads (gz / zip / tar / xz / bz2 / elf / pe),
-    // hand the decoded bytes to the unified sub-file dispatcher so
-    // the archive is walked and its members get the full analyzer
-    // treatment — this is how shell→base64→tar.gz→python reaches
-    // the innermost python file. Source-language payloads (Python /
-    // Shell / JS in raw base64) are handled by the embedded-code
-    // path immediately above and don't go through this dispatcher.
-    let mut out = vec![entry];
-    if let Some(inner_file_type) = inner_type_to_file_type(inner_type, &decoded, &virtual_path) {
-        let sub_entries = crate::analyzers::subfile::analyze_subfile_bytes(
-            &decoded,
-            &virtual_path,
-            inner_file_type,
-            &format!("embedded@{:#x}", offset),
-            depth + 1,
-            engine,
-        );
-        out.extend(sub_entries);
+    // A container payload (gz / zip / tar / xz / bz2 / elf / pe) goes to the
+    // sub-file dispatcher, so the archive is walked and its members get the
+    // full analyzer treatment: this is how shell→base64→tar.gz→python reaches
+    // the innermost python file. Source-language payloads are handled by the
+    // embedded-code path. The payload is one leaf either way: the analyzed
+    // entry when there is one, carrying the finding that names it.
+    let mut out = inner_type_to_file_type(inner_type, &decoded, &virtual_path)
+        .map(|file_type| {
+            crate::analyzers::subfile::analyze_subfile_bytes(
+                &decoded,
+                &virtual_path,
+                file_type,
+                &format!("embedded@{:#x}", offset),
+                depth,
+                engine,
+            )
+        })
+        .unwrap_or_default();
+    if out.is_empty() {
+        out.push(FileAnalysis::new(
+            0,
+            virtual_path,
+            inner_type.to_string(),
+            sha256,
+            decoded.len() as u64,
+        ));
+        out[0].depth = depth + 1;
     }
+    let leaf = &mut out[0];
+    leaf.encoding = Some(vec!["base64".to_string()]);
+    leaf.findings.push(finding);
+    leaf.compute_summary();
     out
 }
 

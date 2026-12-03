@@ -280,9 +280,8 @@ impl ElfAnalyzer {
                 if let Some(files) = crate::analyzers::utils::analyze_embedded_as_child(
                     &bytes,
                     &host_path,
-                    &image.family,
-                    &image.display_kind(),
-                    image.offset,
+                    crate::analyzers::FileType::Elf,
+                    &image,
                     self.engine.clone(),
                     None, // YARA handled by child
                     &report.analysis_gaps,
@@ -318,17 +317,15 @@ impl ElfAnalyzer {
         tools_used.push("stng".to_string());
 
         // Analyze embedded code in strings
-        let (encoded_layers, plain_findings) =
-            crate::analyzers::embedded_code_detector::process_all_strings(
-                &logical_path.display().to_string(),
-                &report.strings,
-                &self.engine,
-                0,
-                Some(&crate::FileType::Elf),
-                self.cancellation.as_deref(),
-            );
-        report.files.extend(encoded_layers);
-        report.findings.extend(plain_findings);
+        let layers = crate::analyzers::embedded_code_detector::process_all_strings(
+            &logical_path.display().to_string(),
+            &report.strings,
+            &self.engine,
+            0,
+            Some(&crate::FileType::Elf),
+            self.cancellation.as_deref(),
+        );
+        report.files.extend(layers);
 
         // Emit recursive-scan counters. Mirrors pe.rs — embedded
         // payload discovery is cleave-side recursive work, not
@@ -521,7 +518,7 @@ impl ElfAnalyzer {
         precomputed_sha256: Option<&str>,
         ctx: &Ctx<'a>,
     ) -> AnalysisReport {
-        use crate::types::file_analysis::encode_upx_path;
+        use crate::types::file_analysis::leaf_path;
         use crate::upx::UPXDecompressor;
 
         if !unpack::upx::is_packed(data) {
@@ -573,6 +570,15 @@ impl ElfAnalyzer {
                         &unpacked_ctx,
                     );
                     let mut unpacked_report = unpacked_report;
+                    // The unpacked image is a leaf of the packed file: its
+                    // rules see that parent and the `upx` step that made it.
+                    crate::analyzers::Lineage::mark(
+                        Some(&crate::analyzers::Lineage::new(
+                            crate::analyzers::FileType::Elf,
+                            Some(vec!["upx".to_string()]),
+                        )),
+                        &mut unpacked_report,
+                    );
                     self.engine.evaluate_and_merge_findings_with_precomputed(
                         &mut unpacked_report,
                         &unpacked_data,
@@ -586,19 +592,13 @@ impl ElfAnalyzer {
                         None,
                     );
 
-                    // Create separate FileAnalysis for unpacked layer
-                    let unpacked_sha256 = crate::analyzers::utils::calculate_sha256(&unpacked_data);
-                    let virtual_path = encode_upx_path(&file_path.display().to_string());
-
-                    let (mut unpacked_file, unpacked_nested, _) =
-                        unpacked_report.into_file_analysis(0, &self.engine);
-                    unpacked_file.path = virtual_path;
-                    unpacked_file.sha256 = unpacked_sha256;
-                    unpacked_file.size = unpacked_data.len() as u64;
-                    unpacked_file.depth = 1;
+                    let (mut unpacked_file, unpacked_nested) = unpacked_report.into_leaf(
+                        &self.engine,
+                        leaf_path(&file_path.display().to_string(), "upx", 0),
+                        1,
+                        &unpacked_data,
+                    );
                     unpacked_file.parent_id = Some(0);
-                    unpacked_file.encoding = Some(vec!["upx".to_string()]);
-                    unpacked_file.compute_summary();
 
                     // The packed wrapper represents the executable users see, so
                     // its findings include the behavior exposed by the UPX layer
@@ -652,6 +652,7 @@ impl Analyzer for ElfAnalyzer {
             input.sha256.as_deref(),
             ctx,
         );
+        input.mark_parent(&mut report);
 
         // Post-processing
         self.engine.evaluate_and_merge_findings_with_precomputed(

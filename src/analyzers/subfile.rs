@@ -76,20 +76,17 @@ pub fn analyze_subfile_bytes(
         // reached through fewer layers analyzes this payload. Leave an entry
         // carrying the gap: the parent's report must not be cached as if
         // the payload had been analyzed and found empty.
-        return vec![nesting_limited_entry(
-            bytes,
-            virtual_path,
-            file_type,
-            child_depth,
-        )];
+        let entry = bare_entry(bytes, virtual_path, file_type, child_depth);
+        entry
+            .analysis_gaps
+            .record(crate::types::AnalysisGap::NestingLimit);
+        return vec![entry];
     }
 
     let Some(analyzer) = pick_analyzer(file_type, engine) else {
-        tracing::debug!(
-            ?file_type,
-            "no analyzer available for sub-file type; skipping",
-        );
-        return Vec::new();
+        // A file nothing analyzes is still a file.
+        tracing::debug!(?file_type, virtual_path, "no analyzer for sub-file type");
+        return vec![bare_entry(bytes, virtual_path, file_type, child_depth)];
     };
 
     // Construct the AnalysisInput against the virtual path so the
@@ -109,28 +106,26 @@ pub fn analyze_subfile_bytes(
     report.dedupe_findings();
     let doomed = engine.rules().doomed_low_value_ids(&report.findings);
     crate::context::capture(&mut report, bytes, file_type, &doomed);
-    flatten_subreport(report, virtual_path, location_prefix, child_depth, engine)
+    flatten_subreport(
+        report,
+        bytes,
+        virtual_path,
+        location_prefix,
+        child_depth,
+        engine,
+    )
 }
 
-/// The entry for a payload left unanalyzed at the nesting ceiling.
-fn nesting_limited_entry(
-    bytes: &[u8],
-    virtual_path: &str,
-    file_type: FileType,
-    depth: u32,
-) -> FileAnalysis {
-    use sha2::Digest;
+/// The entry for a payload left unanalyzed: what it is, and nothing more.
+fn bare_entry(bytes: &[u8], virtual_path: &str, file_type: FileType, depth: u32) -> FileAnalysis {
     let mut entry = FileAnalysis::new(
         0,
         virtual_path.to_string(),
         file_type.report_file_type(),
-        hex::encode(sha2::Sha256::digest(bytes)),
+        crate::leaves::digest(bytes),
         bytes.len() as u64,
     );
     entry.depth = depth;
-    entry
-        .analysis_gaps
-        .record(crate::types::AnalysisGap::NestingLimit);
     entry
 }
 
@@ -244,16 +239,15 @@ pub(crate) fn pick_analyzer(
 ///   `child_depth` so the lineage stays correct.
 fn flatten_subreport(
     report: crate::types::AnalysisReport,
+    bytes: &[u8],
     virtual_path: &str,
     location_prefix: &str,
     child_depth: u32,
     engine: &crate::Engine,
 ) -> Vec<FileAnalysis> {
-    let (mut primary, nested, _archive) = report.into_file_analysis(0, engine);
-    primary.path = virtual_path.to_string();
-    primary.depth = child_depth;
+    let (mut primary, nested) =
+        report.into_leaf(engine, virtual_path.to_string(), child_depth, bytes);
     tag_findings(&mut primary, location_prefix);
-    primary.compute_summary();
 
     let mut out = Vec::with_capacity(1 + nested.len());
     out.push(primary);
@@ -322,20 +316,28 @@ mod tests {
         );
     }
 
-    /// Unknown FileType returns empty — no analyzer to dispatch to.
-    /// Caller stays intact.
+    /// A payload no analyzer reads is still a file: named, typed, hashed.
     #[test]
-    fn unknown_filetype_returns_empty() {
+    fn unknown_filetype_is_still_a_file() {
         let engine = crate::Engine::empty();
+        let bytes = b"\x00\x00\x00\x00";
         let result = analyze_subfile_bytes(
-            b"\x00\x00\x00\x00",
-            "x.bin",
+            bytes,
+            "x.bin##xor@0x0",
             FileType::Unknown,
             "unknown-test",
             0,
             &engine,
         );
-        assert!(result.is_empty());
+        assert_eq!(result.len(), 1);
+        let file = &result[0];
+        assert_eq!(file.path, "x.bin##xor@0x0");
+        assert_eq!(file.depth, 1);
+        assert_eq!(
+            file.sha256,
+            crate::analyzers::utils::calculate_sha256(bytes)
+        );
+        assert!(file.findings.is_empty());
     }
 
     /// Source-language path: a tiny Python snippet routes through

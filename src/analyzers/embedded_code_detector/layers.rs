@@ -287,7 +287,7 @@ pub(crate) fn analyze_decoded_script_layer(
     decoded: &str,
     offset: u64,
     file_type: FileType,
-    encoding_chain: Vec<String>,
+    lineage: &crate::analyzers::Lineage,
     engine: &crate::Engine,
     current_depth: usize,
     emit_encoded_powershell: bool,
@@ -295,14 +295,8 @@ pub(crate) fn analyze_decoded_script_layer(
     if current_depth >= MAX_DECODE_DEPTH || decoded.len() < MIN_ENCODED_SIZE {
         return None;
     }
-    // Keep EncodedCommand paths on the historical hex-offset form so existing
-    // `##base64-utf16le@0x…` layers compare against B2. Other script payloads
-    // use the shared decoded-path encoder.
-    let virtual_path = if emit_encoded_powershell {
-        format!("{}##base64-utf16le@{:#x}", parent_path, offset)
-    } else {
-        encode_decoded_path(parent_path, &encoding_chain, offset as usize)
-    };
+    let kind = lineage.encoding.as_deref().unwrap_or_default().join("+");
+    let virtual_path = leaf_path(parent_path, &kind, offset);
 
     // Language comes from stng's deobfuscator (or the EncodedCommand
     // fallback), not the virtual path — force the grammar.
@@ -310,16 +304,18 @@ pub(crate) fn analyze_decoded_script_layer(
         analyzer
             .with_engine(engine.clone())
             .without_embedded_detection()
-            .with_encoded_context(encoding_chain.clone())
+            .with_parent(lineage.parent, lineage.encoding.clone())
             .analyze_source_as_configured(Path::new(&virtual_path), decoded)
     } else if file_type == FileType::Vbs {
         super::super::generic::GenericAnalyzer::new(file_type)
             .with_engine(engine.clone())
             .without_embedded_detection()
+            .with_parent(lineage.parent, lineage.encoding.clone())
             .analyze_source_as_configured(Path::new(&virtual_path), decoded)
     } else if file_type == FileType::Batch {
         super::super::generic::GenericAnalyzer::new(file_type)
             .with_engine(engine.clone())
+            .with_parent(lineage.parent, lineage.encoding.clone())
             .analyze_source_as_configured(Path::new(&virtual_path), decoded)
     } else {
         return None;
@@ -334,12 +330,13 @@ pub(crate) fn analyze_decoded_script_layer(
     }
     capture_layer_context(&mut report, decoded.as_bytes(), file_type, engine);
 
-    let (mut entry, _, _) = report.into_file_analysis(0, engine);
-    entry.path = virtual_path;
-    entry.depth = (current_depth + 1) as u32;
-    entry.encoding = Some(encoding_chain);
-    entry.compute_summary();
-    Some(entry)
+    let (leaf, _) = report.into_leaf(
+        engine,
+        virtual_path,
+        (current_depth + 1) as u32,
+        decoded.as_bytes(),
+    );
+    Some(leaf)
 }
 
 /// Turn `stng::script::deobfuscate_script` payloads into embed layers.
@@ -350,6 +347,7 @@ pub(crate) fn analyze_decoded_script_layer(
 /// source layer so AST/trait rules see the payload, not the fragments.
 pub(crate) fn analyze_script_deobfuscation_layers(
     parent_path: &str,
+    host_type: FileType,
     content: &str,
     engine: &crate::Engine,
     current_depth: usize,
@@ -380,7 +378,10 @@ pub(crate) fn analyze_script_deobfuscation_layers(
             &layer.text,
             layer.offset as u64,
             file_type,
-            vec![format!("{language}-literal-program")],
+            &crate::analyzers::Lineage::new(
+                host_type,
+                Some(vec![format!("{language}-literal-program")]),
+            ),
             engine,
             current_depth,
             false,
@@ -403,7 +404,7 @@ pub(crate) fn analyze_script_deobfuscation_layers(
             &result.decoded,
             result.offset as u64,
             file_type,
-            encoding_chain,
+            &crate::analyzers::Lineage::new(host_type, Some(encoding_chain)),
             engine,
             current_depth,
             emit_encoded_powershell,
@@ -423,7 +424,10 @@ pub(crate) fn analyze_script_deobfuscation_layers(
             &decoded,
             offset as u64,
             FileType::JavaScript,
-            vec!["unicode-variation-selector".to_string()],
+            &crate::analyzers::Lineage::new(
+                host_type,
+                Some(vec!["unicode-variation-selector".to_string()]),
+            ),
             engine,
             current_depth,
             false,
@@ -444,7 +448,10 @@ pub(crate) fn analyze_script_deobfuscation_layers(
             &payload.source,
             payload.offset as u64,
             FileType::Python,
-            vec!["python-keyed-xor-zlib".to_string()],
+            &crate::analyzers::Lineage::new(
+                host_type,
+                Some(vec!["python-keyed-xor-zlib".to_string()]),
+            ),
             engine,
             current_depth,
             false,
@@ -464,6 +471,7 @@ pub(crate) fn analyze_script_deobfuscation_layers(
 /// and `deltree` become visible to text rules. The layer is not re-expanded.
 pub(crate) fn analyze_batch_expansion_layer(
     parent_path: &str,
+    host_type: FileType,
     content: &[u8],
     engine: &crate::Engine,
 ) -> Option<FileAnalysis> {
@@ -472,10 +480,10 @@ pub(crate) fn analyze_batch_expansion_layer(
         return None;
     }
     let result = stng::script::expand_batch_variables(content)?;
-    let encoding_chain = vec![ENCODING.to_string()];
-    let virtual_path = encode_decoded_path(parent_path, &encoding_chain, result.offset);
-    let analyzer =
-        super::super::generic::GenericAnalyzer::new(FileType::Batch).with_engine(engine.clone());
+    let virtual_path = leaf_path(parent_path, ENCODING, result.offset as u64);
+    let analyzer = super::super::generic::GenericAnalyzer::new(FileType::Batch)
+        .with_engine(engine.clone())
+        .with_parent(host_type, Some(vec![ENCODING.to_string()]));
     let mut report =
         analyzer.analyze_source_as_configured(Path::new(&virtual_path), &result.decoded);
     capture_layer_context(
@@ -484,12 +492,8 @@ pub(crate) fn analyze_batch_expansion_layer(
         FileType::Batch,
         engine,
     );
-    let (mut entry, _, _) = report.into_file_analysis(0, engine);
-    entry.path = virtual_path;
-    entry.depth = 1;
-    entry.encoding = Some(encoding_chain);
-    entry.compute_summary();
-    Some(entry)
+    let (leaf, _) = report.into_leaf(engine, virtual_path, 1, result.decoded.as_bytes());
+    Some(leaf)
 }
 
 /// Detect and decode a PowerShell -EncodedCommand blob in `value`.
@@ -499,6 +503,7 @@ pub(crate) fn analyze_batch_expansion_layer(
 /// [`analyze_script_deobfuscation_layers`] instead.
 pub(super) fn detect_powershell_encoded_command(
     parent_path: &str,
+    host_type: FileType,
     value: &str,
     offset: u64,
     engine: &crate::Engine,
@@ -514,7 +519,7 @@ pub(super) fn detect_powershell_encoded_command(
         &decoded,
         offset,
         FileType::PowerShell,
-        vec!["base64-utf16le".to_string()],
+        &crate::analyzers::Lineage::new(host_type, Some(vec!["base64-utf16le".to_string()])),
         engine,
         current_depth,
         true,

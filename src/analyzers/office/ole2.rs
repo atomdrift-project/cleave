@@ -224,7 +224,7 @@ fn find_serialized_payloads(
         };
         if decoded.starts_with(BINARY_FORMATTER_HEADER) {
             found.push(EmbeddedExecutable {
-                stream_path: format!("{path}##base64@{at}"),
+                stream_path: crate::types::leaf_path(path, "base64", at as u64),
                 kind: EmbeddedExecKind::DotNetSerialized,
                 data: decoded,
             });

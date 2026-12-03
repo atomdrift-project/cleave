@@ -876,10 +876,10 @@ impl AnalysisReport {
 /// `path` as a member of the root at `root_path`.
 ///
 /// Nested analyzers file a child under their local root, the host's file
-/// name (`manager!!embedded:elf@0x10`, `doc.pdf!!pdf/js`), as an enclosing
+/// name (`manager##elf@0x10`, `doc.pdf!!pdf/js`), as an enclosing
 /// archive's rebase expects; that local root names the root itself and is
 /// replaced by its full path, not nested under it again
-/// (`/samples/manager!!manager!!embedded:elf@0x10`). A path already under
+/// (`/samples/manager!!manager##elf@0x10`). A path already under
 /// the root is kept, and any other path becomes a member of the root.
 fn rooted_member_path(root_path: &str, path: &str, alias_is_member: bool) -> String {
     use super::super::file_analysis::{ARCHIVE_DELIMITER, ENCODING_DELIMITER};

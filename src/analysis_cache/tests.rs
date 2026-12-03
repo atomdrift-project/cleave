@@ -1393,34 +1393,6 @@ fn test_file_cache_options_hash_excludes_cancellation() {
     );
 }
 
-/// A decoded payload merged into its parent leaves its file list behind, so
-/// the gaps that keep it out of the caches move to the parent, whether the
-/// payload or one of its files carries them. Other gaps stay with the child.
-#[test]
-fn merged_payload_carries_its_incomplete_gaps_to_the_parent() {
-    use crate::types::AnalysisGap::{FlowQueryIncomplete, NestingLimit, YaraIncomplete};
-    let parent = test_report(&format!("ca7a{:060x}", 1));
-    let child = test_report(&format!("ca7a{:060x}", 2));
-    child.analysis_gaps.record(FlowQueryIncomplete);
-    let mut nested = test_report(&format!("ca7a{:060x}", 3));
-    nested.analysis_gaps.record(NestingLimit);
-    let member = FileAnalysis::new(1, "x##base64@0".into(), "python".into(), "s".into(), 1);
-    member.analysis_gaps.record(YaraIncomplete);
-    nested.files.push(member);
-
-    carry_incomplete_gaps(&child, &parent.analysis_gaps);
-    assert!(
-        !evaluation_incomplete(&parent),
-        "a flow gap does not block caching"
-    );
-    assert!(!parent.analysis_gaps.contains(FlowQueryIncomplete));
-
-    carry_incomplete_gaps(&nested, &parent.analysis_gaps);
-    assert!(parent.analysis_gaps.contains(NestingLimit));
-    assert!(parent.analysis_gaps.contains(YaraIncomplete));
-    assert!(evaluation_incomplete(&parent));
-}
-
 /// A fresh process starts a dozen analysis threads that each open their own
 /// connection at once. The first rebuilds the WAL index under an exclusive
 /// lock for a few milliseconds; none of the others may fail for that.

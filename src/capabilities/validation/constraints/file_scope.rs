@@ -206,6 +206,12 @@ pub(super) fn find_impossible_composite_filetypes_inner(
         if rule.effective_scope().pools_members() {
             continue;
         }
+        // A rule that states `scope: file` pools its file with the file's
+        // anonymous leaves, whatever their type: a PE's legs may come from
+        // the JavaScript it quotes, a Rust file's from its quoted Python.
+        if rule.scope == Some(Scope::File) {
+            continue;
+        }
         let Some(required) = rule.all.as_ref() else {
             continue;
         };

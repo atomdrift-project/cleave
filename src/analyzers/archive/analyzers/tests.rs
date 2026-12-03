@@ -597,15 +597,15 @@ fn nested_file_paths_retain_the_complete_provenance_chain() {
         "bundle.zip!!setup.exe!!payload.dll"
     );
     assert_eq!(
-        rebase_nested_file_path("bundle.zip!!setup.exe", "setup.exe##base64@123"),
-        "bundle.zip!!setup.exe##base64@123"
+        rebase_nested_file_path("bundle.zip!!setup.exe", "setup.exe##base64@0x7b"),
+        "bundle.zip!!setup.exe##base64@0x7b"
     );
     assert_eq!(
         rebase_nested_file_path(
             "bundle.zip!!src/setup.exe",
-            "src/setup.exe##unicode-escape@16"
+            "src/setup.exe##unicode-escape@0x10"
         ),
-        "bundle.zip!!src/setup.exe##unicode-escape@16"
+        "bundle.zip!!src/setup.exe##unicode-escape@0x10"
     );
     assert_eq!(
         rebase_nested_file_path("bundle.zip!setup.exe", "setup.exe!!payload.dll"),

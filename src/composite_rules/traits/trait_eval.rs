@@ -722,8 +722,11 @@ impl TraitDefinition {
         // admitted the fragment's type, but the name belongs to the host. A
         // shell snippet carved out of an ELF must not let a `for: [shell]`
         // path rule match the ELF's location, so the host has to qualify too.
+        // An archive member has a parent but names itself; this is only for
+        // a fragment, whose path is its host's.
         if matches!(self.r#if, Condition::Path(_))
-            && let Some(host_type) = ctx.report.fragment_host_type
+            && let Some(host_type) = ctx.report.parent_type
+            && super::super::evaluators::fragment_host_path(&ctx.report.target.path).is_some()
             && !FileType::rule_applies_to(&self.r#for, host_type)
         {
             ctx.record_skip(|| SkipReason::FileTypeMismatch {

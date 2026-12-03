@@ -16,20 +16,22 @@ use std::sync::Arc;
 /// Extract embedded binary bytes to a temp file, analyze with the appropriate analyzer,
 /// and return a FileAnalysis suitable for inclusion as a nested child (depth=1).
 ///
-/// `host_path` is the complete logical parent path, including outer containers.
+/// `host_path` is the complete logical parent path, including outer containers,
+/// and `host_type` the parent's type, which the child's rules read as
+/// `parent.type`.
 /// Returns `None` if extraction or analysis fails — the parent finding is still emitted.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn analyze_embedded_as_child(
     bytes: &[u8],
     host_path: &str,
-    kind_str: &str,
-    display_kind: &str,
-    offset: usize,
+    host_type: crate::analyzers::FileType,
+    image: &crate::analyzers::embedded_images::EmbeddedImage,
     engine: crate::Engine,
     yara_engine: Option<Arc<YaraEngine>>,
     gaps: &crate::types::AnalysisGaps,
 ) -> Option<Vec<crate::types::FileAnalysis>> {
-    let suffix = if kind_str == "pe" { ".exe" } else { "" };
+    let is_pe = image.family == "pe";
+    let suffix = if is_pe { ".exe" } else { "" };
     let written = tempfile::Builder::new()
         .suffix(suffix)
         .tempfile()
@@ -43,13 +45,21 @@ pub(crate) fn analyze_embedded_as_child(
         }
     };
 
-    let child_path = crate::types::file_analysis::encode_archive_path(
-        host_path,
-        &format!("embedded:{}@{:#x}", display_kind, offset),
-    );
+    // An anonymous carve is part of its host (`##`), named for what it is,
+    // or for its decoding when it was base64; one the carrier names (below)
+    // is a file of its own (`!!`).
+    let display_kind = image.display_kind();
+    let offset = image.offset;
+    let encoding = image.base64.then(|| vec!["base64".to_string()]);
+    let kind = if image.base64 {
+        "base64"
+    } else {
+        &display_kind
+    };
+    let child_path = crate::types::leaf_path(host_path, kind, offset as u64);
     let child_path_buf = PathBuf::from(&child_path);
 
-    let file_type = if kind_str == "pe" {
+    let file_type = if is_pe {
         crate::analyzers::FileType::Pe
     } else {
         crate::analyzers::FileType::Elf
@@ -60,7 +70,8 @@ pub(crate) fn analyze_embedded_as_child(
     // mismapped parent string slice does not suppress child behavior matches.
     let input = AnalysisInput::new(&child_path_buf, bytes, file_type)
         .with_backing_path(temp.path())
-        .at_depth(1);
+        .at_depth(1)
+        .with_parent(host_type, encoding);
 
     let mut report = if file_type == crate::analyzers::FileType::Pe {
         let mut analyzer = PEAnalyzer::new()
@@ -93,13 +104,12 @@ pub(crate) fn analyze_embedded_as_child(
     crate::context::capture(&mut report, bytes, file_type, &doomed);
 
     // A PE child is named after its own version info once filefacts has read it.
-    let metadata_name = if kind_str == "pe" {
+    let metadata_name = if is_pe {
         embedded_pe_metadata_name(&report)
     } else {
         None
     };
     let temp_path = temp.path().display().to_string();
-    let (mut fa, nested, _) = report.into_file_analysis(0, &engine);
     let child_path = metadata_name
         .as_deref()
         .map(|name| {
@@ -109,9 +119,8 @@ pub(crate) fn analyze_embedded_as_child(
             )
         })
         .unwrap_or(child_path);
-    fa.path = child_path;
-    fa.depth = 1;
-    let child_prefix = fa.path.clone();
+    let child_prefix = child_path.clone();
+    let (fa, nested) = report.into_leaf(&engine, child_path, 1, bytes);
 
     let mut files = Vec::with_capacity(nested.len().saturating_add(1));
     files.push(fa);

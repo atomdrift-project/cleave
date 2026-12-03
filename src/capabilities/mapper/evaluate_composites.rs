@@ -456,74 +456,15 @@ impl PathTraitIndex {
 }
 
 impl super::CapabilityMapper {
-    /// A decoded layer belongs to its source file for file-scoped exclusions.
-    /// Never import context through an archive-member edge: reference data in
-    /// one member must not suppress executable code in another member.
-    fn recheck_decoded_file_exclusions(&self, report: &mut AnalysisReport) {
-        use rustc_hash::FxHashSet;
-        let mut order: Vec<usize> = (0..report.files.len()).collect();
-        order.sort_by_key(|&idx| report.files[idx].depth);
-        let mut path_order: Vec<usize> = (0..report.files.len()).collect();
-        path_order.sort_unstable_by(|&a, &b| report.files[a].path.cmp(&report.files[b].path));
-        for idx in order {
-            let child_path = &report.files[idx].path;
-            let Some(split) = child_path.rfind("##") else {
-                continue;
-            };
-            // The last edge must be a decoding, not a member of a decoded archive.
-            if child_path.rfind("!!").is_some_and(|member| member > split) {
-                continue;
-            }
-            let parent_path = &child_path[..split];
-            let parent_findings = if parent_path == report.target.path {
-                report.findings.clone()
-            } else if let Ok(position) =
-                path_order.binary_search_by(|&i| report.files[i].path.as_str().cmp(parent_path))
-            {
-                report.files[path_order[position]].findings.clone()
-            } else {
-                continue;
-            };
-            let original: FxHashSet<_> = report.files[idx]
-                .findings
-                .iter()
-                .map(|f| f.id.clone())
-                .collect();
-            let mut context: Vec<_> = report.files[idx]
-                .findings
-                .iter()
-                .chain(&parent_findings)
-                .map(|f| {
-                    let mut slim = Finding::new(f.id.clone(), f.kind.clone(), "", f.conf);
-                    slim.crit = f.crit;
-                    slim
-                })
-                .collect();
-            self.apply_retroactive_unless_suppression_to_findings(&mut context, None);
-            let surviving: FxHashSet<_> = context.iter().map(|f| f.id.clone()).collect();
-            let removed: FxHashSet<_> = original.difference(&surviving).cloned().collect();
-            if removed.is_empty() {
-                continue;
-            }
-            let child_id = report.files[idx].id;
-            report.files[idx]
-                .findings
-                .retain(|f| !removed.contains(&f.id));
-            // Remove only copies explicitly attributed to this decoded child.
-            report
-                .findings
-                .retain(|f| f.src != Some(child_id) || !removed.contains(&f.id));
-            for file in &mut report.files {
-                file.findings
-                    .retain(|f| f.src != Some(child_id) || !removed.contains(&f.id));
-            }
-        }
-    }
-
     /// Re-evaluate explicit parent-aware downgrades throughout the flat file
     /// tree. Root children use the root report; deeper children use only their
     /// immediate parent's findings. Process parents before children so a
     /// parent's own downgrade is reflected in the context seen below it.
+    ///
+    /// An anonymous leaf (`##`) is part of its parent file, so its file-scoped
+    /// downgrades are decided here with the parent's findings in view too, as
+    /// its file-scoped `unless:` are (see `recheck_anonymous_leaf_exclusions`):
+    /// a test's quoted fixture is demoted by the test around it.
     pub(crate) fn reeval_parent_scope_in_file_tree(
         &self,
         report: &mut AnalysisReport,
@@ -533,37 +474,24 @@ impl super::CapabilityMapper {
         if report.files.is_empty() {
             return;
         }
-        self.recheck_decoded_file_exclusions(report);
+        self.recheck_anonymous_leaf_exclusions(report);
 
         // Most members have no explicit parent-aware downgrade at all. Avoid
         // evaluating every archive member just to discover there is nothing
         // to re-evaluate. Retain parent-before-child order
         // for the affected files so descendants see any parent downgrades.
-        let composite_by_id = self.composite_id_index();
-        let has_parent_downgrade = |finding: &Finding| {
-            self.trait_id_map
-                .get(finding.id.as_str())
-                .and_then(|&idx| self.rules.trait_def(idx).downgrade.as_ref())
-                .or_else(|| {
-                    composite_by_id
-                        .get(finding.id.as_str())
-                        .and_then(|&idx| self.rules.composite(idx).downgrade.as_ref())
-                })
-                .is_some_and(|downgrade| {
-                    matches!(
-                        downgrade.scope,
-                        Some(
-                            crate::composite_rules::Scope::Parent
-                                | crate::composite_rules::Scope::FileOrParent
-                        )
-                    )
-                })
-        };
         let mut order: Vec<usize> = report
             .files
             .iter()
             .enumerate()
-            .filter(|(_, file)| file.depth > 0 && file.findings.iter().any(has_parent_downgrade))
+            .filter(|(_, file)| {
+                let anonymous = super::embedded_scope::is_anonymous_leaf(&file.path);
+                file.depth > 0
+                    && file
+                        .findings
+                        .iter()
+                        .any(|f| self.parent_scope_of(f, anonymous).is_some())
+            })
             .map(|(idx, _)| idx)
             .collect();
         if order.is_empty() {
@@ -642,7 +570,9 @@ impl super::CapabilityMapper {
                 None,
             )
             .with_section_map(&section_map);
-            let edits = self.parent_scope_downgrades(&report.files[idx].findings, &parent_ctx);
+            let anonymous = super::embedded_scope::is_anonymous_leaf(&report.files[idx].path);
+            let edits =
+                self.parent_scope_downgrades(&report.files[idx].findings, &parent_ctx, anonymous);
             if !edits.is_empty() {
                 updates.insert(idx, edits);
             }
@@ -706,17 +636,18 @@ impl super::CapabilityMapper {
     /// Evaluate composite rules against an analysis report.
     /// `inline_yara` supplies pre-scanned results from the combined YARA engine.
     ///
-    /// `layer_findings` are the findings of the file's decoded layers (the
-    /// `##` records: an escaped or encoded blob the file carries, analyzed as
-    /// code). They are inputs only: a composite may take a leg from them, and
+    /// `layer_findings` are the findings of the file's decoded layers (`##`
+    /// records with an encoding chain: an escaped or encoded blob the file
+    /// carries, analyzed as code). They are inputs only: a composite may take a leg from them, and
     /// one a layer already fired is not fired again, but none of them is
     /// returned. A decoded layer is part of its file, so a rule gated on the
     /// file's type has to see what was decoded out of it; the layer, analyzed
     /// on its own, is not of that type.
     ///
-    /// `view_findings` are the findings of the file's plaintext views (`##`
-    /// records with no encoding chain: a page's inline scripts, a PHP block in
-    /// JavaScript). They supply legs the same way, but a composite a view
+    /// `view_findings` are the findings of the file's other anonymous leaves,
+    /// slices of its own bytes (`##` records with no encoding chain: a page's
+    /// inline scripts, a PHP block in JavaScript, quoted code, a carved
+    /// binary). They supply legs the same way, but a composite a view
     /// fired is still evaluated here: a view is the file's own text, so the
     /// file may hold closer or different evidence for the same rule (a
     /// password field in the page's markup, not only in its script), and a
@@ -1218,8 +1149,38 @@ impl super::CapabilityMapper {
             None,
         )
         .with_section_map(section_map);
-        for edit in self.parent_scope_downgrades(target_findings, &parent_ctx) {
+        for edit in self.parent_scope_downgrades(target_findings, &parent_ctx, false) {
             edit.apply(target_findings);
+        }
+    }
+
+    /// The context `finding`'s downgrade is re-decided in by
+    /// [`Self::parent_scope_downgrades`], if any: `scope: parent` and
+    /// `scope: file-or-parent` as written, and, on an anonymous leaf, a
+    /// file-scoped downgrade as `file-or-parent`, since the leaf's file is
+    /// its parent's.
+    fn parent_scope_of(
+        &self,
+        finding: &Finding,
+        anonymous: bool,
+    ) -> Option<(
+        crate::composite_rules::Scope,
+        &crate::composite_rules::DowngradeConditions,
+    )> {
+        use crate::composite_rules::Scope;
+        let downgrade = self
+            .trait_id_map
+            .get(finding.id.as_str())
+            .and_then(|&idx| self.rules.trait_def(idx).downgrade.as_ref())
+            .or_else(|| {
+                self.composite_id_index()
+                    .get(finding.id.as_str())
+                    .and_then(|&idx| self.rules.composite(idx).downgrade.as_ref())
+            })?;
+        match downgrade.scope {
+            Some(scope @ (Scope::Parent | Scope::FileOrParent)) => Some((scope, downgrade)),
+            None | Some(Scope::File) if anonymous => Some((Scope::FileOrParent, downgrade)),
+            _ => None,
         }
     }
 
@@ -1227,31 +1188,15 @@ impl super::CapabilityMapper {
         &self,
         target_findings: &[Finding],
         parent_ctx: &EvaluationContext<'_>,
+        anonymous: bool,
     ) -> Vec<FindingDowngrade> {
         let file_or_parent_ctx = parent_ctx.clone().with_mid_findings(target_findings);
         let mut edits = Vec::new();
         let composite_by_id = self.composite_id_index();
 
         for (index, finding) in target_findings.iter().enumerate() {
-            let downgrade = self
-                .trait_id_map
-                .get(finding.id.as_str())
-                .and_then(|&idx| self.rules.trait_def(idx).downgrade.as_ref())
-                .or_else(|| {
-                    composite_by_id
-                        .get(finding.id.as_str())
-                        .and_then(|&idx| self.rules.composite(idx).downgrade.as_ref())
-                });
-            if let Some(downgrade) = downgrade
-                && matches!(
-                    downgrade.scope,
-                    Some(
-                        crate::composite_rules::Scope::Parent
-                            | crate::composite_rules::Scope::FileOrParent
-                    )
-                )
-            {
-                let ctx = if downgrade.scope == Some(crate::composite_rules::Scope::Parent) {
+            if let Some((scope, downgrade)) = self.parent_scope_of(finding, anonymous) {
+                let ctx = if scope == crate::composite_rules::Scope::Parent {
                     parent_ctx
                 } else {
                     &file_or_parent_ctx
@@ -1500,6 +1445,13 @@ impl super::CapabilityMapper {
         member_files: Option<&'a [&'a crate::types::FileAnalysis]>,
     ) -> Vec<Finding> {
         let nested_findings: Vec<&Finding> = nested_findings.into_iter().collect();
+        // Anonymous embedded leaves are this file for `scope: file`; see
+        // `embedded_scope` for how their findings are located.
+        let (decoded, views) = super::embedded_scope::anonymous_leaf_findings(
+            &container_report.target.path,
+            member_files.unwrap_or_default(),
+        );
+        let embedded: Vec<&Finding> = decoded.iter().chain(&views).collect();
         // Detect file type for the container
         let rule_file_type = self.detect_file_type(file_type);
 
@@ -1600,6 +1552,7 @@ impl super::CapabilityMapper {
         self.evaluate_container_self_scope(
             container_report,
             member_files,
+            &embedded,
             container_bytes,
             rule_file_type,
             &mut container_findings,
@@ -1699,6 +1652,7 @@ impl super::CapabilityMapper {
                 let self_new = self.evaluate_container_self_scope(
                     container_report,
                     member_files,
+                    &embedded,
                     container_bytes,
                     rule_file_type,
                     &mut container_findings,
@@ -1758,8 +1712,10 @@ impl super::CapabilityMapper {
         // what `scope: file` means, and the answer is unambiguous.
         //
         // So run the skipped rules once more against container-level findings
-        // alone. Nested findings are not in scope here, which is what makes it
-        // safe: there is only one file in this set, so nothing can pool.
+        // and the findings of the container's anonymous embedded leaves, which
+        // are the same file (`embedded_scope`). Other nested findings are not
+        // in scope here, which is what makes it safe: there is only one file in
+        // this set, so nothing can pool across members.
         //
         // Symptom this fixes: fifteen abuse.ch CHM droppers scored four
         // notables and nothing else, while `chm-tiny-payload`,
@@ -1770,6 +1726,7 @@ impl super::CapabilityMapper {
         self.evaluate_container_self_scope(
             container_report,
             member_files,
+            &embedded,
             container_bytes,
             rule_file_type,
             &mut container_findings,
@@ -1800,8 +1757,11 @@ impl super::CapabilityMapper {
     }
 
     /// Run the container's own `scope: file` / `scope: leaf` composites to a
-    /// fixed point, over container-level findings only (never nested member
-    /// findings, so nothing can pool across members). Appends new findings to
+    /// fixed point, over container-level findings and those of the
+    /// container's anonymous embedded leaves (`##elf@0x…`, `##base64@…`,
+    /// located by `embedded_scope` so `scope: leaf` still separates them). Named carves and archive members never join, so
+    /// nothing can pool across members. A composite a leaf already reported is
+    /// left to it. Appends new findings to
     /// `container_findings`, records them in `seen_ids`, and returns their range
     /// so the caller can stamp their origins without copying the findings.
     ///
@@ -1810,10 +1770,12 @@ impl super::CapabilityMapper {
     /// but every composite built on it -- at any crit, in any scope -- stayed
     /// dark in a scan while `test-rules`, which evaluates rules directly,
     /// reported them all matched.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_container_self_scope<'a>(
         &self,
         container_report: &'a AnalysisReport,
         member_files: Option<&'a [&'a crate::types::FileAnalysis]>,
+        embedded: &[&Finding],
         container_bytes: &[u8],
         rule_file_type: RuleFileType,
         container_findings: &mut Vec<Finding>,
@@ -1822,6 +1784,9 @@ impl super::CapabilityMapper {
     ) -> std::ops::Range<usize> {
         let worklists = self.composite_worklists(rule_file_type);
         let self_rules = &worklists.local;
+        // A composite an embedded leaf already reported stays the leaf's.
+        let embedded_ids: rustc_hash::FxHashSet<&str> =
+            embedded.iter().map(|finding| finding.id.as_str()).collect();
         let start = container_findings.len();
         let gate = self
             .composite_ref_gate
@@ -1830,6 +1795,7 @@ impl super::CapabilityMapper {
         for finding in container_report
             .findings
             .iter()
+            .chain(embedded.iter().copied())
             .chain(container_findings.iter())
         {
             gate.add(&finding.id, &mut candidates);
@@ -1837,25 +1803,26 @@ impl super::CapabilityMapper {
         // Each productive round adds at least one unseen rule id, so the rule
         // count bounds the rounds; the last round proves stability.
         for _ in 0..=self_rules.len() {
-            let mut self_ctx = EvaluationContext::new(
+            // The old concatenation included the report's findings a second
+            // time in the additional scope. Preserve its order and duplicate
+            // semantics while borrowing every slice.
+            let findings =
+                FindingScope::with_pooled(&container_report.findings, embedded, container_findings)
+                    .with_mid_findings(&container_report.findings);
+            let mut self_ctx = EvaluationContext::new_with_findings(
                 container_report,
                 container_bytes,
                 rule_file_type,
                 &self.platforms,
-                Some(container_findings),
+                findings,
                 None, // No AST for container
             );
             self_ctx.member_files = member_files;
-            // The old concatenation included the report's findings a second
-            // time in the additional scope. Preserve its order and duplicate
-            // semantics while borrowing both slices.
-            self_ctx.findings = self_ctx
-                .findings
-                .with_mid_findings(&container_report.findings);
             let round: Vec<(usize, Finding)> = self_rules
                 .iter()
                 .map(|&idx| idx as usize)
                 .filter(|&pos| !seen_rules[pos] && candidates.contains(pos))
+                .filter(|&pos| !embedded_ids.contains(self.rules.composite(pos).id.as_str()))
                 .filter_map(|pos| {
                     self.rules
                         .composite(pos)

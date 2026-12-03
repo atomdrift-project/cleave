@@ -229,6 +229,7 @@ fn test_analysis_depth_limit_emits_finding() {
         None,
         None,
         MAX_ANALYSIS_DEPTH,
+        None,
     )
     .expect("analysis should succeed even at depth limit");
 
@@ -277,8 +278,9 @@ fn test_analysis_depth_zero_no_deep_nesting_finding() {
         .expect("mapper should load for depth-zero test");
 
     #[allow(clippy::expect_used)]
-    let report = analyze_file_with_resources_at_depth(tmp.path(), &options, &engine, None, None, 0)
-        .expect("analysis should succeed");
+    let report =
+        analyze_file_with_resources_at_depth(tmp.path(), &options, &engine, None, None, 0, None)
+            .expect("analysis should succeed");
 
     assert!(
         !report

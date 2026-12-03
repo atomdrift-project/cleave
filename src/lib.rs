@@ -46,6 +46,7 @@ pub mod feed;
 pub mod file_io;
 pub(crate) mod ip_validator;
 mod leaf_affinity;
+pub mod leaves;
 pub mod mem_profile;
 pub mod memory_tracker;
 pub mod progress;

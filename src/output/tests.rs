@@ -276,21 +276,30 @@ fn terminal_view_trims_counts_claims_ids_and_locationless_notables() {
 #[test]
 fn embedded_label_formats_kind_offset_and_size() {
     assert_eq!(
-        embedded_label("embedded:elf@0x324f9", 2508).as_deref(),
+        embedded_label("/s/dropper##elf@0x324f9", "elf", 2508).as_deref(),
         Some("Embedded ELF @ 0x324f9 [2508 bytes]")
+    );
+    // Quoted code reads as the language it was analyzed as.
+    assert_eq!(
+        embedded_label("/s/notes.py##shell@0x40", "shell", 12).as_deref(),
+        Some("Embedded SHELL @ 0x40 [12 bytes]")
     );
     // Carrier-named payload (PE metadata name) keeps the name in the headline.
     assert_eq!(
-        embedded_label("embedded:pe:payload.exe@0x5010", 4096).as_deref(),
+        embedded_label("embedded:pe:payload.exe@0x5010", "pe", 4096).as_deref(),
         Some("Embedded PE payload.exe @ 0x5010 [4096 bytes]")
     );
     // A name that itself contains ':' splits only on the first separator.
     assert_eq!(
-        embedded_label("embedded:pe:a:b@0x10", 1).as_deref(),
+        embedded_label("embedded:pe:a:b@0x10", "pe", 1).as_deref(),
         Some("Embedded PE a:b @ 0x10 [1 bytes]")
     );
-    // Ordinary paths are not embedded markers.
-    assert_eq!(embedded_label("alvr/deps", 100), None);
+    // A decoded leaf is labeled as any anonymous leaf; an ordinary path is not.
+    assert_eq!(
+        embedded_label("/s/a.js##base64@0x200", "javascript", 9).as_deref(),
+        Some("Embedded JAVASCRIPT @ 0x200 [9 bytes]")
+    );
+    assert_eq!(embedded_label("alvr/deps", "text", 100), None);
 }
 
 fn finding_with(id: &str, crit: Criticality) -> Finding {
@@ -1051,7 +1060,9 @@ fn create_test_report(findings: Vec<Finding>, yara_matches: Vec<YaraMatch>) -> A
         values_tree: None,
         cached_member_kv: None,
         engine: None,
-        fragment_host_type: None,
+        parent_type: None,
+        encoding: None,
+        member: false,
         filefacts_metrics: None,
         filefacts_metric_spans: None,
         comments: vec![],

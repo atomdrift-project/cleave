@@ -59,9 +59,10 @@ pub use istr::Istr;
 
 pub use filefacts_view::FilefactsView;
 
+pub(crate) use file_analysis::encode_archive_path;
 pub use file_analysis::{ARCHIVE_DELIMITER, ENCODING_DELIMITER};
 pub use file_analysis::{FileAnalysis, Rel, Role};
-pub(crate) use file_analysis::{encode_archive_path, encode_decoded_path};
+pub use file_analysis::{leaf_path, leaf_step};
 
 pub use traits_findings::{
     ContextLine, Evidence, Finding, FindingKind, Note, StructuralFeature, Suppression,

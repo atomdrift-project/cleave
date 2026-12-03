@@ -230,7 +230,7 @@ fn member_relative_tail(path: &str) -> Option<&str> {
 /// A fragment is a run of bytes the analyzer lifted out of a host and analyzed
 /// separately -- a decoded base64 payload, an unicode-unescaped layer, a string
 /// literal that sniffed as source. It is reported under its host's path with a
-/// `##<codec>@<offset>` suffix (`bundle.js.map##unicode-escape@1854094`).
+/// `##<codec>@<offset>` suffix (`bundle.js.map##unicode-escape@0x1c4a8e`).
 ///
 /// A fragment has no name of its own, so `type: path` reads its host's. That is
 /// what callers want for an identity question -- a decoded layer of `x.js` IS

@@ -109,12 +109,6 @@ pub(crate) fn merge_filefacts_context(
     }
 }
 
-/// The findings of `report`'s own `##` records, filed under its path at any
-/// depth, split by kind: decoded layers (an escaped or encoded blob it
-/// carries, analyzed as code; they have an encoding chain) and plaintext
-/// views of its own text (no chain). Members of an archive report are not
-/// layers of it. See [`super::CapabilityMapper::evaluate_composite_rules`] for
-/// why the two are told apart.
 /// Merge a finding the file produced from its own content into `report`,
 /// returning whether its id is new to the report.
 ///
@@ -152,55 +146,6 @@ fn merge_own_finding(
         *existing = finding;
     }
     false
-}
-
-fn decoded_layer_findings(report: &AnalysisReport) -> (Vec<Finding>, Vec<Finding>) {
-    let prefix = format!(
-        "{}{}",
-        report.target.path,
-        crate::types::file_analysis::ENCODING_DELIMITER
-    );
-    let (decoded, views): (Vec<_>, Vec<_>) = report
-        .files
-        .iter()
-        .filter(|file| file.path.starts_with(&prefix))
-        .partition(|file| file.encoding.is_some());
-    let findings = |files: Vec<&crate::types::FileAnalysis>| -> Vec<Finding> {
-        files
-            .into_iter()
-            .flat_map(|file| {
-                file.findings.iter().cloned().map(|mut finding| {
-                    // The subfile dispatcher uses decoded@/embedded@ labels whose
-                    // offsets belong to its child buffer. Borrowed copies need
-                    // member provenance; existing encoding_chain locations already
-                    // have their own host-relative scope and must stay unchanged.
-                    let dispatched = |location: Option<&str>| {
-                        location.is_some_and(|loc| {
-                            loc.starts_with("decoded@") || loc.starts_with("embedded@")
-                        })
-                    };
-                    if finding
-                        .evidence
-                        .iter()
-                        .any(|e| dispatched(e.location.as_deref()))
-                    {
-                        finding.precomputed_spans = None;
-                        for evidence in &mut finding.evidence {
-                            if dispatched(evidence.location.as_deref()) {
-                                evidence.location = Some(format!(
-                                    "archive:{}:{}",
-                                    file.path,
-                                    evidence.location.as_deref().unwrap_or_default()
-                                ));
-                            }
-                        }
-                    }
-                    finding
-                })
-            })
-            .collect()
-    };
-    (findings(decoded), findings(views))
 }
 
 /// Full raw-content gate with offset recording (windowed `eval_raw`) for
@@ -378,6 +323,20 @@ impl super::CapabilityMapper {
         // `report.filefacts_metrics` for the trait engine. Hot analyzers pass
         // their existing `AnalysisContext`; legacy callers still get the same
         // behavior through the fallback open.
+        // A file inside another sees that file's type as `parent.type`; a
+        // decoded leaf sees the form it was found in as `file.encoding`, and
+        // a named member that it is one as `file.member`.
+        if let Some(parent) = report.parent_type {
+            tracing::debug!(leaf = %report.target.path, parent = parent.label(), "leaf records its parent type");
+            report.merge_kv_subtree("parent", serde_json::json!({ "type": parent.label() }));
+        }
+        if let Some(chain) = &report.encoding {
+            let encoding = chain.join("+");
+            report.merge_kv_subtree("file", serde_json::json!({ "encoding": encoding }));
+        }
+        if report.member {
+            report.merge_kv_subtree("file", serde_json::json!({ "member": true }));
+        }
         if let Some(ctx) = analysis.filefacts {
             merge_filefacts_context(report, ctx);
         } else {
@@ -605,11 +564,21 @@ impl super::CapabilityMapper {
         let _d_eval2 = t_eval2.elapsed();
 
         // Step 4: Evaluate composite rules (which can now access atomic traits),
-        // over this file's decoded layers too: an escaped or encoded blob the
-        // file carries was analyzed as its own `##` record, but it is part of
-        // this file, so this file's composites must see what it holds.
+        // over this file's anonymous embedded leaves too: quoted code, a carved
+        // binary or a decoded blob was analyzed as its own `##` record, but it
+        // is part of this file, so this file's composites must see what it
+        // holds (`embedded_scope`).
         let t_comp = std::time::Instant::now();
-        let (layer_findings, view_findings) = decoded_layer_findings(report);
+        let files: Vec<&crate::types::FileAnalysis> = report.files.iter().collect();
+        let (layer_findings, view_findings) =
+            super::embedded_scope::anonymous_leaf_findings(&report.target.path, &files);
+        tracing::debug!(
+            host = %report.target.path,
+            files = files.len(),
+            decoded = layer_findings.len(),
+            views = view_findings.len(),
+            "pooled anonymous leaf findings into host"
+        );
         let composite_findings = self.evaluate_composite_rules(
             report,
             binary_data,
@@ -622,6 +591,14 @@ impl super::CapabilityMapper {
             &view_findings,
         );
 
+        // The file's anonymous leaves stay part of it after the composite
+        // pass: when Step 6 withdraws a finding, a composite built on a leaf's
+        // leg still has that leg.
+        let leaf_ids: Vec<String> = layer_findings
+            .iter()
+            .chain(&view_findings)
+            .map(|f| f.id.to_string())
+            .collect();
         // Merge composite findings into report
         for finding in composite_findings {
             merge_own_finding(report, &mut seen, finding);
@@ -653,7 +630,14 @@ impl super::CapabilityMapper {
         // After all findings are merged, re-check `unless:` Condition::Trait references
         // for every atomic finding and remove any that are now satisfied. The loop runs
         // until no further suppressions occur (handles chained unless: dependencies).
-        self.apply_retroactive_unless_suppression(report, &sink);
+        let leaf_context: FxHashSet<&str> = leaf_ids.iter().map(String::as_str).collect();
+        self.apply_retroactive_unless_suppression_with_targets(
+            &mut report.findings,
+            Some(&sink),
+            None,
+            None,
+            Some(&leaf_context),
+        );
 
         // Validation measured each of this file's AST queries once above.
         // Confirm the outliers while the file can still run them, on a
@@ -696,31 +680,6 @@ impl super::CapabilityMapper {
         // deduplicated by trait id — a trait re-evaluated across dependent
         // rounds records the same suppression each time.
         report.suppressions = sink.drain();
-    }
-
-    /// Re-evaluate `unless:` Trait conditions for all findings after the full evaluation
-    /// pipeline (Steps 1-5) has completed.
-    ///
-    /// Two ordering constraints prevent `unless:` from working correctly at eval time:
-    ///
-    /// 1. **Atomic → composite**: Atomic traits (Steps 1-2) cannot check `unless:` conditions
-    ///    that reference composites, because composites fire in Step 4.
-    ///
-    /// 2. **Composite → composite**: Composites evaluated in Pass 1 of Step 4 are run in
-    ///    parallel and deduplicated by ID, so a composite with `unless: [other-composite]`
-    ///    may fire before the referenced composite is in `all_findings`. Subsequent
-    ///    iterations see the deduplication guard and skip re-evaluation.
-    ///
-    /// This method corrects both cases: after all findings are merged, it re-checks every
-    /// finding's `unless:` Trait conditions against the complete finding set and removes
-    /// any that should have been suppressed. It loops to a fixed point so cascading
-    /// suppressions (A suppresses B which suppresses C) are fully resolved.
-    fn apply_retroactive_unless_suppression(
-        &self,
-        report: &mut AnalysisReport,
-        sink: &crate::types::SuppressionSink,
-    ) {
-        self.apply_retroactive_unless_suppression_to_findings(&mut report.findings, Some(sink));
     }
 
     /// Re-evaluate atomic traits' file-context downgrades once every atom and
@@ -789,7 +748,7 @@ impl super::CapabilityMapper {
         findings: &mut Vec<Finding>,
         sink: Option<&crate::types::SuppressionSink>,
     ) {
-        self.apply_retroactive_unless_suppression_with_targets(findings, sink, None);
+        self.apply_retroactive_unless_suppression_with_targets(findings, sink, None, None, None);
     }
 
     /// Recheck findings produced at container scope without reinterpreting
@@ -799,14 +758,45 @@ impl super::CapabilityMapper {
         findings: &mut Vec<Finding>,
         targets: &FxHashSet<String>,
     ) {
-        self.apply_retroactive_unless_suppression_with_targets(findings, None, Some(targets));
+        self.apply_retroactive_unless_suppression_with_targets(
+            findings,
+            None,
+            Some(targets),
+            None,
+            None,
+        );
     }
 
-    fn apply_retroactive_unless_suppression_with_targets(
+    /// Re-evaluate `unless:` Trait conditions for all findings after the full evaluation
+    /// pipeline (Steps 1-5) has completed.
+    ///
+    /// Two ordering constraints prevent `unless:` from working correctly at eval time:
+    ///
+    /// 1. **Atomic → composite**: Atomic traits (Steps 1-2) cannot check `unless:` conditions
+    ///    that reference composites, because composites fire in Step 4.
+    ///
+    /// 2. **Composite → composite**: Composites evaluated in Pass 1 of Step 4 are run in
+    ///    parallel and deduplicated by ID, so a composite with `unless: [other-composite]`
+    ///    may fire before the referenced composite is in `all_findings`. Subsequent
+    ///    iterations see the deduplication guard and skip re-evaluation.
+    ///
+    /// This method corrects both cases: after all findings are merged, it re-checks every
+    /// finding's `unless:` Trait conditions against the complete finding set and removes
+    /// any that should have been suppressed. It loops to a fixed point so cascading
+    /// suppressions (A suppresses B which suppresses C) are fully resolved.
+    ///
+    /// Two sets hold findings of the same file kept elsewhere. A
+    /// file-scoped `unless:` also sees `unless_context` (a leaf's parent);
+    /// rules scoped to the leaf ignore it. The re-check of a withdrawn
+    /// finding's dependents also counts `leg_context` (a host's anonymous
+    /// leaves), so a composite keeps the legs it drew from them.
+    pub(super) fn apply_retroactive_unless_suppression_with_targets(
         &self,
         findings: &mut Vec<Finding>,
         sink: Option<&crate::types::SuppressionSink>,
         targets: Option<&FxHashSet<String>>,
+        unless_context: Option<&FxHashSet<&str>>,
+        leg_context: Option<&FxHashSet<&str>>,
     ) {
         // Archive assembly normally rechecks only findings produced at the
         // container level; a sibling's marker must not erase a member-local
@@ -884,7 +874,9 @@ impl super::CapabilityMapper {
         // Iterate to fixed point: removing a finding can expose further suppressions
         // in rules whose `unless:` referenced the just-removed finding.
         loop {
-            let all_ids: FxHashSet<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+            let own_ids: FxHashSet<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+            let mut file_ids = own_ids.clone();
+            file_ids.extend(unless_context.into_iter().flatten().copied());
 
             let suppressed: FxHashSet<crate::types::Istr> = findings
                 .iter()
@@ -896,11 +888,17 @@ impl super::CapabilityMapper {
                 })
                 .filter_map(|finding| {
                     let source = index.by_id.get(finding.id.as_str())?;
+                    let leaf_scoped = matches!(
+                        *source,
+                        super::UnlessSource::Composite(i)
+                            if self.rules.composite(i).scope == Some(crate::composite_rules::Scope::Leaf)
+                    );
+                    let visible = if leaf_scoped { &own_ids } else { &file_ids };
                     let unless_conds = self.unless_conditions(*source);
                     let should_suppress = unless_conds.iter().any(|cond| {
                         cond.trait_references()
                             .iter()
-                            .any(|id| self.unless_trait_id_matches(id, &all_ids))
+                            .any(|id| self.unless_trait_id_matches(id, visible))
                     });
                     should_suppress.then(|| finding.id.clone())
                 })
@@ -934,7 +932,9 @@ impl super::CapabilityMapper {
                 }
             }
 
-            self.remove_findings_and_orphaned_dependents(findings, suppressed);
+            let mut legs = unless_context.cloned().unwrap_or_default();
+            legs.extend(leg_context.into_iter().flatten().copied());
+            self.remove_findings_and_orphaned_dependents(findings, suppressed, &legs);
         }
     }
 
@@ -995,17 +995,19 @@ impl super::CapabilityMapper {
     /// those. `trait_refs` records the legs of the fixed-point round the rule
     /// first matched in, and a matched rule is not re-evaluated, so an `any:`
     /// alternative that matched a round later was never cited.
-    fn remove_findings_and_orphaned_dependents(
+    pub(super) fn remove_findings_and_orphaned_dependents(
         &self,
         findings: &mut Vec<Finding>,
         removed: FxHashSet<crate::types::Istr>,
+        context: &FxHashSet<&str>,
     ) {
         let mut removed = removed;
         while !removed.is_empty() {
             findings.retain(|f| !removed.contains(f.id.as_str()));
 
             let owned_ids: Vec<String> = findings.iter().map(|f| f.id.to_string()).collect();
-            let current_ids: FxHashSet<&str> = owned_ids.iter().map(String::as_str).collect();
+            let mut current_ids: FxHashSet<&str> = owned_ids.iter().map(String::as_str).collect();
+            current_ids.extend(context.iter().copied());
             let mut orphaned: FxHashSet<crate::types::Istr> = FxHashSet::default();
             for finding in findings.iter_mut() {
                 if finding.trait_refs.is_empty() {

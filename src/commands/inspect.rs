@@ -94,14 +94,13 @@ fn inspect_one(
             let mut facts = bundle(&parsed);
             let layers: Vec<Value> = parsed
                 .embedded_sources()
-                .filter(|source| matches!(source.origin, filefacts::Origin::Script { .. }))
                 .filter_map(|source| {
+                    let filefacts::Origin::Script { offset, .. } = source.origin else {
+                        return None;
+                    };
                     let file_type = source.file_type?;
                     // Named and typed as the analyzer names and types it.
-                    let name = format!(
-                        "{target}##{}",
-                        source.pointer.trim_start_matches('/').replace('/', "-")
-                    );
+                    let name = crate::types::leaf_path(target, file_type.label(), offset as u64);
                     let layer = options
                         .clone()
                         .path(Path::new(&name))
@@ -223,7 +222,7 @@ mod tests {
         assert_eq!(layers.len(), 1);
         assert_eq!(
             layers[0]["path"],
-            json!(format!("{target}##html-scripts-0"))
+            json!(format!("{target}##javascript@0x14"))
         );
         let calls = layers[0]["symbols"].to_string();
         assert!(calls.contains("navigator.userAgent.includes"), "{calls}");

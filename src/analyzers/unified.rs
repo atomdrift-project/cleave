@@ -283,6 +283,7 @@ pub(crate) fn config_for_file_type(
 /// Unified source code analyzer.
 ///
 /// Works with any tree-sitter supported language through configuration.
+#[derive(Clone)]
 pub(crate) struct UnifiedSourceAnalyzer {
     config: LanguageConfig,
     file_type: crate::analyzers::FileType,
@@ -292,13 +293,8 @@ pub(crate) struct UnifiedSourceAnalyzer {
     skip_embedded_detection: bool,
     /// Per-request cancellation flag.
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// Encoding chain for decoded embedded-code layers.
-    encoded_context: Option<Vec<String>>,
-    /// Trusted parser context, never inferred from a disk filename.
-    heuristic_quoted_context: bool,
-    /// The type of the host file this source was carved out of, when it is a
-    /// fragment; recorded on the report as `fragment_host_type`.
-    fragment_host: Option<crate::analyzers::FileType>,
+    /// Where the source sits when it is a leaf of another file.
+    lineage: Option<crate::analyzers::Lineage>,
 }
 
 impl std::fmt::Debug for UnifiedSourceAnalyzer {
@@ -320,9 +316,7 @@ impl UnifiedSourceAnalyzer {
             engine: crate::Engine::empty(),
             skip_embedded_detection: false,
             cancellation: None,
-            encoded_context: None,
-            heuristic_quoted_context: false,
-            fragment_host: None,
+            lineage: None,
         }
     }
 
@@ -355,23 +349,15 @@ impl UnifiedSourceAnalyzer {
         self
     }
 
-    /// Set encoded-layer context for metrics on decoded embedded-code files.
-    pub(crate) fn with_encoded_context(mut self, encoding_chain: Vec<String>) -> Self {
-        self.encoded_context = Some(encoding_chain);
-        self.heuristic_quoted_context = false;
-        self
-    }
-
-    pub(crate) fn with_heuristic_quoted_context(mut self) -> Self {
-        self.heuristic_quoted_context = true;
-        self.encoded_context = None;
-        self
-    }
-
-    /// Mark the analyzed source as a fragment of a `host` file: path rules
-    /// then read the host's name only when they also admit the host's type.
-    pub(crate) fn with_fragment_host(mut self, host: Option<crate::analyzers::FileType>) -> Self {
-        self.fragment_host = host;
+    /// Mark the analyzed source as a leaf of a `parent` file, decoded out of
+    /// it through `encoding` when it was: its rules read `parent.type` and
+    /// `file.encoding`.
+    pub(crate) fn with_parent(
+        mut self,
+        parent: crate::analyzers::FileType,
+        encoding: Option<Vec<String>>,
+    ) -> Self {
+        self.lineage = Some(crate::analyzers::Lineage::new(parent, encoding));
         self
     }
 
@@ -391,7 +377,7 @@ impl UnifiedSourceAnalyzer {
     /// `analyze_source` opens its context with `open`, which re-runs
     /// filefacts detection on the path. That is correct when `file_path` is a
     /// real file, but wrong for embedded code analyzed under a synthetic
-    /// virtual path (`host.php##plain@0x0`): detection lands on `Unknown` and
+    /// virtual path (`host.php##shell@0x0`): detection lands on `Unknown` and
     /// no AST is produced. The embedded-code detector already knows the inner
     /// language — it created this analyzer `for_file_type` — so the parse must
     /// honor that, not the virtual path.
@@ -409,10 +395,8 @@ impl UnifiedSourceAnalyzer {
             file_path,
             content,
             &[],
-            &[],
             None,
             false,
-            self.cancellation.as_ref(),
             ctx.as_ref(),
             Some(content.as_bytes()),
         )
@@ -427,10 +411,8 @@ impl UnifiedSourceAnalyzer {
             file_path,
             content,
             &[],
-            &[],
             None,
             false,
-            self.cancellation.as_ref(),
             ctx.as_ref(),
             Some(content.as_bytes()),
         )
@@ -445,10 +427,8 @@ impl UnifiedSourceAnalyzer {
         file_path: &Path,
         content: &str,
         preextracted_stng: &[stng::ExtractedString],
-        preextracted_payloads: &[crate::types::ExtractedPayload],
         precomputed_sha256: Option<String>,
         compact_filefacts_values: bool,
-        cancellation: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
         source_ctx: Option<&crate::analysis_context::AnalysisContext<'_>>,
         original_bytes: Option<&[u8]>,
     ) -> AnalysisReport {
@@ -468,14 +448,7 @@ impl UnifiedSourceAnalyzer {
         };
 
         let mut report = AnalysisReport::new(target);
-        report.fragment_host_type = self
-            .fragment_host
-            .map(|host| crate::composite_rules::FileType::from_str(host.label()));
-        if self.heuristic_quoted_context {
-            report
-                .findings
-                .push(crate::analyzers::embedded_code_detector::heuristic_quoted_origin_finding());
-        }
+        crate::analyzers::Lineage::mark(self.lineage.as_ref(), &mut report);
 
         // `pyc.*` kv now comes from filefacts's dual emission step
         // in `evaluate_and_merge_findings`; no synthesis here.
@@ -604,181 +577,7 @@ impl UnifiedSourceAnalyzer {
             }
         }
 
-        // Extract and analyze base64/zlib encoded payloads (same treatment as archives)
-        // Use pre-extracted payloads if available to avoid redundant expensive I/O
         drop(seen_strings);
-        let mut owned_extracted_payloads;
-        let extracted_payloads: &[crate::types::ExtractedPayload] = if self.skip_embedded_detection
-        {
-            &[]
-        } else if !preextracted_payloads.is_empty() {
-            preextracted_payloads
-        } else {
-            // The extractor selects decoded rows above its own payload threshold.
-            owned_extracted_payloads = crate::extractors::extract_encoded_payloads(stng_strings);
-            owned_extracted_payloads.extend(
-                crate::extractors::encoded_payload::extract_nibble_table_payloads(
-                    content.as_bytes(),
-                ),
-            );
-            if let Some(payload) = crate::extractors::powershell_literal_payload(content.as_bytes())
-            {
-                owned_extracted_payloads.push(payload);
-            }
-            &owned_extracted_payloads
-        };
-
-        for (idx, payload) in extracted_payloads.iter().enumerate() {
-            if cancellation.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                break;
-            }
-            // Create virtual path with encoding info using ## delimiter for decoded content
-            let virtual_path = crate::types::encode_decoded_path(
-                &file_path.display().to_string(),
-                &payload.encoding_chain,
-                idx,
-            );
-
-            // Read the decoded content
-            let payload_content = payload.data.clone();
-
-            // Create ArchiveEntry metadata (same as archive files)
-            let entry_metadata = crate::types::ArchiveEntry {
-                path: virtual_path.clone(),
-                file_type: payload.detected_type.report_file_type(),
-                sha256: crate::analyzers::utils::calculate_sha256(&payload_content),
-                size_bytes: payload_content.len() as u64,
-                ..crate::types::ArchiveEntry::default()
-            };
-            report.archive_contents.push(entry_metadata);
-
-            // Analyze the extracted payload based on its type (creates sub_report like archives)
-            // Pass capability_mapper to evaluate rules on extracted content
-            let payload_report =
-                UnifiedSourceAnalyzer::for_file_type(&payload.detected_type).map(|analyzer| {
-                    analyzer
-                        .with_engine(self.engine.clone())
-                        .with_cancellation(cancellation.cloned())
-                        .with_encoded_context(payload.encoding_chain.clone())
-                        .without_embedded_detection()
-                        .with_fragment_host(Some(self.file_type))
-                        .analyze_source_as_configured(
-                            Path::new(&virtual_path),
-                            &String::from_utf8_lossy(&payload_content),
-                        )
-                });
-
-            // Process payload report - convert to FileAnalysis for v2 flat files array
-            if let Some(pr) = payload_report {
-                // Prefix findings with extracted payload location (same as archive: prefix)
-                let (mut file_entry, _, _) = pr.into_file_analysis(0, &self.engine);
-                file_entry.path = virtual_path.clone();
-                file_entry.depth = 1; // Decoded content is one level deep
-                file_entry.encoding = Some(payload.encoding_chain.clone());
-
-                // Update evidence locations to indicate extracted payload. The
-                // payload renders against its own buffer (offsets stay local),
-                // so preserve any offset carried in `location` before the label
-                // overwrites it.
-                for finding in &mut file_entry.findings {
-                    for evidence in &mut finding.evidence {
-                        evidence.reanchor_offset(0);
-                        match &evidence.location {
-                            None => {
-                                evidence.location = Some(format!("extracted:{}", virtual_path));
-                            }
-                            Some(loc) => {
-                                evidence.location =
-                                    Some(format!("extracted:{}:{}", virtual_path, loc));
-                            }
-                        }
-                    }
-                }
-
-                file_entry.compute_summary();
-                report.files.push(file_entry);
-            }
-        }
-
-        // Extract and analyze AES-encrypted payloads (JavaScript/TypeScript)
-        if matches!(self.config.file_type, "javascript" | "typescript") {
-            let aes_payloads = unpack::aes_payload::extract_aes_payloads(content.as_bytes());
-            for (idx, payload) in aes_payloads.iter().enumerate() {
-                if cancellation.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                    break;
-                }
-                // Create virtual path with encoding info
-                let virtual_path = crate::types::encode_decoded_path(
-                    &file_path.display().to_string(),
-                    &payload.encoding_chain,
-                    idx,
-                );
-
-                // Read the decrypted content
-                let payload_content = payload.data.clone();
-                let detected_type = payload
-                    .detected_type
-                    .map(crate::extractors::language_file_type);
-
-                // Create ArchiveEntry metadata
-                let entry_metadata = crate::types::ArchiveEntry {
-                    path: virtual_path.clone(),
-                    file_type: detected_type
-                        .unwrap_or(FileType::Unknown)
-                        .report_file_type(),
-                    sha256: crate::analyzers::utils::calculate_sha256(&payload_content),
-                    size_bytes: payload_content.len() as u64,
-                    ..crate::types::ArchiveEntry::default()
-                };
-                report.archive_contents.push(entry_metadata);
-
-                // Analyze the decrypted payload
-                let payload_report = detected_type
-                    .and_then(|ft| UnifiedSourceAnalyzer::for_file_type(&ft))
-                    .map(|analyzer| {
-                        analyzer
-                            .with_engine(self.engine.clone())
-                            .with_cancellation(cancellation.cloned())
-                            .with_fragment_host(Some(self.file_type))
-                            .analyze_source(
-                                Path::new(&virtual_path),
-                                &String::from_utf8_lossy(&payload_content),
-                            )
-                    });
-
-                // Add a structural finding for the encrypted payload
-
-                // Process payload report
-                if let Some(pr) = payload_report {
-                    let (mut file_entry, _, _) = pr.into_file_analysis(0, &self.engine);
-                    file_entry.path = virtual_path.clone();
-                    file_entry.depth = 1;
-                    file_entry.encoding = Some(payload.encoding_chain.clone());
-
-                    // Update evidence locations. The decrypted payload renders
-                    // against its own buffer (offsets stay local), so preserve
-                    // any offset carried in `location` before the label
-                    // overwrites it.
-                    for finding in &mut file_entry.findings {
-                        for evidence in &mut finding.evidence {
-                            evidence.reanchor_offset(0);
-                            match &evidence.location {
-                                None => {
-                                    evidence.location = Some(format!("decrypted:{}", virtual_path));
-                                }
-                                Some(loc) => {
-                                    evidence.location =
-                                        Some(format!("decrypted:{}:{}", virtual_path, loc));
-                                }
-                            }
-                        }
-                    }
-
-                    file_entry.compute_summary();
-                    report.files.push(file_entry);
-                }
-            }
-        }
 
         if tree.is_some() {
             // Call sites were ingested from filefacts above, before this:
@@ -819,7 +618,10 @@ impl UnifiedSourceAnalyzer {
                         &command.text,
                         command.offset,
                         crate::extractors::language_file_type(command.language),
-                        vec!["hex".into(), "xor".into()],
+                        &crate::analyzers::Lineage::new(
+                            self.file_type,
+                            Some(vec!["hex".into(), "xor".into()]),
+                        ),
                         &self.engine,
                         parent.matches("##").count(),
                         false,
@@ -837,7 +639,7 @@ impl UnifiedSourceAnalyzer {
                         &command.text,
                         command.offset,
                         FileType::Shell,
-                        command.chain,
+                        &crate::analyzers::Lineage::new(self.file_type, Some(command.chain)),
                         &self.engine,
                         0,
                         false,
@@ -853,6 +655,7 @@ impl UnifiedSourceAnalyzer {
             report.files.extend(
                 crate::analyzers::embedded_code_detector::analyze_script_deobfuscation_layers(
                     &parent,
+                    self.file_type,
                     content,
                     &self.engine,
                     0,
@@ -871,7 +674,10 @@ impl UnifiedSourceAnalyzer {
                         &decoded,
                         0,
                         FileType::JavaScript,
-                        vec!["js-constant-string-table".to_string()],
+                        &crate::analyzers::Lineage::new(
+                            self.file_type,
+                            Some(vec!["js-constant-string-table".to_string()]),
+                        ),
                         &self.engine,
                         0,
                         false,
@@ -895,7 +701,7 @@ impl UnifiedSourceAnalyzer {
                                 &inner,
                                 offset,
                                 FileType::JavaScript,
-                                chain,
+                                &crate::analyzers::Lineage::new(self.file_type, Some(chain)),
                                 &self.engine,
                                 0,
                                 false,
@@ -910,7 +716,10 @@ impl UnifiedSourceAnalyzer {
                             &decoded,
                             offset,
                             FileType::JavaScript,
-                            vec!["js-joined-base64-module".to_string()],
+                            &crate::analyzers::Lineage::new(
+                                self.file_type,
+                                Some(vec!["js-joined-base64-module".to_string()]),
+                            ),
                             &self.engine,
                             0,
                             false,
@@ -950,57 +759,21 @@ impl UnifiedSourceAnalyzer {
             } else {
                 Vec::new()
             };
-            let (encoded_layers, plain_findings) =
-                crate::analyzers::embedded_code_detector::process_all_strings_with_host(
-                    &parent,
-                    if data_only {
-                        &encoded_constants
-                    } else {
-                        &report.strings
-                    },
-                    &self.engine,
-                    0,
-                    Some(&self.file_type),
-                    self.cancellation.as_deref(),
-                    true,
-                    if data_only { None } else { Some(content) },
-                );
-            report.files.extend(encoded_layers);
-            report.findings.extend(plain_findings);
-        }
-
-        // Reconstruct literal PowerShell containers without running script code.
-        // The virtual-path depth budget also bounds recursion across fresh source
-        // analyzers, whose per-instance embedded-detection flag starts enabled.
-        if !self.skip_embedded_detection && self.file_type == FileType::PowerShell {
-            let parent = file_path.display().to_string();
-            let depth = parent.matches("##").count() as u32;
-            if depth < 3 {
-                for payload in crate::extractors::powershell_payloads(content.as_bytes()) {
-                    if cancellation.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                        break;
-                    }
-                    let virtual_path = crate::types::encode_decoded_path(
-                        &parent,
-                        &payload.encoding_chain,
-                        payload.original_offset,
-                    );
-                    let entries = crate::analyzers::subfile::analyze_subfile_bytes(
-                        &payload.data,
-                        &virtual_path,
-                        payload.detected_type,
-                        &format!("decoded@{}", payload.original_offset),
-                        depth,
-                        &self.engine,
-                    );
-                    report.files.extend(entries);
-                }
-            } else if !crate::extractors::powershell_payloads(content.as_bytes()).is_empty() {
-                // Payloads left undecoded at the layer limit; see `NestingLimit`.
-                report
-                    .analysis_gaps
-                    .record(crate::types::AnalysisGap::NestingLimit);
-            }
+            let layers = crate::analyzers::embedded_code_detector::process_all_strings_with_host(
+                &parent,
+                if data_only {
+                    &encoded_constants
+                } else {
+                    &report.strings
+                },
+                &self.engine,
+                0,
+                Some(&self.file_type),
+                self.cancellation.as_deref(),
+                true,
+                if data_only { None } else { Some(content) },
+            );
+            report.files.extend(layers);
         }
 
         if let Some(ctx) = source_ctx {
@@ -1611,6 +1384,16 @@ mod numeric_literal_tests;
 
 impl Analyzer for UnifiedSourceAnalyzer {
     fn analyze_input(&self, input: &AnalysisInput<'_>) -> Result<AnalysisReport> {
+        // A leaf's input says where it sits. A flag set on the analyzer
+        // wins over one the input carries.
+        let this = &Self {
+            lineage: input.lineage.clone().or_else(|| self.lineage.clone()),
+            cancellation: self
+                .cancellation
+                .clone()
+                .or_else(|| input.cancellation.clone()),
+            ..self.clone()
+        };
         // Handle UTF-16 encoding. Shares `normalize_text_encoding` with the
         // rest of the engine rather than repeating the BOM check, so a BOM
         // that lies about the encoding is treated the same everywhere: this
@@ -1620,24 +1403,18 @@ impl Analyzer for UnifiedSourceAnalyzer {
 
         let content = filefacts::source_text_for_ast(&bytes);
 
-        // Pass pre-extracted stng strings and payloads to avoid redundant extraction.
-        // Merge cancellation: prefer struct field (set via builder), fall back to input field
-        // (set by callers that don't go through analyzer_for_file_type_arc).
-        let effective_cancellation = self.cancellation.as_ref().or(input.cancellation.as_ref());
         // Reuse the threaded context only when it covers the exact bytes we
         // analyze (no UTF-16 normalization); otherwise open one on those
         // decoded bytes. The two contexts have different byte lifetimes,
         // so each branch makes its own call rather than merging into one option.
         let reuse = bytes.as_ref() == input.data;
         match input.parsed_ctx {
-            Some(ctx) if reuse => Ok(self.analyze_source_impl(
+            Some(ctx) if reuse => Ok(this.analyze_source_impl(
                 input.path,
                 &content,
                 input.strings,
-                input.payloads,
                 input.sha256.clone(),
-                self.engine.compact_members(),
-                effective_cancellation,
+                this.engine.compact_members(),
                 Some(ctx),
                 Some(input.data),
             )),
@@ -1646,14 +1423,12 @@ impl Analyzer for UnifiedSourceAnalyzer {
                     input.path,
                     bytes.as_ref(),
                 ));
-                Ok(self.analyze_source_impl(
+                Ok(this.analyze_source_impl(
                     input.path,
                     &content,
                     input.strings,
-                    input.payloads,
                     input.sha256.clone(),
-                    self.engine.compact_members(),
-                    effective_cancellation,
+                    this.engine.compact_members(),
                     owned_ctx.as_ref(),
                     Some(input.data),
                 ))

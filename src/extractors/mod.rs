@@ -5,8 +5,6 @@
 
 pub(crate) mod encoded_payload;
 
-pub(crate) use encoded_payload::extract_encoded_payloads;
-
 use crate::analyzers::{FileType, detect_file_type_from_data};
 use crate::types::ExtractedPayload;
 

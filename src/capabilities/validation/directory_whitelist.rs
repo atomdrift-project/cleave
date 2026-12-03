@@ -1129,6 +1129,7 @@ const ALLOWED_METADATA_FILE: &[&str] = &[
     "text-distribution", // Whole-file character, token, and text distributions
     "naming",            // How names are formed (numeric suffixes, single-char ratio)
     "padding",           // Runs of repeated filler: whitespace, uppercase, blank lines
+    "parent",            // Type of the file an anonymous leaf is part of
     "policy",            // Policy/config text identities
     "profile",           // Text profile and wrapper shapes
     "size",              // Degenerate file size and shape: tiny scripts, sparse strings

@@ -12,10 +12,16 @@ use super::core::Criticality;
 use super::filefacts_view::FilefactsView;
 use super::traits_findings::{ContextLine, Finding, StructuralFeature, Trait};
 
-/// Path delimiter for archive members (e.g., "archive.zip!!inner/file.py")
+/// Path delimiter for a named file inside another: an archive member
+/// (`archive.zip!!inner/file.py`) or a carve its carrier names
+/// (`dropper.exe!!embedded:pe:payload.dll@0x5010`). A named file is a file of
+/// its own; rules join it to its container only with `scope: archive`.
 pub const ARCHIVE_DELIMITER: &str = "!!";
 
-/// Path delimiter for decoded content (e.g., "file.py##base64+gzip@1234")
+/// Path delimiter for an anonymous embedded file, part of its host and named
+/// only by where it sits: a decoded layer (`file.py##base64+gzip@0x4d2`), quoted
+/// code (`file.py##shell@0x40`), or a carved binary (`dropper##elf@0x5a6c`).
+/// `scope: file` pools a host with these; `scope: leaf` keeps each apart.
 pub const ENCODING_DELIMITER: &str = "##";
 
 /// One member that a cross-file composite drew a component from. Ties the
@@ -96,7 +102,7 @@ pub struct FileAnalysis {
     pub id: u32,
 
     /// Full path including archive/encoding context
-    /// Format: "root.zip!!inner/file.py##base64+gzip@1234"
+    /// Format: "root.zip!!inner/file.py##base64+gzip@0x4d2"
     pub path: String,
 
     /// Parent file ID (null for root files)
@@ -520,28 +526,27 @@ pub(crate) fn encode_archive_path(parent: &str, member: &str) -> String {
     format!("{}{}{}", parent, ARCHIVE_DELIMITER, member)
 }
 
-/// Encode a decoded content path
+/// The path of an anonymous leaf of `parent`: how it was had from the parent
+/// (its decoding chain, or what the slice is) and the byte offset in the
+/// parent where it starts. Every `##` path is written here.
 ///
-/// Example: encode_decoded_path("file.py", &["base64", "gzip"], 1234) -> "file.py##base64+gzip@1234"
+/// `leaf_path("dropper", "elf", 0x5a6c)` is `dropper##elf@0x5a6c`;
+/// `leaf_path("file.py", "base64+gzip", 1234)` is `file.py##base64+gzip@0x4d2`.
 #[must_use]
-pub(crate) fn encode_decoded_path(parent: &str, encoding: &[String], offset: usize) -> String {
-    let encoding_str = encoding.join("+");
-    format!(
-        "{}{}{}@{}",
-        parent, ENCODING_DELIMITER, encoding_str, offset
-    )
+pub fn leaf_path(parent: &str, kind: &str, offset: u64) -> String {
+    format!("{parent}{ENCODING_DELIMITER}{kind}@{offset:#x}")
 }
 
-/// Encode a UPX-unpacked content path.
-///
-/// Uses the archive delimiter (`!!`) so the unpacked binary is treated as a
-/// child file entry (like a zip member) rather than an encoding layer that
-/// gets merged back into the parent.
-///
-/// Example: encode_upx_path("sample.exe") -> "sample.exe!!upx@0"
+/// The kind and offset one step of a leaf path names: `elf@0x5a6c` is
+/// `("elf", 0x5a6c)`. The inverse of [`leaf_path`].
 #[must_use]
-pub(crate) fn encode_upx_path(parent: &str) -> String {
-    format!("{}{}upx@0", parent, ARCHIVE_DELIMITER)
+pub fn leaf_step(step: &str) -> Option<(&str, u64)> {
+    let (kind, offset) = step.rsplit_once('@')?;
+    let digits = offset.strip_prefix("0x")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((kind, u64::from_str_radix(digits, 16).ok()?))
 }
 
 #[cfg(test)]

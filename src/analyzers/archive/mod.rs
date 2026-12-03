@@ -236,6 +236,9 @@ pub(crate) struct ArchiveAnalyzer {
     analysis_options: Option<Arc<crate::AnalysisOptions>>,
     /// Extraction limits shared with every archive nested inside this one.
     budget: Arc<guards::ExtractionBudget>,
+    /// The type of the archive this analyzer reads, set when it begins: the
+    /// `parent.type` of each of its members. An analyzer reads one archive.
+    archive_type: std::sync::OnceLock<FileType>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -318,6 +321,7 @@ impl ArchiveAnalyzer {
             cancelled: None,
             analysis_options: None,
             budget: Arc::default(),
+            archive_type: std::sync::OnceLock::new(),
         }
     }
 
@@ -459,6 +463,13 @@ impl ArchiveAnalyzer {
         }
     }
 
+    /// Where this archive's members sit: in an archive of its type.
+    pub(super) fn member_lineage(&self) -> Option<crate::analyzers::Lineage> {
+        self.archive_type
+            .get()
+            .map(|&archive| crate::analyzers::Lineage::member(archive))
+    }
+
     /// Copy this analyzer with independent lane tracking for member analysis.
     #[must_use]
     pub(crate) fn clone_for_member_analysis(&self) -> Self {
@@ -474,6 +485,7 @@ impl ArchiveAnalyzer {
             cancelled: self.cancelled.clone(),
             analysis_options: self.analysis_options.clone(),
             budget: self.budget.clone(),
+            archive_type: self.archive_type.clone(),
         }
     }
 
@@ -597,6 +609,7 @@ impl ArchiveAnalyzer {
             Some(fileid.file_type()).filter(|ft| *ft != FileType::Unknown),
         );
         let archive_type_str = file_type.report_file_type();
+        self.archive_type.get_or_init(|| file_type);
 
         let target = TargetInfo {
             path: archive_path.display().to_string(),

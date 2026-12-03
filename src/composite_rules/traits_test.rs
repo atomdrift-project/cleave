@@ -1347,7 +1347,7 @@ fn bare_identity_still_matches_through_to_the_host_name() {
     // The ~30 rules that identify a decoded layer's language by its host's
     // extension must keep working. No size bound, no `unless:`.
     let t = create_test_trait("bare", python_basename_identity());
-    let ctx = create_test_context(report_at("a/host.py##plain@0x3", 120), vec![]);
+    let ctx = create_test_context(report_at("a/host.py##shell@0x3", 120), vec![]);
     assert!(
         t.evaluate(&ctx).is_some(),
         "a fragment of host.py is still Python"
@@ -1360,7 +1360,7 @@ fn size_bounded_identity_stands_down_on_a_fragment() {
     // spent on a piece of one.
     let mut t = create_test_trait("sized", python_basename_identity());
     t.size_max = Some(500);
-    let ctx = create_test_context(report_at("a/host.py##plain@0x3", 120), vec![]);
+    let ctx = create_test_context(report_at("a/host.py##shell@0x3", 120), vec![]);
     assert!(
         t.evaluate(&ctx).is_none(),
         "a 120-byte fragment must not satisfy a cap written about the file"
@@ -1394,7 +1394,7 @@ fn guarded_identity_stands_down_on_a_fragment() {
         substr: Some("import ".to_string()),
         ..Default::default()
     })]);
-    let ctx = create_test_context(report_at("a/host.py##plain@0x3", 120), vec![]);
+    let ctx = create_test_context(report_at("a/host.py##shell@0x3", 120), vec![]);
     assert!(
         t.evaluate(&ctx).is_none(),
         "a guard written about the file must not be judged against a fragment"
@@ -1414,7 +1414,7 @@ fn a_fragments_own_content_still_gates_a_content_rule() {
         }),
     );
     t.size_max = Some(500);
-    let mut report = report_at("a/host.py##plain@0x3", 120);
+    let mut report = report_at("a/host.py##shell@0x3", 120);
     report.imports.push(Import {
         symbol: "os".to_string(),
         ..Default::default()

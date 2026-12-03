@@ -62,6 +62,7 @@ impl OfficeAnalyzer {
         data: &[u8],
         file_type: &FileType,
         depth: u32,
+        lineage: Option<&crate::analyzers::Lineage>,
         cancellation: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> AnalysisReport {
         let sha256 = hex::encode(Sha256::digest(data));
@@ -105,6 +106,7 @@ impl OfficeAnalyzer {
             sha256,
             architectures: None,
         });
+        crate::analyzers::Lineage::mark(lineage, &mut report);
         report
             .metadata
             .tools_used
@@ -135,11 +137,14 @@ impl OfficeAnalyzer {
             .and_then(|n| n.to_str())
             .unwrap_or("document");
         let findings_before_subfiles = report.findings.len();
-        self.analyze_vba_subfiles(&mut report, &vba_modules, doc_name, cancellation);
+        // Every part analyzed below is a named member of this document.
+        let members = crate::analyzers::Lineage::member(*file_type);
+        self.analyze_vba_subfiles(&mut report, &vba_modules, doc_name, &members, cancellation);
         self.analyze_embedded_executables(
             &mut report,
             &payloads.executables,
             doc_name,
+            &members,
             depth,
             cancellation,
         );
@@ -152,7 +157,14 @@ impl OfficeAnalyzer {
             if cancellation.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 break;
             }
-            self.analyze_msg_attachment(&mut report, attachment, doc_name, depth, cancellation);
+            self.analyze_msg_attachment(
+                &mut report,
+                attachment,
+                doc_name,
+                &members,
+                depth,
+                cancellation,
+            );
         }
 
         // Delegate pattern detection to capability mapper (YAML traits + YARA),
@@ -212,6 +224,7 @@ impl OfficeAnalyzer {
         report: &mut AnalysisReport,
         modules: &[vba::VbaModule],
         doc_name: &str,
+        lineage: &crate::analyzers::Lineage,
         cancellation: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) {
         let Some(analyzer) = analyzer_for_file_type_arc(&FileType::Vbs, &self.engine) else {
@@ -235,6 +248,7 @@ impl OfficeAnalyzer {
             let mut input =
                 AnalysisInput::with_strings(virtual_path, vba_bytes, strings, FileType::Vbs)
                     .with_parsed_ctx(&vba_ctx);
+            input.lineage = Some(lineage.clone());
             input.cancellation = cancellation.cloned();
 
             match analyzer.analyze_input(&input) {
@@ -270,6 +284,7 @@ impl OfficeAnalyzer {
         report: &mut AnalysisReport,
         executables: &[ole2::EmbeddedExecutable],
         doc_name: &str,
+        lineage: &crate::analyzers::Lineage,
         depth: u32,
         cancellation: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) {
@@ -323,6 +338,7 @@ impl OfficeAnalyzer {
             let mut input =
                 AnalysisInput::with_strings(virtual_path, &exec.data, strings, file_type)
                     .with_parsed_ctx(&exec_ctx);
+            input.lineage = Some(lineage.clone());
             input.cancellation = cancellation.cloned();
             input.depth = child_depth;
 
@@ -362,6 +378,7 @@ impl OfficeAnalyzer {
         report: &mut AnalysisReport,
         attachment: &ole2::MsgAttachment,
         doc_name: &str,
+        lineage: &crate::analyzers::Lineage,
         depth: u32,
         cancellation: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) {
@@ -407,6 +424,7 @@ impl OfficeAnalyzer {
         let strings = ctx.text_rows();
         let mut input = AnalysisInput::with_strings(virtual_path, data, strings, file_type)
             .with_parsed_ctx(&ctx);
+        input.lineage = Some(lineage.clone());
         input.cancellation = cancellation.cloned();
         input.depth = child_depth;
 
@@ -447,6 +465,7 @@ impl Analyzer for OfficeAnalyzer {
             input.data,
             &input.file_type,
             input.depth,
+            input.lineage.as_ref(),
             cancellation,
         ))
     }
@@ -454,7 +473,14 @@ impl Analyzer for OfficeAnalyzer {
     fn analyze(&self, file_path: &Path) -> Result<AnalysisReport> {
         let data = std::fs::read(file_path)?;
         let file_type = crate::analyzers::detect_file_type_from_data(file_path, &data);
-        Ok(self.analyze_office(file_path, &data, &file_type, 0, self.cancellation.as_ref()))
+        Ok(self.analyze_office(
+            file_path,
+            &data,
+            &file_type,
+            0,
+            None,
+            self.cancellation.as_ref(),
+        ))
     }
 }
 

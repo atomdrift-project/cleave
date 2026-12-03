@@ -145,7 +145,7 @@ fn embedded_carrier_inherits_child_findings_with_canonical_paths() {
         .find(|f| f.depth == 1)
         .expect("embedded PE child");
     assert_eq!(child.parent_id, Some(root.id));
-    assert_eq!(child.path, format!("{}!!embedded:pe@0x800", root.path));
+    assert_eq!(child.path, format!("{}##pe@0x800", root.path));
     let inherited = root
         .findings
         .iter()
@@ -288,6 +288,14 @@ composite_rules:
                     let mut finding =
                         Finding::capability(format!("test/child::{name}"), name.into(), 1.0);
                     finding.crit = Criticality::Notable;
+                    // As a matcher would record it: what matched, and where.
+                    finding.evidence.push(crate::types::Evidence {
+                        method: "raw".into(),
+                        value: name.into(),
+                        offsets: vec![0],
+                        count: 1,
+                        ..Default::default()
+                    });
                     child.findings.push(finding);
                     report.files.push(child);
                 }
@@ -298,12 +306,16 @@ composite_rules:
                     root.findings.iter().any(|f| f.id == "test/carrier::pooled"),
                     "{kind} {delimiter}"
                 );
+                // A file is pooled with its anonymous (`##`) leaves, never
+                // with named (`!!`) files; a leaf is never pooled.
+                assert_eq!(
+                    root.findings.iter().any(|f| f.id == "test/carrier::local"),
+                    delimiter == "##",
+                    "file scope and anonymous children: {kind} {delimiter} nested={nested}"
+                );
                 assert!(
-                    !root
-                        .findings
-                        .iter()
-                        .any(|f| f.id == "test/carrier::local" || f.id == "test/carrier::leaf"),
-                    "file/leaf scope pooled children: {kind}"
+                    !root.findings.iter().any(|f| f.id == "test/carrier::leaf"),
+                    "leaf scope pooled children: {kind} {delimiter} nested={nested}"
                 );
                 assert_eq!(
                     root.composite_sources["test/carrier::pooled"].len(),

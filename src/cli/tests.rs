@@ -158,7 +158,8 @@ fn test_parse_strings_command_with_min_length() {
 
 #[test]
 fn test_parse_strings_command_with_layer() {
-    let args = Args::try_parse_from(["cleave", "strings", "file.bin", "--layer", "upx@0"]).unwrap();
+    let args =
+        Args::try_parse_from(["cleave", "strings", "file.bin", "--layer", "upx@0x0"]).unwrap();
 
     if let Some(Command::Strings {
         target,
@@ -168,7 +169,7 @@ fn test_parse_strings_command_with_layer() {
     {
         assert_eq!(target, "file.bin");
         assert_eq!(min_length, 4);
-        assert_eq!(layer, Some("upx@0".to_string()));
+        assert_eq!(layer, Some("upx@0x0".to_string()));
     }
 }
 
@@ -185,11 +186,12 @@ fn test_parse_symbols_command() {
 
 #[test]
 fn test_parse_symbols_command_with_layer() {
-    let args = Args::try_parse_from(["cleave", "symbols", "file.bin", "--layer", "upx@0"]).unwrap();
+    let args =
+        Args::try_parse_from(["cleave", "symbols", "file.bin", "--layer", "upx@0x0"]).unwrap();
 
     if let Some(Command::Symbols { target, layer }) = args.command {
         assert_eq!(target, "file.bin");
-        assert_eq!(layer, Some("upx@0".to_string()));
+        assert_eq!(layer, Some("upx@0x0".to_string()));
     }
 }
 
@@ -394,11 +396,12 @@ fn test_parse_metrics_command() {
 
 #[test]
 fn test_parse_metrics_command_with_layer() {
-    let args = Args::try_parse_from(["cleave", "metrics", "file.bin", "--layer", "upx@0"]).unwrap();
+    let args =
+        Args::try_parse_from(["cleave", "metrics", "file.bin", "--layer", "upx@0x0"]).unwrap();
 
     if let Some(Command::Metrics { target, layer }) = args.command {
         assert_eq!(target, "file.bin");
-        assert_eq!(layer, Some("upx@0".to_string()));
+        assert_eq!(layer, Some("upx@0x0".to_string()));
     }
 }
 

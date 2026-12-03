@@ -28,7 +28,7 @@ pub(crate) mod chm;
 
 // Unified analysis input type
 mod input;
-pub use input::AnalysisInput;
+pub use input::{AnalysisInput, Lineage};
 
 // `text_metrics`, `identifier_metrics`, `string_metrics`,
 // `comment_metrics`, `function_metrics`, `import_metrics` retired —

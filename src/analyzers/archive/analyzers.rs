@@ -1052,7 +1052,7 @@ fn rebase_nested_file_path(parent: &str, child: &str) -> String {
     }
 
     // A member analyzer may return decoded layers with a local path such as
-    // `setup.exe##base64@123`. That path names the already selected member;
+    // `setup.exe##base64@0x7b`. That path names the already selected member;
     // append the decoder suffix to the archive-qualified parent instead of
     // treating it as a nested archive member (`setup.exe!!setup.exe##...`).
     let parent_member = parent.rsplit(ARCHIVE_DELIMITER).next().unwrap_or(&parent);
@@ -1476,6 +1476,8 @@ impl ArchiveAnalyzer {
         values: &filefacts::Values,
         report: &mut AnalysisReport,
     ) -> bool {
+        // A single-file bundle's members are parts of its PE host.
+        self.archive_type.get_or_init(|| FileType::Pe);
         let guard = ExtractionGuard::with_budget(self.cancelled.clone(), self.budget.clone());
         let bundle = match super::dotnet_bundle::from_values(values) {
             Ok(Some(bundle)) => bundle,

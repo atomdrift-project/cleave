@@ -57,6 +57,72 @@ pub struct AnalysisInput<'a> {
     /// analyzer opens its own. Borrowed, so `strings` can borrow the same
     /// context's rows without copying them.
     pub parsed_ctx: Option<&'a crate::analysis_context::AnalysisContext<'a>>,
+
+    /// Where the input sits when it is a leaf of another file.
+    pub lineage: Option<Lineage>,
+}
+
+/// Where a file inside another sits: the type of the file it is part of,
+/// which its rules read as `parent.type`, and how it was had from that file.
+/// A leaf decoded out of it records the chain (`["base64", "zlib"]`), read
+/// as `file.encoding`; a named member (an archive entry, a document's
+/// attachment) records that it is one, read as `file.member`; a leaf that is
+/// neither is quoted or carved where it lies. Whoever makes the file knows
+/// all of it and says so; nothing derives it from a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lineage {
+    /// The type of the file the leaf is part of.
+    pub parent: FileType,
+    /// The chain the leaf was decoded through, when it was decoded.
+    pub encoding: Option<Vec<String>>,
+    /// Whether it is a named member of the parent, never with `encoding`.
+    member: bool,
+}
+
+impl Lineage {
+    /// A leaf of a `parent` file, decoded out of it through `encoding`.
+    #[must_use]
+    pub fn new(parent: FileType, encoding: Option<Vec<String>>) -> Self {
+        Self {
+            parent,
+            encoding,
+            member: false,
+        }
+    }
+
+    /// A named member of a `parent` file: a file of its own the parent
+    /// holds, not text it quotes.
+    #[must_use]
+    pub fn member(parent: FileType) -> Self {
+        Self {
+            parent,
+            encoding: None,
+            member: true,
+        }
+    }
+
+    /// Record the lineage on the `report` an analyzer built for the leaf,
+    /// before the report's rules run.
+    pub(crate) fn mark(lineage: Option<&Self>, report: &mut crate::types::AnalysisReport) {
+        report.parent_type =
+            lineage.map(|l| crate::composite_rules::FileType::from_str(l.parent.label()));
+        report.encoding = lineage.and_then(|l| l.encoding.clone());
+        report.member = lineage.is_some_and(|l| l.member);
+    }
+
+    /// What the lineage adds to a cache key: a leaf's findings depend on it,
+    /// so one in a zip and the same bytes on their own are cached apart.
+    #[must_use]
+    pub(crate) fn cache_key(lineage: Option<&Self>, file_type_key: &str) -> String {
+        match lineage {
+            None => file_type_key.to_owned(),
+            Some(l) if l.member => format!("{file_type_key}<{}!!", l.parent.label()),
+            Some(l) => match &l.encoding {
+                None => format!("{file_type_key}<{}", l.parent.label()),
+                Some(chain) => format!("{file_type_key}<{}#{}", l.parent.label(), chain.join("+")),
+            },
+        }
+    }
 }
 
 impl<'a> AnalysisInput<'a> {
@@ -74,6 +140,7 @@ impl<'a> AnalysisInput<'a> {
             depth: 0,
             cancellation: None,
             parsed_ctx: None,
+            lineage: None,
         }
     }
 
@@ -96,6 +163,7 @@ impl<'a> AnalysisInput<'a> {
             depth: 0,
             cancellation: None,
             parsed_ctx: None,
+            lineage: None,
         }
     }
 
@@ -119,6 +187,7 @@ impl<'a> AnalysisInput<'a> {
             depth: 0,
             cancellation: None,
             parsed_ctx: None,
+            lineage: None,
         }
     }
 
@@ -197,6 +266,20 @@ impl<'a> AnalysisInput<'a> {
         }
     }
 
+    /// Mark the input as a leaf of a `parent` file, decoded from it through
+    /// `encoding` (`["base64", "zlib"]`) when it was.
+    #[must_use]
+    pub fn with_parent(mut self, parent: FileType, encoding: Option<Vec<String>>) -> Self {
+        self.lineage = Some(Lineage::new(parent, encoding));
+        self
+    }
+
+    /// Record the input's lineage on the `report` its analyzer built, before
+    /// the report's rules run.
+    pub(crate) fn mark_parent(&self, report: &mut crate::types::AnalysisReport) {
+        Lineage::mark(self.lineage.as_ref(), report);
+    }
+
     /// Set nesting depth (for archive members or encoded payloads).
     #[must_use]
     pub fn at_depth(mut self, depth: u32) -> Self {
@@ -258,5 +341,22 @@ mod tests {
         let input = AnalysisInput::new(&path, data, FileType::Unknown);
 
         assert_eq!(input.content_lossy(), "hello world");
+    }
+
+    /// A member, a quoted leaf and a decoded leaf of the same parent are
+    /// told apart by their rules, so their cache keys differ too.
+    #[test]
+    fn lineage_cache_keys_tell_how_a_file_was_had() {
+        let key = |lineage: &Lineage| Lineage::cache_key(Some(lineage), "shell");
+        assert_eq!(Lineage::cache_key(None, "shell"), "shell");
+        assert_eq!(key(&Lineage::member(FileType::Tar)), "shell<tar!!");
+        assert_eq!(key(&Lineage::new(FileType::Elf, None)), "shell<elf");
+        assert_eq!(
+            key(&Lineage::new(
+                FileType::Elf,
+                Some(vec!["base64".into(), "xor".into()])
+            )),
+            "shell<elf#base64+xor"
+        );
     }
 }

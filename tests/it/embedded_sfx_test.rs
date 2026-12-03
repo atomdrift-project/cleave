@@ -248,7 +248,7 @@ fn embedded_binary_scanning() {
         .find(|file| {
             file["path"]
                 .as_str()
-                .is_some_and(|path| path.contains("!!embedded:elf@"))
+                .is_some_and(|path| path.contains("##elf@"))
         })
         .expect("embedded ELF should be analyzed as a child file");
     let imports = child

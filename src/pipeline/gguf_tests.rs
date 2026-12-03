@@ -172,12 +172,3 @@ fn plain_executable_tail_is_its_own_file() {
         "{files:?}"
     );
 }
-
-#[test]
-fn child_files_are_exact_chains() {
-    let chain = |c: &[&str]| c.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    assert!(super::is_child_file(&chain(&["gguf-chat-template"])));
-    assert!(super::is_child_file(&chain(&["mime-base64"])));
-    assert!(!super::is_child_file(&chain(&["mime-base64", "gzip"])));
-    assert!(!super::is_child_file(&chain(&["base64"])));
-}

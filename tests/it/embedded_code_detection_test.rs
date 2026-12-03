@@ -4,9 +4,7 @@
 //! Integration tests for embedded code detection in strings
 
 use cleave::analyzers::FileType;
-use cleave::analyzers::embedded_code_detector::{
-    EmbeddedAnalysisResult, analyze_embedded_string, detect_language,
-};
+use cleave::analyzers::embedded_code_detector::{analyze_embedded_string, detect_language};
 use cleave::capabilities::CapabilityMapper;
 use cleave::types::binary::StringInfo;
 use std::sync::Arc;
@@ -154,18 +152,12 @@ fn test_analyze_hex_encoded_javascript() {
         "Should successfully analyze hex-encoded JavaScript"
     );
 
-    match result.unwrap() {
-        EmbeddedAnalysisResult::EncodedLayer(file_analysis) => {
-            // Should have findings from JavaScript analysis
-            assert!(
-                !file_analysis.findings.is_empty(),
-                "Should detect capabilities in JavaScript"
-            );
-        }
-        EmbeddedAnalysisResult::PlainEmbedded(_) => {
-            panic!("Encoded code should create a layer, not plain findings");
-        }
-    }
+    let layer = result.unwrap();
+    assert!(layer.encoding.is_some(), "encoded code is a decoded leaf");
+    assert!(
+        !layer.findings.is_empty(),
+        "Should detect capabilities in JavaScript"
+    );
 }
 
 #[test]
@@ -191,22 +183,15 @@ fn test_analyze_plain_embedded_python() {
         "Should successfully analyze plain embedded Python"
     );
 
-    match result.unwrap() {
-        EmbeddedAnalysisResult::PlainEmbedded(findings) => {
-            // Should have findings from Python analysis
-            assert!(!findings.is_empty(), "Should detect capabilities in Python");
-            // Should have auto-generated language trait
-            assert!(
-                findings
-                    .iter()
-                    .any(|f| f.id.contains("metadata/lang/embedded")),
-                "Should have auto-generated metadata/lang/embedded trait"
-            );
-        }
-        EmbeddedAnalysisResult::EncodedLayer(_) => {
-            panic!("Plain embedded code should add findings to parent, not create a layer");
-        }
-    }
+    // An anonymous leaf, named by its language and where it sits.
+    let leaf = result.unwrap();
+    assert!(leaf.encoding.is_none(), "plain code is quoted, not decoded");
+    assert_eq!(leaf.path, "test.elf##python@0x5000");
+    assert_eq!(leaf.file_type, "python");
+    assert!(
+        !leaf.findings.is_empty(),
+        "Should detect capabilities in Python"
+    );
 }
 
 #[test]
@@ -235,9 +220,7 @@ fn test_max_depth_limit() {
     // Past the limit the payload is not analyzed, but it is not dropped
     // either: it comes back as a layer marked incomplete.
     let result = analyze_embedded_string("test.bin", &string_info, 0, &engine, 3, None);
-    let Ok(cleave::analyzers::embedded_code_detector::EmbeddedAnalysisResult::EncodedLayer(layer)) =
-        result
-    else {
+    let Ok(layer) = result else {
         panic!("a payload past the depth limit must be reported, got {result:?}");
     };
     assert!(

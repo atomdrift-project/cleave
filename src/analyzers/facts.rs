@@ -66,6 +66,7 @@ impl Analyzer for FactsAnalyzer {
                 .strings
                 .extend(crate::strings::parser_literal_strings(ctx));
         }
+        input.mark_parent(&mut report);
         self.engine.evaluate_and_merge_findings_with_precomputed(
             &mut report,
             input.data,

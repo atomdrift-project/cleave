@@ -2,7 +2,7 @@
 //!
 //! Extracts section information from binary files (ELF, PE, Mach-O).
 //! Provides section names, addresses, sizes, entropy, and permissions.
-//! Supports layer filtering (e.g., --layer upx@0 for UPX-unpacked content).
+//! Supports layer filtering (e.g., --layer upx@0x0 for UPX-unpacked content).
 
 use crate::Engine;
 use crate::analyzers::{FileType, detect_file_type};

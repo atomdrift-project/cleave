@@ -34,7 +34,12 @@ impl PackageJsonAnalyzer {
         self
     }
 
-    fn analyze_package(&self, file_path: &Path, data: &[u8]) -> AnalysisReport {
+    fn analyze_package(
+        &self,
+        file_path: &Path,
+        data: &[u8],
+        lineage: Option<&crate::analyzers::Lineage>,
+    ) -> AnalysisReport {
         let start = std::time::Instant::now();
         let mut report = AnalysisReport::new(TargetInfo {
             path: file_path.display().to_string(),
@@ -43,6 +48,7 @@ impl PackageJsonAnalyzer {
             sha256: crate::analyzers::utils::calculate_sha256(data),
             architectures: None,
         });
+        crate::analyzers::Lineage::mark(lineage, &mut report);
         let ctx = AnalysisContext::open(file_path, data);
         report.imports = ctx.imports_from_filefacts();
         // Code appended past the manifest object is an embedded source.
@@ -76,13 +82,13 @@ impl Default for PackageJsonAnalyzer {
 
 impl Analyzer for PackageJsonAnalyzer {
     fn analyze_input(&self, input: &AnalysisInput<'_>) -> Result<AnalysisReport> {
-        Ok(self.analyze_package(input.path, input.data))
+        Ok(self.analyze_package(input.path, input.data, input.lineage.as_ref()))
     }
 
     fn analyze(&self, file_path: &Path) -> Result<AnalysisReport> {
         let bytes =
             fs::read(file_path).context(format!("Failed to read file: {}", file_path.display()))?;
-        Ok(self.analyze_package(file_path, &bytes))
+        Ok(self.analyze_package(file_path, &bytes, None))
     }
 }
 

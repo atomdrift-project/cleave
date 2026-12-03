@@ -1976,6 +1976,63 @@ fn match_indexes_survives_saturated_rayon_pool() {
     );
 }
 
+/// Regression guard: no lazily built index fans out across the pool while
+/// its `OnceLock` is held. A worker that fills a cell with a parallel build
+/// steals other jobs while it waits on its own halves; a stolen job that
+/// needs the same cell then waits on the worker running it, forever. The
+/// doomed-skip index was built that way, and five concurrent scan tests
+/// hung in `warm` for half an hour.
+///
+/// More callers than workers keep stealable jobs queued while the first
+/// build runs, and a few thousand rules make every build split.
+#[test]
+fn lazy_indexes_survive_callers_queued_behind_their_build() {
+    use std::fmt::Write as _;
+    let mut yaml = String::from("defaults:\n  for: [javascript]\ntraits:\n");
+    for i in 0..4000 {
+        let _ = write!(
+            yaml,
+            "  - id: \"t{i}\"\n    desc: atom\n    crit: notable\n    if: {{type: text, substr: \"needle{i}\"}}\n"
+        );
+    }
+    yaml.push_str("composite_rules:\n");
+    for i in 0..2000 {
+        let (a, b) = (i * 2, i * 2 + 1);
+        let _ = write!(
+            yaml,
+            "  - id: \"c{i}\"\n    desc: pair\n    crit: notable\n    all:\n      - id: t{a}\n      - id: t{b}\n    unless:\n      - id: t{}\n",
+            (a + 7) % 4000
+        );
+    }
+    for round in 0..8 {
+        let (_dir, path) = create_test_yaml(&yaml);
+        let mapper = std::sync::Arc::new(CapabilityMapper::from_yaml(&path).unwrap());
+        let callers = rayon::current_num_threads().max(2) * 4;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::sync::Arc::clone(&mapper);
+        std::thread::spawn(move || {
+            rayon::scope(|s| {
+                for i in 0..callers {
+                    let m = std::sync::Arc::clone(&spawned);
+                    s.spawn(move |_| {
+                        if i % 2 == 0 {
+                            m.warm_for_analysis();
+                        } else {
+                            let _ = m.doomed_skip_index();
+                            let _ = m.boolean_ast_queries();
+                        }
+                    });
+                }
+            });
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(60)).is_ok(),
+            "round {round}: a lazy index deadlocked with callers queued behind its build"
+        );
+    }
+}
+
 fn pad_source(mut src: String) -> String {
     while src.len() < 100 {
         src.push_str("// pad\n");
@@ -2803,7 +2860,7 @@ fn evaluate_with_layer(layer: crate::types::FileAnalysis) -> Vec<String> {
 #[test]
 fn file_composites_take_legs_from_its_decoded_layers() {
     let ids = evaluate_with_layer(layer_record(
-        "app.js##unicode-escape@62",
+        "app.js##unicode-escape@0x3e",
         &["test/layer::fetch-call"],
     ));
     assert!(ids.iter().any(|id| id == "test/layer::js-fetch"), "{ids:?}");
@@ -2818,8 +2875,8 @@ fn file_composites_take_legs_from_its_decoded_layers() {
 #[test]
 fn file_composites_ignore_other_files_layers() {
     for path in [
-        "other.js##unicode-escape@62",
-        "app.json##base64@0",
+        "other.js##unicode-escape@0x3e",
+        "app.json##base64@0x0",
         "app.js!!inner.js",
     ] {
         let ids = evaluate_with_layer(layer_record(path, &["test/layer::fetch-call"]));
@@ -2835,7 +2892,7 @@ fn file_composites_ignore_other_files_layers() {
 #[test]
 fn file_composites_do_not_repeat_a_layers_own() {
     let ids = evaluate_with_layer(layer_record(
-        "app.js##unicode-escape@62",
+        "app.js##unicode-escape@0x3e",
         &["test/layer::fetch-call", "test/layer::js-fetch"],
     ));
     assert!(
@@ -2906,7 +2963,7 @@ composite_rules:
         fragments: None,
     });
     let mut layer = layer_record(
-        "app.js##unicode-escape@62",
+        "app.js##unicode-escape@0x3e",
         &["test/layer::signal", "test/layer::demotable"],
     );
     layer.findings[1].crit = Criticality::Suspicious;

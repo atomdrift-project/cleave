@@ -7,11 +7,11 @@
 use crate::analyzers::{FileType, unified::UnifiedSourceAnalyzer};
 use crate::types::Evidence;
 use crate::types::binary::StringInfo;
-use crate::types::file_analysis::{FileAnalysis, encode_decoded_path};
+use crate::types::file_analysis::{FileAnalysis, leaf_path};
 use crate::types::{Criticality, Finding, FindingKind};
 use anyhow::{Context, Result};
 use regex::Regex;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,11 +35,12 @@ fn inline_interp_re() -> Option<&'static Regex> {
 }
 
 /// Extract the inner source of an interpreter inline-code invocation
-/// (`python3 -c "<code>"`, `node -e '<code>'`). Returns the language and the
-/// code body so the embedded-code detector can analyze it as a real source
+/// (`python3 -c "<code>"`, `node -e '<code>'`). Returns the language, where
+/// the code body starts in `s`, and the body, so the embedded-code detector
+/// can name and place it where it lies and analyze it as a real source
 /// file — with a clean AST — instead of leaving it as an opaque shell-string
 /// argument that pollutes the parse with the `interp -c` prefix.
-fn extract_inline_interpreter_code(s: &str) -> Option<(FileType, &str)> {
+fn extract_inline_interpreter_code(s: &str) -> Option<(FileType, usize, &str)> {
     let caps = inline_interp_re()?.captures(s)?;
     let interp = caps.get(1)?.as_str();
     let quote_m = caps.get(2)?;
@@ -65,7 +66,7 @@ fn extract_inline_interpreter_code(s: &str) -> Option<(FileType, &str)> {
         "php" => FileType::Php,
         _ => return None,
     };
-    Some((file_type, code))
+    Some((file_type, open, code))
 }
 
 /// Maximum nesting depth for decoded strings (prevent infinite recursion)
@@ -796,74 +797,8 @@ fn is_top_level_self_detection(
         || host_type.is_source_code()
 }
 
-/// Convert FileType to language name string
-/// Every value [`lang_name`] returns: the leaf of `metadata/lang/embedded::<lang>`.
-#[cfg(feature = "lint")]
-pub(crate) const EMBEDDED_LANG_NAMES: &[&str] =
-    &["python", "javascript", "shell", "php", "unknown"];
-
-pub(crate) fn lang_name(file_type: &FileType) -> &'static str {
-    match file_type {
-        FileType::Python => "python",
-        FileType::JavaScript => "javascript",
-        FileType::Shell => "shell",
-        FileType::Php => "php",
-        _ => "unknown",
-    }
-}
-
-/// Generate automatic plain embedded-language metadata. The evidence value is
-/// the embedded code itself, collapsed to one line and later truncated by the
-/// serializer; the offset lives in `location`.
-fn generate_embedded_language_trait(detected_lang: &FileType, offset: u64, value: &str) -> Finding {
-    Finding {
-        precomputed_spans: None,
-        src: None,
-        id: format!("metadata/lang/embedded::{}", lang_name(detected_lang)).into(),
-        kind: crate::types::FindingKind::Capability,
-        desc: format!("{} code embedded in string", lang_name(detected_lang)).into(),
-        conf: 1.0,
-        crit: Criticality::Baseline,
-        mbc: None,
-        attack: None,
-        trait_refs: vec![],
-        evidence: vec![Evidence {
-            method: "embedded-code-detection".to_string(),
-            source: "string-analysis".to_string(),
-            value: value.split_whitespace().collect::<Vec<_>>().join(" "),
-            location: Some(format!("{:#x}", offset)),
-            ..Default::default()
-        }],
-        match_count: 0,
-        source_file: None,
-        downgraded: false,
-    }
-}
-
-/// Trusted provenance for this analysis unit, not a filename convention.
-pub(crate) const HEURISTIC_QUOTED_ORIGIN_ID: &str =
-    "metadata/lang/source/origin::heuristic-quoted-source";
-
-pub(crate) fn heuristic_quoted_origin_finding() -> Finding {
-    let mut finding = Finding::structural(
-        HEURISTIC_QUOTED_ORIGIN_ID.into(),
-        "Source parsed from heuristic quoted text".into(),
-        1.0,
-    );
-    finding.crit = Criticality::Baseline;
-    finding
-}
-
-/// Result of analyzing an embedded string
-#[derive(Debug)]
-pub enum EmbeddedAnalysisResult {
-    /// Encoded code - becomes a separate layer (FileAnalysis)
-    EncodedLayer(Box<FileAnalysis>),
-    /// Plain embedded code - findings added to parent
-    PlainEmbedded(Vec<Finding>),
-}
-
-/// Analyze a string detected as code
+/// Analyze a string detected as code: the anonymous leaf it becomes, decoded
+/// (`host##base64@0x40`, with an `encoding`) or quoted (`host##shell@0x40`).
 pub fn analyze_embedded_string(
     parent_path: &str,
     string_info: &StringInfo,
@@ -871,7 +806,7 @@ pub fn analyze_embedded_string(
     engine: &crate::Engine,
     current_depth: usize,
     host_file_type: Option<&FileType>,
-) -> Result<EmbeddedAnalysisResult> {
+) -> Result<FileAnalysis> {
     analyze_embedded_haystack(
         parent_path,
         &string_info.value,
@@ -893,7 +828,7 @@ fn analyze_embedded_haystack(
     engine: &crate::Engine,
     current_depth: usize,
     host_file_type: Option<&FileType>,
-) -> Result<EmbeddedAnalysisResult> {
+) -> Result<FileAnalysis> {
     if current_depth >= MAX_DECODE_DEPTH {
         // Encoded code this deep is not analyzed, but it is reported as an
         // incomplete layer: dropping it would let extra encoding layers hide
@@ -905,9 +840,9 @@ fn analyze_embedded_haystack(
         }
         let mut layer = FileAnalysis::new(
             0,
-            encode_decoded_path(parent_path, encoding_chain, offset as usize),
+            leaf_path(parent_path, &encoding_chain.join("+"), offset),
             "unknown".to_string(),
-            crate::analyzers::utils::calculate_sha256(value.as_bytes()),
+            crate::leaves::digest(value.as_bytes()),
             value.len() as u64,
         );
         layer.depth = (current_depth + 1) as u32;
@@ -916,7 +851,7 @@ fn analyze_embedded_haystack(
             .analysis_gaps
             .record(crate::types::AnalysisGap::EmbeddedSourceIncomplete);
         layer.compute_summary();
-        return Ok(EmbeddedAnalysisResult::EncodedLayer(Box::new(layer)));
+        return Ok(layer);
     }
 
     // Detect language (uses stng classification, no regex needed)
@@ -932,8 +867,10 @@ fn analyze_embedded_haystack(
         extract_inline_interpreter_code(value)
     };
 
-    let (file_type, source_to_analyze) = match inline_code {
-        Some((lang, code)) => (lang, code),
+    // The unwrapped body is the leaf, so it is named and placed where it
+    // starts, not where the string holding the command does.
+    let (file_type, source_to_analyze, offset) = match inline_code {
+        Some((lang, start, code)) => (lang, code, offset.saturating_add(start as u64)),
         None => {
             let ft = detect_language_value(value, string_type, is_encoded, host_file_type)
                 .or_else(|| {
@@ -949,31 +886,28 @@ fn analyze_embedded_haystack(
             if is_top_level_self_detection(is_encoded, offset, &ft, host_file_type) {
                 anyhow::bail!("Top-level source self-detected as embedded code");
             }
-            (ft, value)
+            (ft, value, offset)
         }
     };
     let detect_time = t_detect.elapsed();
 
-    // Create virtual path
-    let virtual_path = if is_encoded {
-        encode_decoded_path(parent_path, encoding_chain, offset as usize)
+    // A decoded leaf is named for its decoding, quoted code for its language.
+    let kind = if is_encoded {
+        encoding_chain.join("+")
     } else {
-        format!("{}##plain@{:#x}", parent_path, offset)
+        file_type.label().to_owned()
     };
+    let virtual_path = leaf_path(parent_path, &kind, offset);
 
     // Create analyzer for detected language; disable embedded detection to prevent recursion.
-    let mut analyzer = UnifiedSourceAnalyzer::for_file_type(&file_type)
+    let analyzer = UnifiedSourceAnalyzer::for_file_type(&file_type)
         .context("Failed to create analyzer for language")?
         .with_engine(engine.clone())
         .without_embedded_detection()
-        .with_fragment_host(host_file_type.copied());
-    if is_encoded {
-        analyzer = analyzer.with_encoded_context(encoding_chain.to_vec());
-    } else if inline_code.is_none() {
-        // A recognized interpreter command supplies an execution context;
-        // heuristic origin is reserved for otherwise unbound quoted source.
-        analyzer = analyzer.with_heuristic_quoted_context();
-    }
+        .with_parent(
+            host_file_type.copied().unwrap_or(FileType::Unknown),
+            is_encoded.then(|| encoding_chain.to_vec()),
+        );
 
     // Analyze in-memory.
     //
@@ -1007,17 +941,12 @@ fn analyze_embedded_haystack(
         );
     }
 
+    let mut report = report;
     if is_encoded {
-        // Encoded code - create a separate layer
-        let (mut file_entry, _, _) = report.into_file_analysis(0, engine);
-        file_entry.path = virtual_path.clone();
-        file_entry.depth = (current_depth + 1) as u32;
-        file_entry.encoding = Some(encoding_chain.to_vec());
-
         // Prefix evidence locations. The decoded layer renders against its own
         // buffer, so offsets stay local (shift 0); preserve them out of
         // `location` before that string is overwritten by the label.
-        for finding in &mut file_entry.findings {
+        for finding in &mut report.findings {
             for evidence in &mut finding.evidence {
                 evidence.reanchor_offset(0);
                 evidence.location = Some(format!(
@@ -1027,55 +956,23 @@ fn analyze_embedded_haystack(
                 ));
             }
         }
-
-        file_entry.compute_summary();
-        Ok(EmbeddedAnalysisResult::EncodedLayer(Box::new(file_entry)))
-    } else {
-        // Plain embedded code - return findings for parent
-        let mut findings = report.findings;
-        // These facts describe the snippet, not its carrier. Promoting an
-        // unlocated metric such as its line count to the host lets a later
-        // file-scoped composite combine it with unrelated host evidence.
-        // Completed snippet composites and located behavior findings remain
-        // available to the host.
-        findings.retain(|finding| {
-            finding.id != HEURISTIC_QUOTED_ORIGIN_ID
-                && !(finding.trait_refs.is_empty()
-                    && !finding.evidence.is_empty()
-                    && finding.evidence.iter().all(|e| e.method == "metrics"))
-        });
-        findings.push(generate_embedded_language_trait(&file_type, offset, value));
-
-        // Rewrite evidence to be parent-relative so the parent's
-        // proximity checks (`near_bytes`/`near_lines`) measure real
-        // distance between findings that came from different
-        // extracted snippets — e.g. curl in one Dockerfile RUN block
-        // and chmod in the next.
-        for finding in &mut findings {
-            for evidence in &mut finding.evidence {
-                // Lift the snippet-local offset into `offsets`, shifted into the
-                // parent's byte space, before the location is relabeled — a
-                // content match that recorded its offset only in `location`
-                // would otherwise be stranded once that string is overwritten.
-                evidence.reanchor_offset(offset);
-                evidence.location = Some(format!(
-                    "embedded@{:#x}:{}",
-                    offset,
-                    evidence.location.as_deref().unwrap_or("unknown")
-                ));
-            }
-        }
-
-        Ok(EmbeddedAnalysisResult::PlainEmbedded(findings))
     }
+    // Quoted code is a leaf of its own, as a carved binary is: its findings
+    // keep their snippet-local locations, and `scope: file` joins them to the
+    // host's (`capabilities::mapper::embedded_scope`).
+    let (leaf, _) = report.into_leaf(
+        engine,
+        virtual_path,
+        (current_depth + 1) as u32,
+        source_to_analyze.as_bytes(),
+    );
+    Ok(leaf)
 }
 
 // ── Base64 binary payload detection ──────────────────────────────────────────
 
 /// Process all strings from a file, analyzing detected code
-/// Returns (encoded_layers, plain_findings):
-/// - encoded_layers: FileAnalysis entries for encoded code (true layers)
-/// - plain_findings: Findings for plain embedded code (added to parent)
+/// Returns a leaf (FileAnalysis) for each encoded or quoted piece of code.
 pub(crate) fn process_all_strings(
     parent_path: &str,
     strings: &[StringInfo],
@@ -1083,7 +980,7 @@ pub(crate) fn process_all_strings(
     current_depth: usize,
     host_file_type: Option<&FileType>,
     cancelled: Option<&AtomicBool>,
-) -> (Vec<FileAnalysis>, Vec<Finding>) {
+) -> Vec<FileAnalysis> {
     process_all_strings_with_host(
         parent_path,
         strings,
@@ -1194,7 +1091,7 @@ pub(crate) fn process_all_strings_with_host(
     cancelled: Option<&AtomicBool>,
     skip_powershell_encoded_command: bool,
     host_plain: Option<&str>,
-) -> (Vec<FileAnalysis>, Vec<Finding>) {
+) -> Vec<FileAnalysis> {
     // A JSON source map is data: its keys and sourcesContent never execute.
     // The host type comes from content sniffing, so a script that merely
     // contains these key names is still analyzed.
@@ -1203,7 +1100,7 @@ pub(crate) fn process_all_strings_with_host(
             "embedded_code_detector: Skipping source map payload strings for {}",
             parent_path
         );
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
 
     // Documentation embeds examples; YARA strings are matching predicates.
@@ -1222,12 +1119,14 @@ pub(crate) fn process_all_strings_with_host(
             host,
             parent_path
         );
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
 
-    let mut encoded_layers = Vec::new();
-    let mut plain_findings = Vec::new();
+    let mut layers = Vec::new();
     let mut seen_binary_payloads: FxHashSet<(String, String, String)> = FxHashSet::default();
+    // Each leaf path names one file: where its layer sits in `layers`, and
+    // the length of the string it was analyzed from.
+    let mut leaf_at_path: FxHashMap<String, (usize, usize)> = FxHashMap::default();
     let mut total_analyzed = 0;
     let mut total_bytes = 0;
     let mut detected_count = 0;
@@ -1343,13 +1242,19 @@ pub(crate) fn process_all_strings_with_host(
 
         // Check for PowerShell -EncodedCommand blobs first
         if !skip_powershell_encoded_command
-            && let Some(ps_layer) =
-                detect_powershell_encoded_command(parent_path, value, offset, engine, current_depth)
+            && let Some(ps_layer) = detect_powershell_encoded_command(
+                parent_path,
+                host_file_type.copied().unwrap_or(FileType::Unknown),
+                value,
+                offset,
+                engine,
+                current_depth,
+            )
         {
             detected_count += 1;
             total_bytes += value.len();
             total_analyzed += 1;
-            encoded_layers.push(ps_layer);
+            layers.push(ps_layer);
             continue;
         }
 
@@ -1398,7 +1303,7 @@ pub(crate) fn process_all_strings_with_host(
             detected_count += 1;
             total_bytes += value.len();
             total_analyzed += 1;
-            encoded_layers.extend(bin_entries);
+            layers.extend(bin_entries);
             continue;
         }
 
@@ -1412,17 +1317,28 @@ pub(crate) fn process_all_strings_with_host(
             current_depth,
             host_file_type,
         ) {
-            Ok(EmbeddedAnalysisResult::EncodedLayer(file_analysis)) => {
+            Ok(leaf) => {
+                // A path names one file, but one string literal arrives twice
+                // at its offset: as spelled, escapes and all, and as the value
+                // the program holds. Decoding escapes only shortens a string,
+                // so the shorter is the value, and it takes the path.
+                match leaf_at_path.get_mut(&leaf.path) {
+                    Some((at, kept_len)) => {
+                        if value.len() < *kept_len {
+                            tracing::trace!(path = %leaf.path, "unescaped literal replaces its spelling");
+                            layers[*at] = leaf;
+                            *kept_len = value.len();
+                        }
+                        continue;
+                    }
+                    None => {
+                        leaf_at_path.insert(leaf.path.clone(), (layers.len(), value.len()));
+                    }
+                }
                 detected_count += 1;
                 total_bytes += value.len();
                 total_analyzed += 1;
-                encoded_layers.push(*file_analysis);
-            }
-            Ok(EmbeddedAnalysisResult::PlainEmbedded(findings)) => {
-                detected_count += 1;
-                total_bytes += value.len();
-                total_analyzed += 1;
-                plain_findings.extend(findings);
+                layers.push(leaf);
             }
             Err(error) => {
                 // Most strings are simply not code; the reason is diagnostic.
@@ -1440,7 +1356,7 @@ pub(crate) fn process_all_strings_with_host(
         total_analyzed
     );
 
-    (encoded_layers, plain_findings)
+    layers
 }
 
 #[cfg(test)]

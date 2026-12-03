@@ -16,6 +16,11 @@ use super::*;
 /// `text` matcher in an allowlisted `text:` directory passes; the same directory
 /// does **not** license a broad `value`/`symbol`/etc. matcher.
 pub(crate) const BROAD_FILETYPE_ALLOWLIST: &[&str] = &[
+    // `parent.type` is a fact every anonymous leaf carries, so a parent-type
+    // atom applies to any script language the engine finds quoted in a file.
+    // `for: [scripts]` keeps carved binaries out: a PE inside a PDF is a
+    // payload, not an example.
+    "value:metadata/file/parent/",
     // Shared XOR AST productions are portable across the explicitly scoped
     // grammars. Lua exponentiation and other grammars are excluded; Swift has
     // its own production. One canonical predicate avoids per-language copies.

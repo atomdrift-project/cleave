@@ -5,9 +5,9 @@
 use super::*;
 
 /// Paths of files that are archive containers — i.e. some other file is an
-/// archive member of theirs (`<container>!!<member>`). Synthetic embedded-binary
-/// extractions (`…!!embedded:…`) are sub-views of a member, not members, so they
-/// don't make their carrier a container.
+/// archive member of theirs (`<container>!!<member>`). A carve the carrier
+/// names (`…!!embedded:pe:payload.dll@…`) is a sub-view of a member, not a
+/// member, so it doesn't make its carrier a container.
 pub(super) fn archive_container_paths<'a>(files: &[&'a FileAnalysis]) -> HashSet<&'a str> {
     use crate::types::file_analysis::ARCHIVE_DELIMITER;
     let mut paths = HashSet::new();

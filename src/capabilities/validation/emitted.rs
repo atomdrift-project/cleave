@@ -10,14 +10,12 @@
 //! the shared pieces (signer normalization, category and name sets) are the
 //! emitters' own functions and constants, so the two cannot drift apart.
 
-use crate::analyzers::embedded_code_detector::EMBEDDED_LANG_NAMES;
 use crate::analyzers::signature::{INVALID_REASONS, KINDS, STATES, normalize_name};
 
 /// Fixed structural ids emitted by the analyzers.
 const EXACT_IDS: &[&str] = &[
     crate::analyzers::sfx_detector::UNEXPECTED_LOADER_REVISION_ID,
     crate::analyzers::sfx_detector::LOADER_CHECKSUM_MISMATCH_ID,
-    crate::analyzers::embedded_code_detector::HEURISTIC_QUOTED_ORIGIN_ID,
     crate::analyzers::ci_secret_file_flow::FACT_ID,
     crate::analyzers::ci_secret_file_flow::COLLECTOR_FACT_ID,
 ];
@@ -51,15 +49,11 @@ pub(crate) fn check_emitted_ref(id: &str) -> Option<Result<(), String>> {
         {
             Some(Ok(()))
         }
-        ("metadata/signature" | "metadata/lang/embedded", None) => Some(Ok(())),
-        ("metadata/lang/embedded", Some(lang)) => Some(if EMBEDDED_LANG_NAMES.contains(&lang) {
-            Ok(())
-        } else {
-            Err(format!(
-                "embedded languages are {}",
-                EMBEDDED_LANG_NAMES.join(", ")
-            ))
-        }),
+        ("metadata/signature", None) => Some(Ok(())),
+        ("metadata/lang/embedded", _)
+        | ("metadata/lang/source/origin", Some("heuristic-quoted-source")) => {
+            Some(Err(RETIRED_QUOTED.to_string()))
+        }
         _ => {
             if path.starts_with("metadata/signed/") {
                 return Some(Err(RETIRED_SIGNED.to_string()));
@@ -74,6 +68,9 @@ pub(crate) fn check_emitted_ref(id: &str) -> Option<Result<(), String>> {
 
 /// Why a `metadata/signed/` reference fails: the namespace said "signed"
 /// whether or not the signature verified.
+const RETIRED_QUOTED: &str = "quoted-source markers are retired: an anonymous leaf \
+     carries its parent's file type in `parent.type`; match it, or a group of it";
+
 const RETIRED_SIGNED: &str = "metadata/signed/ is retired: signer findings live under \
      metadata/signature/<verified|self-signed|unverified|invalid/<reason>>/<kind>::<name>";
 
@@ -138,7 +135,6 @@ mod tests {
             "metadata/signature/verified/",
             "metadata/signature/unverified/signer/",
             "metadata/signature/invalid/tampered/",
-            "metadata/lang/embedded::shell",
         ] {
             assert_eq!(check_emitted_ref(id), Some(Ok(())), "{id}");
         }
@@ -152,7 +148,10 @@ mod tests {
             "metadata/signature/self-signed/developer::abcde12345",
             "metadata/signature/verified/platform::adobe",
             "metadata/signature/verified/signer::Microsoft Corporation",
-            "metadata/lang/embedded::ruby",
+            // Quoting markers are retired for `parent.type`.
+            "metadata/lang/embedded::shell",
+            "metadata/lang/embedded",
+            "metadata/lang/source/origin::heuristic-quoted-source",
         ] {
             assert!(matches!(check_emitted_ref(id), Some(Err(_))), "{id}");
         }
@@ -228,7 +227,6 @@ mod tests {
             "metadata/signature/invalid/tampered/",
             "metadata/signature/unverified/signer/",
             "metadata/signature/verified/platform",
-            "metadata/lang/embedded",
         ] {
             assert_eq!(check_emitted_ref(dir), Some(Ok(())), "{dir}");
         }
@@ -293,20 +291,6 @@ mod tests {
             "metadata/permission/activation::content-script-run-at-start",
         ] {
             assert_eq!(check_emitted_ref(id), None, "{id}");
-        }
-    }
-
-    #[test]
-    fn name_sets_cover_their_emitters() {
-        use crate::analyzers::{FileType, embedded_code_detector::lang_name};
-        for ft in [
-            FileType::Python,
-            FileType::JavaScript,
-            FileType::Shell,
-            FileType::Php,
-            FileType::Elf,
-        ] {
-            assert!(EMBEDDED_LANG_NAMES.contains(&lang_name(&ft)));
         }
     }
 }

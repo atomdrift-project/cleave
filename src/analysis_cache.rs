@@ -1476,24 +1476,6 @@ const INCOMPLETE_GAPS: [crate::types::AnalysisGap; 6] = [
     crate::types::AnalysisGap::ToolMissing,
 ];
 
-/// Record on `into` every cache-refusing gap `from` or its files carry.
-///
-/// For a report folded into a parent without its file list (a decoded
-/// payload whose findings are merged into the file it was decoded from): the
-/// parent is as incomplete as the child, and without this it was cached
-/// under its own content key while the child's shortfall was dropped.
-pub(crate) fn carry_incomplete_gaps(from: &AnalysisReport, into: &crate::types::AnalysisGaps) {
-    let sources =
-        std::iter::once(&from.analysis_gaps).chain(from.files.iter().map(|f| &f.analysis_gaps));
-    for gaps in sources {
-        for gap in INCOMPLETE_GAPS {
-            if gaps.contains(gap) {
-                into.record(gap);
-            }
-        }
-    }
-}
-
 /// Store a toplevel analysis report in the cache.
 ///
 /// Silently does nothing if caching is unavailable or any error occurs.
@@ -1623,7 +1605,11 @@ pub(crate) fn file_analysis_cache_lookup(
 }
 
 fn archive_file_type(file_type: &str) -> bool {
-    filefacts::FileType::from_label(file_type).is_some_and(|kind| kind.is_archive())
+    // A leaf's key carries its lineage after `<` (`Lineage::cache_key`).
+    let label = file_type
+        .split_once('<')
+        .map_or(file_type, |(label, _)| label);
+    filefacts::FileType::from_label(label).is_some_and(|kind| kind.is_archive())
 }
 
 /// Whether projecting this report to one FileAnalysis preserves its tree.

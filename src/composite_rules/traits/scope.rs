@@ -210,6 +210,14 @@ pub(crate) fn nest_host(key: &str) -> &str {
 /// buckets to its own `row:col` key while sibling evidence buckets to
 /// the empty key.
 ///
+/// Location of evidence lifted from an anonymous embedded leaf into its
+/// host's container pass (`anon:##elf@0xb0a0`, `anon:##base64@0x200`;
+/// see `capabilities::mapper::embedded_scope`). The leaf is part of the host
+/// file, so the file key collapses it; it is an analyzed unit of its own, so
+/// the leaf key keeps it. A prefix of its own, because a location that is
+/// only a leaf's name reads as a position in the parent.
+pub(crate) const ANONYMOUS_LEAF_PREFIX: &str = "anon:";
+
 /// For archive entry locations like `archive:foo.zip!bar.so`, no
 /// decode suffix is present and the input is returned unchanged.
 pub(super) fn strip_decode_suffix(location: &str) -> &str {
@@ -224,6 +232,9 @@ pub(super) fn strip_decode_suffix(location: &str) -> &str {
         // boundary. Collapse to the input-wide key so file-scoped
         // composites pool kv evidence with non-kv evidence in the
         // same file.
+        ""
+    } else if location.starts_with(ANONYMOUS_LEAF_PREFIX) {
+        // An anonymous embedded leaf is part of its host file.
         ""
     } else if location.starts_with("embedded@") || location.starts_with("embedded:") {
         // Embedded-code findings (e.g. shell extracted from a

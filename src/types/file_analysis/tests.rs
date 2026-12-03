@@ -240,21 +240,20 @@ fn test_encode_archive_path_nested() {
 }
 
 #[test]
-fn test_encode_decoded_path() {
-    assert_eq!(
-        encode_decoded_path("file.py", &["base64".to_string(), "gzip".to_string()], 1234),
-        "file.py##base64+gzip@1234"
-    );
-}
-
-#[test]
-fn test_encode_upx_path() {
-    assert_eq!(encode_upx_path("sample.elf"), "sample.elf!!upx@0");
-}
-
-#[test]
-fn test_encode_upx_path_with_directory() {
-    assert_eq!(encode_upx_path("/tmp/sample.elf"), "/tmp/sample.elf!!upx@0");
+fn leaf_path_and_leaf_step_are_inverses() {
+    let path = leaf_path("file.py", "base64+gzip", 1234);
+    assert_eq!(path, "file.py##base64+gzip@0x4d2");
+    let (_, step) = path.rsplit_once(ENCODING_DELIMITER).unwrap();
+    assert_eq!(leaf_step(step), Some(("base64+gzip", 1234)));
+    for bad in [
+        "base64@1234",
+        "base64@0x",
+        "base64@0x+5",
+        "base64",
+        "elf@0xzz",
+    ] {
+        assert_eq!(leaf_step(bad), None, "{bad}");
+    }
 }
 
 #[test]

@@ -306,14 +306,26 @@ pub struct AnalysisReport {
     /// cache by an entry point that never built an engine.
     #[serde(skip)]
     pub(crate) engine: Option<crate::Engine>,
-    /// For a fragment carved out of a host file (a `##plain@` snippet or a
-    /// decoded `##<encoding>@` layer), the host's rule file type. A fragment
-    /// has no name of its own, so `type: path` reads its host's; the trait's
-    /// `for:` must then admit the host as well as the fragment, or a shell
-    /// snippet inside an ELF lets a `for: [shell]` path rule match the ELF's
-    /// location. Transient: never serialized.
+    /// For an anonymous leaf of another file (`##shell@0x40`, `##elf@0xb0a0`,
+    /// `##base64@0x200`), the parent's rule file type. Rules read it as the
+    /// value `parent.type`. A leaf has no name of its own, so `type: path`
+    /// reads its parent's; the trait's `for:` must then admit the parent as
+    /// well as the leaf, or a shell snippet inside an ELF lets a
+    /// `for: [shell]` path rule match the ELF's location. Transient: never
+    /// serialized.
     #[serde(skip)]
-    pub(crate) fragment_host_type: Option<crate::composite_rules::FileType>,
+    pub(crate) parent_type: Option<crate::composite_rules::FileType>,
+    /// For a leaf decoded out of its parent, the chain it was decoded
+    /// through (`["base64", "zlib"]`): rules read it as `file.encoding`
+    /// (`base64+zlib`), and its file entry keeps it. Transient: never
+    /// serialized.
+    #[serde(skip)]
+    pub(crate) encoding: Option<Vec<String>>,
+    /// Whether this file is a named member of its parent (see
+    /// [`crate::analyzers::Lineage::member`]), which its rules read as
+    /// `file.member`. Transient: never serialized.
+    #[serde(skip)]
+    pub(crate) member: bool,
     /// Filefacts's flat metric map (`{ "lnk.arguments_max_whitespace_run":
     /// 100.0, "pdf.action_count": 4.0, … }`) attached verbatim so
     /// trait-rule resolution for `type: metrics, field: …` reads
@@ -471,7 +483,9 @@ impl AnalysisReport {
             cache_hit: false,
             cached_member_kv: None,
             engine: None,
-            fragment_host_type: None,
+            parent_type: None,
+            encoding: None,
+            member: false,
             filefacts_metrics: None,
             filefacts_metric_spans: None,
             archive_contents: Vec::new(),
@@ -727,7 +741,9 @@ impl AnalysisReport {
             cache_hit: _,
             cached_member_kv: _,
             engine: _,
-            fragment_host_type: _,
+            parent_type: _,
+            encoding: _,
+            member: _,
             filefacts_metric_spans: _,
             archive_contents: _,
             scanned_path: _,
@@ -785,6 +801,26 @@ impl AnalysisReport {
         file
     }
 
+    /// This report as the leaf `path` at `depth` of another file, with the
+    /// files it holds. A leaf is the bytes it was had as, so its sha256 and
+    /// size are those of `bytes`, whatever text its analyzer read them as.
+    #[must_use]
+    pub(crate) fn into_leaf(
+        self,
+        engine: &crate::Engine,
+        path: String,
+        depth: u32,
+        bytes: &[u8],
+    ) -> (FileAnalysis, Vec<FileAnalysis>) {
+        let (mut leaf, nested, _) = self.into_file_analysis(0, engine);
+        leaf.path = path;
+        leaf.depth = depth;
+        leaf.sha256 = crate::leaves::digest(bytes);
+        leaf.size = bytes.len() as u64;
+        leaf.compute_summary();
+        (leaf, nested)
+    }
+
     /// Consuming version of `to_file_analysis` that moves data instead of cloning.
     ///
     /// Returns `(file_analysis, nested_files, archive_contents)` — the nested files
@@ -817,7 +853,9 @@ impl AnalysisReport {
             values_tree,
             cached_member_kv,
             engine: _,
-            fragment_host_type: _,
+            parent_type: _,
+            encoding,
+            member: _,
             files: nested_files,
             archive_contents,
             // Report-level only: not part of a per-file entry.
@@ -869,6 +907,7 @@ impl AnalysisReport {
         } else if let Some(tree) = values_tree.as_deref() {
             retain_cargo_context_values(&file.path, tree, &mut file.kv);
         }
+        file.encoding = encoding;
         drop_unread_folded_fields(&mut file, engine);
         // Nested files only: dependency discovery reads more of a top-level
         // file's symbols than `retain_folded_symbols` keeps whole, and a

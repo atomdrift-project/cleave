@@ -220,7 +220,7 @@ fn guard_ignores_archive_member_paths() {
     let mut report = report_at(clean, "pkg.zip");
     report.finalize();
     let mut member = report.files[0].clone();
-    member.path = format!("{clean}!!go/src/testdata/x.go##base64@3");
+    member.path = format!("{clean}!!go/src/testdata/x.go##base64@0x3");
     member
         .kv
         .insert("file.basename".into(), serde_json::json!("testdata"));
@@ -234,7 +234,7 @@ fn relabel_rewrites_only_the_staged_root() {
     let mut report = report_at(neutral, "a.js");
     report.finalize();
     let mut member = report.files[0].clone();
-    member.path = format!("{neutral}##base64@4");
+    member.path = format!("{neutral}##base64@0x4");
     report.files.push(member);
     let mut sibling = report.files[0].clone();
     sibling.path = "/t/h/a.jsx".into();
@@ -242,6 +242,6 @@ fn relabel_rewrites_only_the_staged_root() {
 
     relabel_paths(&mut report, neutral, "/fix/a.js");
     assert_eq!(report.files[0].path, "/fix/a.js");
-    assert_eq!(report.files[1].path, "/fix/a.js##base64@4");
+    assert_eq!(report.files[1].path, "/fix/a.js##base64@0x4");
     assert_eq!(report.files[2].path, "/t/h/a.jsx");
 }

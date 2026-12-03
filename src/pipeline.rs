@@ -62,6 +62,7 @@ pub(super) fn analyze_file_with_engine<P: AsRef<Path>>(
             preloaded,
             precomputed_sha256,
             0,
+            None,
         )
     }));
 
@@ -271,8 +272,8 @@ mod decoded_child_path_tests;
 mod nesting_limit_tests;
 
 /// Process encoded payloads discovered during string extraction: emit the
-/// `metadata/encoded-payload/*` finding for each and recursively analyze the
-/// decoded bytes (depth-limited), merging the decoded traits/findings back.
+/// `metadata/encoded-payload/*` finding for each and analyze the decoded
+/// bytes (depth-limited) as a leaf of this file.
 ///
 /// Factored out of `analyze_file_with_resources_at_depth` so the archive
 /// member path can run the SAME payload analysis — previously only top-level
@@ -491,75 +492,45 @@ pub(crate) fn process_encoded_payloads(
                 None
             }
         };
+        // A decoded payload is a leaf of this file: its rules know the file's
+        // type and the chain it was decoded through, and its findings stay
+        // its own, as an archive member's do.
+        let lineage = analyzers::Lineage::new(file_type, Some(payload.encoding_chain.clone()));
         if let Some(temp_file) = temp_file
-            && let Ok(mut payload_report) = analyze_file_with_resources_at_depth(
+            && let Ok(payload_report) = analyze_file_with_resources_at_depth(
                 temp_file.path(),
                 options,
                 engine,
                 None,
                 None,
                 analysis_depth + 1,
+                Some(&lineage),
             )
         {
-            // MIME attachments and recovered media executables are real
-            // child files. Keep their attribution rather than claiming the
-            // enclosing mail or image directly implements PE behavior.
-            if is_child_file(&payload.encoding_chain) {
-                let virtual_path = types::encode_decoded_path(
-                    &path.display().to_string(),
-                    &payload.encoding_chain,
-                    payload.original_offset,
-                );
-                payload_report.target.path = virtual_path.clone();
-                let (mut entry, mut children, _) = payload_report.into_file_analysis(0, engine);
-                entry.path = virtual_path.clone();
-                entry.depth = 1;
-                entry.encoding = Some(payload.encoding_chain.clone());
-                let member = decoded_member_root(&virtual_path, payload.detected_type);
-                let rebase = |p: &str| {
-                    rebase_decoded_child_path(p, temp_file.path(), &virtual_path, &member)
-                };
-                for child in &mut children {
-                    child.path = rebase(&child.path);
-                    child.depth += 1;
-                    for finding in &mut child.findings {
-                        if let Some(source) = &mut finding.source_file {
-                            *source = rebase(source);
-                        }
-                    }
-                }
-                for finding in &mut entry.findings {
-                    if let Some(source) = &mut finding.source_file {
-                        *source = rebase(source);
-                    }
-                }
-                report.files.push(entry);
-                report.files.extend(children);
-                continue;
+            let virtual_path = types::leaf_path(
+                &path.display().to_string(),
+                &payload.encoding_chain.join("+"),
+                payload.original_offset as u64,
+            );
+            let (mut entry, mut children) =
+                payload_report.into_leaf(engine, virtual_path.clone(), 1, &payload.data);
+            let member = decoded_member_root(&virtual_path, payload.detected_type);
+            let rebase =
+                |p: &str| rebase_decoded_child_path(p, temp_file.path(), &virtual_path, &member);
+            for child in &mut children {
+                child.path = rebase(&child.path);
+                child.depth += 1;
             }
-            // Merging drops the payload's file list, so carry over what
-            // keeps it out of the caches; see `carry_incomplete_gaps`.
-            analysis_cache::carry_incomplete_gaps(&payload_report, &report.analysis_gaps);
-            // Merge traits from payload analysis
-            for mut trait_item in payload_report.traits {
-                // Prefix trait offset with encoding chain
-                if let Some(ref offset) = trait_item.offset {
-                    trait_item.offset =
-                        Some(format!("{}!{}", payload.encoding_chain.join("+"), offset));
-                } else {
-                    trait_item.offset = Some(format!("{}!", payload.encoding_chain.join("+")));
-                }
-                report.traits.push(trait_item);
-            }
-
-            // Merge findings from payload analysis
-            let existing: std::collections::HashSet<crate::types::Istr> =
-                report.findings.iter().map(|f| f.id.clone()).collect();
-            for finding in payload_report.findings {
-                if !existing.contains(finding.id.as_str()) {
-                    report.findings.push(finding);
+            for finding in std::iter::once(&mut entry)
+                .chain(&mut children)
+                .flat_map(|file| &mut file.findings)
+            {
+                if let Some(source) = &mut finding.source_file {
+                    *source = rebase(source);
                 }
             }
+            report.files.push(entry);
+            report.files.extend(children);
         }
     }
     evaluate_child_composites(report, source, engine);
@@ -667,25 +638,28 @@ pub(crate) fn encoded_payloads(
             file_data,
         ));
     }
+    if file_type.is_source_code() {
+        payloads.extend(extractors::powershell_literal_payload(file_data));
+    }
+    if file_type == FileType::PowerShell {
+        payloads.extend(extractors::powershell_payloads(file_data));
+    }
+    if matches!(file_type, FileType::JavaScript | FileType::TypeScript) {
+        payloads.extend(
+            unpack::aes_payload::extract_aes_payloads(file_data)
+                .into_iter()
+                .map(|aes| types::ExtractedPayload {
+                    detected_type: aes
+                        .detected_type
+                        .map_or(FileType::Unknown, extractors::language_file_type),
+                    data: aes.data,
+                    encoding_chain: aes.encoding_chain,
+                    preview: aes.preview,
+                    original_offset: aes.original_offset,
+                }),
+        );
+    }
     payloads
-}
-
-/// Whether a decoded payload is a file of its own rather than a decoding of
-/// its host: a MIME attachment, an executable recovered from an image, or a
-/// part of a model file. Its findings stay attributed to it.
-fn is_child_file(chain: &[String]) -> bool {
-    matches!(
-        chain,
-        [only] if matches!(
-            only.as_str(),
-            "mime-base64"
-                | "media-base64-pe"
-                | "media-xor-pe"
-                | "gguf-chat-template"
-                | "gguf-metadata"
-                | "gguf-trailing-data"
-        )
-    )
 }
 
 /// A finished report for these bytes from the analysis caches: the
@@ -730,6 +704,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     preloaded: Option<file_io::FileData>,
     precomputed_sha256: Option<String>,
     analysis_depth: u32,
+    lineage: Option<&analyzers::Lineage>,
 ) -> Result<AnalysisReport> {
     // The rules are taken where they are first needed, not here: an engine
     // whose rules are still loading lets detection and string extraction run
@@ -795,7 +770,9 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     set_phase("cleave:detect");
     tracing::debug!("Detecting file type for: {}", path.display());
     let file_type = analyzers::detect_file_type_from_data(path, file_data);
-    let file_type_key = file_type.label();
+    // A leaf's findings depend on where it sits, so its cache entries do too.
+    let file_type_key = analyzers::Lineage::cache_key(lineage, file_type.label());
+    let file_type_key = file_type_key.as_str();
     tracing::debug!(
         "Detected file type: {:?} for: {}",
         file_type,
@@ -1058,6 +1035,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
         )
         .with_sha256(sha256_hex.clone());
         input.cancellation = options.cancellation.clone();
+        input.lineage = lineage.cloned();
 
         // Hand the source/image analyzer the context we already opened so it
         // reuses the filefacts parse instead of opening its own. Binary arms use
@@ -1096,6 +1074,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
                     options,
                     engine,
                     prefetched_yara,
+                    lineage,
                 },
                 stng_strings,
                 &facts_options,
@@ -1109,6 +1088,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
                 options,
                 engine,
                 prefetched_yara,
+                lineage,
             })),
             FileType::Pe => binary::analyze_pe(binary::BinaryInput {
                 path,
@@ -1118,6 +1098,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
                 options,
                 engine,
                 prefetched_yara,
+                lineage,
             }),
             FileType::OleDoc | FileType::Msi | FileType::Ooxml => {
                 analyzers::office::OfficeAnalyzer::new()

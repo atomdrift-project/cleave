@@ -101,7 +101,11 @@ impl ArchiveAnalyzer {
                 self.max_depth,
             )));
         }
-        let file_type_key = file_type.label();
+        // A member is a leaf of its archive: its findings depend on that, so
+        // its cache entries do too.
+        let file_type_key =
+            crate::analyzers::Lineage::cache_key(self.member_lineage().as_ref(), file_type.label());
+        let file_type_key = file_type_key.as_str();
         // The settings this member is analyzed under: the engine's. They key
         // the cache and the in-process sharing below.
         let member_settings = self.engine.settings().clone();
@@ -744,6 +748,7 @@ impl ArchiveAnalyzer {
                 .at_depth((self.current_depth + 1) as u32)
                 .with_parsed_ctx(&member_ctx);
                 input.cancellation = self.cancelled.clone();
+                input.lineage = self.member_lineage();
 
                 tracing::debug!(
                     relative_path,

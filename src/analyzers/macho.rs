@@ -188,17 +188,18 @@ impl MachOAnalyzer {
                 continue;
             }
             let chain = encoding;
-            let path = crate::types::encode_decoded_path(
+            let path = crate::types::leaf_path(
                 &logical_path.display().to_string(),
-                &chain,
-                report.files.len(),
+                &chain.join("+"),
+                payload.offset as u64,
             );
             let child_input = AnalysisInput::new(
                 Path::new(&path),
                 source.as_bytes(),
                 crate::FileType::AppleScript,
             )
-            .at_depth(1);
+            .at_depth(1)
+            .with_parent(crate::FileType::MachO, Some(chain));
             match crate::analyzers::applescript::AppleScriptAnalyzer::new()
                 .with_engine(self.engine.clone())
                 .analyze_input(&child_input)
@@ -215,11 +216,8 @@ impl MachOAnalyzer {
                         crate::FileType::AppleScript,
                         &doomed,
                     );
-                    let (mut child, nested, _) = child_report.into_file_analysis(0, &self.engine);
-                    child.path = path;
-                    child.depth = 1;
-                    child.encoding = Some(chain);
-                    child.compute_summary();
+                    let (child, nested) =
+                        child_report.into_leaf(&self.engine, path, 1, source.as_bytes());
                     report.files.push(child);
                     report.files.extend(nested);
                 }
@@ -416,17 +414,15 @@ impl MachOAnalyzer {
         // Analyze embedded code in strings
         let _t = std::time::Instant::now();
         let string_count = report.strings.len();
-        let (encoded_layers, plain_findings) =
-            crate::analyzers::embedded_code_detector::process_all_strings(
-                &logical_path.display().to_string(),
-                &report.strings,
-                &self.engine,
-                0,
-                Some(&crate::FileType::MachO),
-                self.cancellation.as_deref(),
-            );
-        report.files.extend(encoded_layers);
-        report.findings.extend(plain_findings);
+        let layers = crate::analyzers::embedded_code_detector::process_all_strings(
+            &logical_path.display().to_string(),
+            &report.strings,
+            &self.engine,
+            0,
+            Some(&crate::FileType::MachO),
+            self.cancellation.as_deref(),
+        );
+        report.files.extend(layers);
         self.analyze_integer_table_scripts(logical_path, data, &mut report);
         for payload in unpack::macho_chacha::recover(data) {
             if self
@@ -441,17 +437,18 @@ impl MachOAnalyzer {
                 "hkdf-sha256".to_string(),
                 format!("chacha20-poly1305:{}", payload.segments),
             ];
-            let path = crate::types::encode_decoded_path(
+            let path = crate::types::leaf_path(
                 &logical_path.display().to_string(),
-                &chain,
-                report.files.len(),
+                &chain.join("+"),
+                payload.offset as u64,
             );
             let child_input = AnalysisInput::new(
                 Path::new(&path),
                 &payload.data,
                 crate::FileType::AppleScript,
             )
-            .at_depth(1);
+            .at_depth(1)
+            .with_parent(crate::FileType::MachO, Some(chain));
             match crate::analyzers::applescript::AppleScriptAnalyzer::new()
                 .with_engine(self.engine.clone())
                 .analyze_input(&child_input)
@@ -468,11 +465,8 @@ impl MachOAnalyzer {
                         crate::FileType::AppleScript,
                         &doomed,
                     );
-                    let (mut child, nested, _) = child_report.into_file_analysis(0, &self.engine);
-                    child.path = path;
-                    child.depth = 1;
-                    child.encoding = Some(chain);
-                    child.compute_summary();
+                    let (child, nested) =
+                        child_report.into_leaf(&self.engine, path, 1, &payload.data);
                     report.files.push(child);
                     report.files.extend(nested);
                 }
@@ -1060,6 +1054,7 @@ impl Analyzer for MachOAnalyzer {
             None,
         );
 
+        input.mark_parent(&mut report);
         // Traits are evaluated against the whole file: a fat binary's strings
         // and offsets are file-relative, and a thin binary is its one image.
         self.engine.evaluate_and_merge_findings_with_precomputed(

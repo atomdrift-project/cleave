@@ -544,17 +544,24 @@ fn visible_width(s: &str) -> usize {
     width
 }
 
-/// Turn cleave's synthetic embedded-binary path segment
-/// (`embedded:<kind>[:<name>]@0x<off>`, built in `analyzers::utils`) into a
-/// human header label such as `Embedded ELF @ 0x324f9 [2508 bytes]` — or, when
-/// the carrier named the payload, `Embedded PE payload.exe @ 0x5010 [2508 bytes]`.
-/// Returns `None` for any segment that isn't an embedded-binary marker.
-fn embedded_label(segment: &str, size: u64) -> Option<String> {
-    let rest = segment.strip_prefix("embedded:")?;
-    let (kind_and_name, off) = rest.rsplit_once('@')?;
-    let (kind, name) = match kind_and_name.split_once(':') {
-        Some((kind, name)) => (kind, Some(name)),
-        None => (kind_and_name, None),
+/// Turn the display path of an embedded slice into a human header label: an
+/// anonymous one (`dropper##elf@0x324f9`, `notes.py##shell@0x40`) reads
+/// `Embedded ELF @ 0x324f9 [2508 bytes]` after the slice's own `file_type`,
+/// and a carve its carrier named (`embedded:pe:payload.exe@0x5010`, built in
+/// `analyzers::utils`) keeps the name: `Embedded PE payload.exe @ 0x5010 [2508
+/// bytes]`. Returns `None` for any path that names no embedded slice.
+fn embedded_label(path: &str, file_type: &str, size: u64) -> Option<String> {
+    let (kind, name, off) = if let Some(rest) = path.strip_prefix("embedded:") {
+        let (kind_and_name, off) = rest.rsplit_once('@')?;
+        match kind_and_name.split_once(':') {
+            Some((kind, name)) => (kind, Some(name), off),
+            None => (kind_and_name, None, off),
+        }
+    } else {
+        let (_, step) = path.rsplit_once(crate::types::file_analysis::ENCODING_DELIMITER)?;
+        let (_, off) = step.rsplit_once('@')?;
+        crate::types::leaf_step(step)?;
+        (file_type, None, off)
     };
     let mut label = format!("Embedded {}", display_file_type(kind));
     if let Some(name) = name {
@@ -625,11 +632,11 @@ fn rich_header(
     let badged = badge.badge.is_some();
     let file_type_display = display_file_type(&file.file_type);
     let display_path = display_path(file);
-    // Embedded binaries carry a synthetic `embedded:<kind>@0x<off>` segment; turn
+    // An embedded slice carries a synthetic `##<kind>@0x<off>` segment; turn
     // it into a self-describing headline so the sub-view reads as a distinct
     // payload of the parent, not a cryptic stray entry.
     let embedded = (file.depth > 0)
-        .then(|| embedded_label(&display_path, file.size))
+        .then(|| embedded_label(&display_path, &file.file_type, file.size))
         .flatten();
     let sha256 = &file.sha256;
     let type_display = if badged {

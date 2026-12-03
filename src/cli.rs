@@ -121,6 +121,11 @@ pub struct Args {
     #[arg(long, value_name = "DIR")]
     pub traits_dir: Option<String>,
 
+    /// Write the bytes of every leaf (a payload decoded or carved out of a
+    /// file) to DIR, each named by its SHA-256
+    #[arg(long, value_name = "DIR", global = true)]
+    pub leaves_dir: Option<std::path::PathBuf>,
+
     /// Rule feed: auto (the best your plan opens), zero-day, supporter, or
     /// oss. A named paid feed asks you to sign in on a terminal when this
     /// computer is not signed in; one your plan does not include stops the
@@ -345,7 +350,7 @@ pub enum Command {
         #[arg(short, long, default_value = "4")]
         min_length: usize,
 
-        /// Filter to a specific layer (e.g., "upx@0" for UPX-unpacked content)
+        /// Filter to a specific layer (e.g., "upx@0x0" for UPX-unpacked content)
         #[arg(short = 'L', long)]
         layer: Option<String>,
     },
@@ -356,7 +361,7 @@ pub enum Command {
         #[arg(required = true)]
         target: String,
 
-        /// Filter to a specific layer (e.g., "upx@0" for UPX-unpacked content)
+        /// Filter to a specific layer (e.g., "upx@0x0" for UPX-unpacked content)
         #[arg(short = 'L', long)]
         layer: Option<String>,
     },
@@ -367,7 +372,7 @@ pub enum Command {
         #[arg(required = true)]
         target: String,
 
-        /// Filter to a specific layer (e.g., "upx@0" for UPX-unpacked content)
+        /// Filter to a specific layer (e.g., "upx@0x0" for UPX-unpacked content)
         #[arg(short = 'L', long)]
         layer: Option<String>,
     },
@@ -378,7 +383,7 @@ pub enum Command {
         #[arg(required = true)]
         target: String,
 
-        /// Filter to a specific layer (e.g., "upx@0" for UPX-unpacked content)
+        /// Filter to a specific layer (e.g., "upx@0x0" for UPX-unpacked content)
         #[arg(short = 'L', long)]
         layer: Option<String>,
     },
@@ -389,7 +394,7 @@ pub enum Command {
         #[arg(required = true)]
         target: String,
 
-        /// Filter to a specific layer (e.g., "upx@0" for UPX-unpacked content)
+        /// Filter to a specific layer (e.g., "upx@0x0" for UPX-unpacked content)
         #[arg(short = 'L', long)]
         layer: Option<String>,
     },
@@ -400,7 +405,7 @@ pub enum Command {
         #[arg(required = true)]
         target: String,
 
-        /// Filter to a specific layer (e.g., "upx@0" for UPX-unpacked content)
+        /// Filter to a specific layer (e.g., "upx@0x0" for UPX-unpacked content)
         #[arg(short = 'L', long)]
         layer: Option<String>,
     },
@@ -411,7 +416,7 @@ pub enum Command {
         #[arg(required = true)]
         target: String,
 
-        /// Filter to a specific layer (e.g., "upx@0" for UPX-unpacked content)
+        /// Filter to a specific layer (e.g., "upx@0x0" for UPX-unpacked content)
         #[arg(short = 'L', long)]
         layer: Option<String>,
     },

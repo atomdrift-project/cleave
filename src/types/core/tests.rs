@@ -292,7 +292,7 @@ fn finalize_rebases_decoded_archive_children_and_links_their_parent() {
     member.depth = 1;
     let mut decoded = FileAnalysis::new(
         1,
-        "PayloadsAllTheThings-4.2/.github/hopla_config.json##base64@12728".to_string(),
+        "PayloadsAllTheThings-4.2/.github/hopla_config.json##base64@0x31b8".to_string(),
         "php".to_string(),
         "decoded-sha".to_string(),
         50,
@@ -308,7 +308,7 @@ fn finalize_rebases_decoded_archive_children_and_links_their_parent() {
     );
     assert_eq!(
         report.files[2].path,
-        "/samples/reference.tar.gz!!PayloadsAllTheThings-4.2/.github/hopla_config.json##base64@12728"
+        "/samples/reference.tar.gz!!PayloadsAllTheThings-4.2/.github/hopla_config.json##base64@0x31b8"
     );
     assert_eq!(report.files[2].parent_id, Some(1));
 }
@@ -324,7 +324,7 @@ fn finalize_links_embedded_file_in_decoded_root() {
     });
     let mut decoded = FileAnalysis::new(
         0,
-        "/samples/carrier.gif##base64@42".into(),
+        "/samples/carrier.gif##base64@0x2a".into(),
         "pe".into(),
         "pe-sha".into(),
         50,
@@ -332,7 +332,7 @@ fn finalize_links_embedded_file_in_decoded_root() {
     decoded.depth = 1;
     let mut embedded = FileAnalysis::new(
         1,
-        "/samples/carrier.gif##base64@42!!embedded:pe:payload.dll@7".into(),
+        "/samples/carrier.gif##base64@0x2a!!embedded:pe:payload.dll@7".into(),
         "pe".into(),
         "dll-sha".into(),
         20,
@@ -342,15 +342,15 @@ fn finalize_links_embedded_file_in_decoded_root() {
     report.finalize();
     assert_eq!(
         report.files[2].path,
-        "/samples/carrier.gif##base64@42!!embedded:pe:payload.dll@7"
+        "/samples/carrier.gif##base64@0x2a!!embedded:pe:payload.dll@7"
     );
     assert_eq!(report.files[2].parent_id, Some(1));
 }
 
 /// An embedded image is filed under its host's local root (the ELF, PE and
-/// generic analyzers name it `<host name>!!embedded:<kind>@<off>`); finalize
+/// generic analyzers name it `<host name>##<kind>@<off>`); finalize
 /// replaces that root with the full path instead of nesting the host under
-/// itself (`manager!!manager!!embedded:elf@0x268cc60`, the Kong dropper).
+/// itself (`manager!!manager##elf@0x268cc60`, the Kong dropper).
 #[test]
 fn finalize_replaces_the_local_root_of_an_embedded_member() {
     let mut report = AnalysisReport::new(TargetInfo {
@@ -362,7 +362,7 @@ fn finalize_replaces_the_local_root_of_an_embedded_member() {
     });
     let mut embedded = FileAnalysis::new(
         0,
-        "manager!!embedded:elf@0x268cc60".into(),
+        "manager##elf@0x268cc60".into(),
         "elf".into(),
         "child-sha".into(),
         50,
@@ -370,7 +370,7 @@ fn finalize_replaces_the_local_root_of_an_embedded_member() {
     embedded.depth = 1;
     let mut nested = FileAnalysis::new(
         1,
-        "manager!!embedded:elf@0x268cc60##base64@12".into(),
+        "manager##elf@0x268cc60##base64@0xc".into(),
         "shell".into(),
         "nested-sha".into(),
         10,
@@ -389,14 +389,11 @@ fn finalize_replaces_the_local_root_of_an_embedded_member() {
 
     report.finalize();
 
-    assert_eq!(
-        report.files[1].path,
-        "/samples/kong/manager!!embedded:elf@0x268cc60"
-    );
+    assert_eq!(report.files[1].path, "/samples/kong/manager##elf@0x268cc60");
     assert_eq!(report.files[1].parent_id, Some(0));
     assert_eq!(
         report.files[2].path,
-        "/samples/kong/manager!!embedded:elf@0x268cc60##base64@12"
+        "/samples/kong/manager##elf@0x268cc60##base64@0xc"
     );
     assert_eq!(report.files[2].parent_id, Some(1));
     assert_eq!(
@@ -1208,7 +1205,7 @@ fn test_finalize_inherits_upx_child_findings_into_root() {
     });
     report.findings = vec![test_finding("anti-static/packer/upx", Criticality::Notable)];
     let mut child = test_file(
-        "/bin/sample!!upx@0",
+        "/bin/sample##upx@0x0",
         vec![test_finding("cap/unpacked", Criticality::Suspicious)],
     );
     child.depth = 1;

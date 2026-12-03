@@ -31,7 +31,11 @@ pub(super) fn append(
         }
         // A page script is part of its host, so only the total budget bounds
         // it; an independent body also has its own cap.
-        let layer = matches!(script.origin, filefacts::Origin::Script { .. });
+        let script_at = match script.origin {
+            filefacts::Origin::Script { offset, .. } => Some(offset as u64),
+            _ => None,
+        };
+        let layer = script_at.is_some();
         let body_cap = if layer {
             MAX_TOTAL_BYTES
         } else {
@@ -43,9 +47,9 @@ pub(super) fn append(
                 .record(AnalysisGap::EmbeddedSourceIncomplete);
             continue;
         }
-        let Some(analyzer) = script
+        let Some((file_type, analyzer)) = script
             .file_type
-            .and_then(|ft| UnifiedSourceAnalyzer::for_file_type(&ft))
+            .and_then(|ft| Some((ft, UnifiedSourceAnalyzer::for_file_type(&ft)?)))
         else {
             report
                 .analysis_gaps
@@ -65,17 +69,10 @@ pub(super) fn append(
         } else {
             script.source
         };
-        let path = if layer {
-            // A layer is part of this file: `##` files it as one of this
-            // file's decoded layers, so this file's composites see what it
-            // holds and `scope: file` pools it. The pointer is filefacts' own
-            // constant, not file content.
-            format!(
-                "{}{}{}",
-                report.target.path,
-                crate::types::file_analysis::ENCODING_DELIMITER,
-                script.pointer.trim_start_matches('/').replace('/', "-")
-            )
+        let path = if let Some(offset) = script_at {
+            // A page script is part of its page: an anonymous leaf, so this
+            // file's composites see what it holds and `scope: file` pools it.
+            crate::types::leaf_path(&report.target.path, file_type.label(), offset)
         } else {
             // JSON Pointer identifies the decoded scalar. Escape container/path
             // delimiters from untrusted keys; retain the pointer's slash structure.
@@ -134,16 +131,10 @@ pub(super) fn append(
                 report.findings.push(fact);
             }
         }
-        let (mut file, nested, _) = child.into_file_analysis(0, engine);
         // Embedded detection is deliberately disabled here: one declared body
         // is one independent source scope, not an unbounded recursive container.
+        let (file, nested) = child.into_leaf(engine, path, 1, source.as_bytes());
         debug_assert!(nested.is_empty());
-        file.path = path;
-        file.depth = 1;
-        // Plaintext in another language, like the other `##` views: nothing
-        // was decoded, so it carries no encoding chain.
-        file.encoding = None;
-        file.compute_summary();
         report.files.push(file);
     }
 }
@@ -234,13 +225,17 @@ mod tests {
             .filter(|f| f.depth == 1)
             .map(|f| (f.path.as_str(), f.file_type.as_str(), f.encoding.is_none()))
             .collect();
-        // A `##` layer per script element (the JSON block is data, not one),
-        // so the page's own composites see what each holds.
+        // A `##` leaf per script element (the JSON block is data, not one),
+        // named by where its body starts, so the page's own composites see
+        // what each holds.
+        let at = |body: &str| page.find(body).unwrap();
+        let first = format!("page.html##javascript@{:#x}", at("var ua"));
+        let second = format!("page.html##javascript@{:#x}", at("if (ua"));
         assert_eq!(
             layers,
             vec![
-                ("page.html##html-scripts-0", "javascript", true),
-                ("page.html##html-scripts-2", "javascript", true),
+                (first.as_str(), "javascript", true),
+                (second.as_str(), "javascript", true),
             ]
         );
         assert!(report.analysis_gaps.is_empty());

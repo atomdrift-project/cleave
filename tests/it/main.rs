@@ -35,6 +35,7 @@ mod directory_selector_threshold;
 mod dos_boot_sector_test;
 mod dos_com_overwriter_test;
 mod embedded_code_detection_test;
+mod embedded_file_scope;
 mod embedded_sfx_test;
 mod explicit_scan_order;
 mod facts_cli_json;

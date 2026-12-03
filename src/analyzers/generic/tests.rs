@@ -60,12 +60,16 @@ fn batch_set_expansion_is_analyzed_once_as_a_layer() {
     let layer = layers[0];
     assert_eq!(layer.depth, 1);
     assert_eq!(layer.file_type, "batch");
-    assert!(layer.path.contains("##batch-expansion@0"), "{}", layer.path);
+    assert!(
+        layer.path.contains("##batch-expansion@0x0"),
+        "{}",
+        layer.path
+    );
 }
 
 #[test]
 fn batch_expansion_layer_is_not_identified_from_its_virtual_path() {
-    // The layer is named `<parent>##batch-expansion@0`. Identified from
+    // The layer is named `<parent>##batch-expansion@0x0`. Identified from
     // that name, its batch content "mismatches" the made-up extension.
     let dir = tempfile::tempdir().unwrap();
     let traits = dir.path().join("traits.yaml");
@@ -352,7 +356,7 @@ fn dos_word_xor_com_yields_a_single_bounded_child() {
         report.files[0].encoding.as_deref(),
         Some(["dos-word-xor".to_owned()].as_slice())
     );
-    assert!(report.files[0].path.contains("##dos-word-xor@64"));
+    assert!(report.files[0].path.contains("##dos-word-xor@0x40"));
 }
 
 /// A static library (`ar` archive) holding something other than object

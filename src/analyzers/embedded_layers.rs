@@ -73,18 +73,14 @@ pub(crate) fn attach(
             offset = source.offset,
             "analyzing embedded source"
         );
-        let path = format!("{host}##{}@{}", source.language, source.offset);
+        let path = crate::types::leaf_path(host, source.language, source.offset as u64);
         let text = String::from_utf8_lossy(source.bytes);
         let view = analyzer
             .with_engine(engine.clone())
             .without_embedded_detection()
-            .with_fragment_host(Some(host_type))
+            .with_parent(host_type, None)
             .analyze_source_as_configured(Path::new(&path), &text);
-        let (mut entry, _, _) = view.into_file_analysis(0, engine);
-        entry.path = path;
-        entry.depth = 1;
-        entry.encoding = None;
-        entry.compute_summary();
-        report.files.push(entry);
+        let (leaf, _) = view.into_leaf(engine, path, 1, source.bytes);
+        report.files.push(leaf);
     }
 }

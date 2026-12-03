@@ -19,6 +19,8 @@ pub(super) struct BinaryInput<'a, 'd> {
     pub(super) engine: &'a Engine,
     /// The YARA scan run concurrently with string extraction.
     pub(super) prefetched_yara: Option<Result<yara_engine::YaraScan>>,
+    /// Where the binary sits when it is a leaf of another file.
+    pub(super) lineage: Option<&'a analyzers::Lineage>,
 }
 
 fn set_phase(options: &AnalysisOptions, phase: &str) {
@@ -43,6 +45,7 @@ pub(super) fn analyze_macho<'d>(
         options,
         engine,
         prefetched_yara,
+        lineage,
     } = b;
     set_phase(options, "macho:struct+yara");
     let rules = engine.rules();
@@ -112,6 +115,7 @@ pub(super) fn analyze_macho<'d>(
         engine.yara().map(AsRef::as_ref),
     );
     set_phase(options, "macho:traits");
+    analyzers::Lineage::mark(lineage, &mut report);
     rules.evaluate_and_merge_findings_with_precomputed(
         &mut report,
         file_data,
@@ -136,6 +140,7 @@ pub(super) fn analyze_elf(b: BinaryInput<'_, '_>) -> AnalysisReport {
         options,
         engine,
         prefetched_yara,
+        lineage,
     } = b;
     set_phase(options, "elf:struct+yara");
     tracing::debug!(
@@ -165,6 +170,7 @@ pub(super) fn analyze_elf(b: BinaryInput<'_, '_>) -> AnalysisReport {
         engine.yara().map(AsRef::as_ref),
     );
     set_phase(options, "elf:traits");
+    analyzers::Lineage::mark(lineage, &mut report);
     rules.evaluate_and_merge_findings_with_precomputed(
         &mut report,
         file_data,
@@ -189,6 +195,7 @@ pub(super) fn analyze_pe(b: BinaryInput<'_, '_>) -> Result<AnalysisReport> {
         options,
         engine,
         prefetched_yara,
+        lineage,
     } = b;
     set_phase(options, "pe:struct+yara");
     tracing::debug!(
@@ -223,6 +230,7 @@ pub(super) fn analyze_pe(b: BinaryInput<'_, '_>) -> Result<AnalysisReport> {
         engine.yara().map(AsRef::as_ref),
     );
     set_phase(options, "pe:traits");
+    analyzers::Lineage::mark(lineage, &mut report);
     rules.evaluate_and_merge_findings_with_precomputed(
         &mut report,
         file_data,
@@ -299,6 +307,7 @@ mod tests {
                 options: &options,
                 engine: &engine,
                 prefetched_yara: None,
+                lineage: None,
             };
             let report = analyze_macho(input(Some(&ctx)), ctx.text_rows(), &facts, 0);
             assert_eq!(ctx.parsed.parse_count(), 1, "{name}: one extraction");

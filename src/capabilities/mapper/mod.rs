@@ -1001,13 +1001,16 @@ impl CapabilityMapper {
     }
 
     pub(super) fn doomed_skip_index(&self) -> &doomed_skip::DoomedSkipIndex {
-        self.doomed_skip.get_or_init(|| {
-            doomed_skip::DoomedSkipIndex::build(
-                self.rules.all_traits(),
-                self.rules.all_composites(),
-                &self.trait_id_map,
-            )
-        })
+        if let Some(built) = self.doomed_skip.get() {
+            return built;
+        }
+        // Built before the cell is touched, as in `match_indexes`: it fans out.
+        let built = doomed_skip::DoomedSkipIndex::build(
+            self.rules.all_traits(),
+            self.rules.all_composites(),
+            &self.trait_id_map,
+        );
+        self.doomed_skip.get_or_init(|| built)
     }
 
     /// Composite-rule id → index into `composite_rules`, built once on first
@@ -1564,6 +1567,7 @@ pub(crate) mod change_scope;
 pub(crate) mod rule_shape;
 pub use builder::LoadOptions;
 pub(crate) mod doomed_skip;
+mod embedded_scope;
 pub(crate) mod evaluate_composites;
 pub(crate) mod evaluate_merged;
 pub(crate) mod evaluate_traits;

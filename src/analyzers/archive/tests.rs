@@ -4148,10 +4148,16 @@ fn a_member_analyzed_under_a_rule_subset_is_not_cached() {
         writer.write_all(script.as_bytes()).unwrap();
         writer.finish().unwrap();
     }
+    // A member's entry is keyed by its lineage (`perl<zip!!`), as
+    // `analyze_extracted_member` stores it: under the bare label the lookup
+    // misses whatever was stored, and both assertions would read "not cached".
     let cached = |analyzer: &ArchiveAnalyzer| {
         crate::analysis_cache::file_analysis_cache_lookup(
             &sha,
-            FileType::Perl.label(),
+            &crate::analyzers::Lineage::cache_key(
+                analyzer.member_lineage().as_ref(),
+                FileType::Perl.label(),
+            ),
             analyzer.options_or_default().as_ref(),
             analyzer.engine.settings(),
             "script/run.pl",

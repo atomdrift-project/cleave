@@ -59,7 +59,11 @@ pub(super) fn head_decodes_to_known_magic_text(value: &str) -> bool {
         .take(256)
         .collect();
     // Must be a multiple of 4 for standard base64; truncate.
-    let trimmed = &head_chars[..head_chars.len() - (head_chars.len() % 4)];
+    // Base64 is byte-oriented. A near-base64 candidate may still contain
+    // non-ASCII characters, so truncating a UTF-8 string at a byte count
+    // can split a character and panic before the decoder rejects it.
+    let head_bytes = head_chars.as_bytes();
+    let trimmed = &head_bytes[..head_bytes.len() - (head_bytes.len() % 4)];
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, trimmed)
         .or_else(|_| {
             base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, trimmed)

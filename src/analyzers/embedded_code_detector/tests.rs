@@ -552,6 +552,15 @@ fn test_looks_like_base64_rejects_prose() {
 }
 
 #[test]
+fn base64_magic_precheck_rejects_multibyte_boundary_without_panicking() {
+    // The 256-character prefix is 258 bytes: rounding down to 256 would
+    // bisect the last three-byte character if sliced as a UTF-8 string.
+    let candidate = format!("{}㐊", "A".repeat(255));
+    assert!(looks_like_base64(&candidate));
+    assert!(!head_decodes_to_known_magic_text(&candidate));
+}
+
+#[test]
 fn alternate_permutation_is_admitted_to_literal_analysis() {
     assert!(host_may_contain_script_obfuscation("5145329 charAt"));
     assert!(!host_may_contain_script_obfuscation("5145329"));

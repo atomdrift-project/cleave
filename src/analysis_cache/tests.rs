@@ -515,7 +515,8 @@ fn a_named_file_without_rules_requires_its_original_path() {
         ambient_traits_revision(),
     );
 
-    for path in [first] {
+    {
+        let path = first;
         let found = lookup(sha, "dmg", path);
         assert!(found.is_some(), "found for {path}");
         let found = found.expect("just asserted");
@@ -555,9 +556,8 @@ fn a_named_file_cache_checks_filename_rules_before_reuse() {
     let sha = "7a1c0e0e44444444444444444444444444444444444444444444444444444444";
     let opts = AnalysisOptions::default();
     let settings = settings_of(&opts);
-    let rules = rules_reading(&[
-        "  - type: value\n    path: file.basename\n    exact: invoice.pdf.js\n",
-    ]);
+    let rules =
+        rules_reading(&["  - type: value\n    path: file.basename\n    exact: invoice.pdf.js\n"]);
     let path = "/mail/invoice.pdf.js";
     let mut report = report_with(sha, path, &[path]);
     report_cache_store(
@@ -568,9 +568,8 @@ fn a_named_file_cache_checks_filename_rules_before_reuse() {
         &mut report,
         ambient_traits_revision(),
     );
-    let lookup = |name| {
-        named_file_report_lookup(sha, "javascript", &opts, &settings, name, Some(&rules))
-    };
+    let lookup =
+        |name| named_file_report_lookup(sha, "javascript", &opts, &settings, name, Some(&rules));
     assert!(lookup(path).is_some());
     assert!(lookup("/mail/invoice.js").is_none());
     assert!(lookup("/other/invoice.pdf.js").is_some());

@@ -132,7 +132,7 @@ fn mislabelled_bom_payload(data: &[u8]) -> Option<&[u8]> {
     // UTF-16 code units can coincidentally be entirely ASCII bytes. When such
     // a sequence has no text whitespace, prefer a valid BOM-marked UTF-16
     // interpretation over treating it as a single-byte document.
-    if valid_utf8 && !text.iter().any(|b| b.is_ascii_whitespace()) {
+    if valid_utf8 && !text.iter().any(u8::is_ascii_whitespace) {
         let encoding = if data.starts_with(&[0xff, 0xfe]) {
             UTF_16LE
         } else {

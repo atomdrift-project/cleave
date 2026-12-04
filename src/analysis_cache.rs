@@ -1335,7 +1335,11 @@ pub(crate) fn named_file_report_lookup(
     path: &str,
     rules: Option<&CapabilityMapper>,
 ) -> Option<AnalysisReport> {
-    cached_report_under(stored_report(sha256, file_type, options, settings)?, path, rules)
+    cached_report_under(
+        stored_report(sha256, file_type, options, settings)?,
+        path,
+        rules,
+    )
 }
 
 /// The report stored for these bytes, type and options, as it was stored.

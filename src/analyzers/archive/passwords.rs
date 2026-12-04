@@ -68,7 +68,7 @@ pub(super) fn from_zip(data: &[u8]) -> Vec<String> {
         let Ok(mut entry) = archive.by_index(i) else {
             continue;
         };
-        let Ok(name) = entry.name().map(|name| name.into_owned()) else {
+        let Ok(name) = entry.name().map(std::borrow::Cow::into_owned) else {
             continue;
         };
         if entry.is_dir()

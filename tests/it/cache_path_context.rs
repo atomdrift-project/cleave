@@ -2,8 +2,8 @@
 //!
 //! Members of an archive keep path-dependent verdicts: `pkg/build.rs` and
 //! `pkg/lib.rs` hold the same bytes and are different files of one package.
-//! Files named for analysis are one file kept more than once: the same bytes
-//! are analyzed once, whatever they are called and wherever they lie.
+//! Files named for analysis share an analysis only under paths every rule
+//! reads the same way; without rules to check, only under the same path.
 
 use std::collections::BTreeSet;
 use std::process::Command;
@@ -138,46 +138,61 @@ fn cache_preserves_archive_and_memory_api_context() {
             assert_context(&member.path, member.findings.iter().map(|f| f.id.as_str()));
         }
 
-        // Named files of the same bytes share an analysis only where the
-        // rules read their paths alike, through every way in. A name a rule
-        // reads (`build.rs`) or a directory one excludes (`/tests/`) is
-        // analyzed afresh, so each path keeps its own context.
-        let first = root.join("ordinary/lib.rs");
-        let first = first.to_str().unwrap();
-        let analyzed = cleave::analyze_bytes_owned(SOURCE.to_vec(), first, &options).unwrap();
-        assert!(!analyzed.cache_hit);
-        assert_eq!(analyzed.target.path, first);
-        assert_context(first, analyzed.findings.iter().map(|f| f.id.as_str()));
-        for (index, name) in ["ordinary/build.rs", "tests/lib.rs", "other/build.rs"]
-            .iter()
-            .enumerate()
+        // Without rules to check a new path against, the free functions reuse
+        // a named file's analysis only under the path it was made for: every
+        // other name is analyzed afresh, through every way in.
+        let path_of = |name: &str| root.join(name).to_str().unwrap().to_string();
+        for (index, name) in [
+            "ordinary/lib.rs",
+            "ordinary/build.rs",
+            "tests/lib.rs",
+            "other/build.rs",
+        ]
+        .iter()
+        .enumerate()
         {
-            let path = root.join(name);
-            let path = path.to_str().unwrap();
+            let path = path_of(name);
             let report = match index {
-                0 => {
-                    cleave::analyze_bytes_shared(bytes::Bytes::from_static(SOURCE), path, &options)
+                0 => cleave::analyze_bytes_owned(SOURCE.to_vec(), &path, &options),
+                1 => {
+                    cleave::analyze_bytes_shared(bytes::Bytes::from_static(SOURCE), &path, &options)
                 }
-                1 => cleave::analyze_bytes(SOURCE, path, &options),
-                _ => cleave::analyze_file(path, &options),
+                2 => cleave::analyze_bytes(SOURCE, &path, &options),
+                _ => cleave::analyze_file(&path, &options),
             }
             .unwrap();
             assert!(!report.cache_hit, "{path}");
             assert_eq!(report.target.path, path);
-            assert_context(path, report.findings.iter().map(|f| f.id.as_str()));
+            assert_context(&path, report.findings.iter().map(|f| f.id.as_str()));
+
+            let again = cleave::analyze_bytes(SOURCE, &path, &options).unwrap();
+            assert!(again.cache_hit, "the same bytes at the same path: {path}");
+            assert_eq!(again.target.path, path);
+            assert_context(&path, again.findings.iter().map(|f| f.id.as_str()));
         }
-        let warm = root.join("warm/lib.rs");
-        let _ =
-            cleave::analyze_bytes_owned(SOURCE.to_vec(), warm.to_str().unwrap(), &options).unwrap();
-        let equivalent = root.join("equivalent/lib.rs");
-        let report = cleave::analyze_bytes_shared(
-            bytes::Bytes::from_static(SOURCE),
-            equivalent.to_str().unwrap(),
-            &options,
-        )
-        .unwrap();
-        assert!(report.cache_hit, "the same bytes share an analysis");
-        assert_eq!(report.target.path, equivalent.to_str().unwrap());
+
+        // An engine carries the rules: it reuses an analysis under any path
+        // every rule reads the same way, but not under a name a rule reads
+        // (`build.rs`) or a directory one excludes (`/tests/`).
+        let engine = cleave::Engine::for_options(&options).unwrap();
+        let warm = path_of("warm/lib.rs");
+        let report = engine.analyze_bytes(SOURCE.to_vec(), &warm, &options).unwrap();
+        assert!(!report.cache_hit, "other/build.rs does not answer for lib.rs");
+        assert_context(&warm, report.findings.iter().map(|f| f.id.as_str()));
+        let equivalent = path_of("equivalent/lib.rs");
+        let report = engine
+            .analyze_bytes_shared(bytes::Bytes::from_static(SOURCE), &equivalent, &options)
+            .unwrap();
+        assert!(report.cache_hit, "equivalent paths share an analysis");
+        assert_eq!(report.target.path, equivalent);
+        assert_context(&equivalent, report.findings.iter().map(|f| f.id.as_str()));
+        for name in ["ordinary/build.rs", "tests/lib.rs"] {
+            let path = path_of(name);
+            let report = engine.analyze_file(&path, &options).unwrap();
+            assert!(!report.cache_hit, "{path}");
+            assert_eq!(report.target.path, path);
+            assert_context(&path, report.findings.iter().map(|f| f.id.as_str()));
+        }
         return;
     }
     // Process isolation keeps the environment and global mapper independent

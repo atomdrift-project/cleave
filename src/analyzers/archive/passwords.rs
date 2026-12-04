@@ -101,6 +101,7 @@ pub(super) fn from_zip(data: &[u8]) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

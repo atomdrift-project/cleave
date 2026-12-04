@@ -992,6 +992,7 @@ fn matches_metric_family(field: &str, template: &str) -> bool {
         let Some(close) = tmpl[open..].find('>') else {
             return false;
         };
+        let placeholder = &tmpl[open + 1..open + close];
         tmpl = &tmpl[open + close + 1..];
 
         // The placeholder runs up to whatever literal follows it.
@@ -1004,10 +1005,23 @@ fn matches_metric_family(field: &str, template: &str) -> bool {
                 None => return false,
             }
         };
-        if width == 0 || rest[..width].contains('.') {
+        let value = &rest[..width];
+        if width == 0 || value.contains('.') || !placeholder_admits(placeholder, value) {
             return false;
         }
         rest = &rest[width..];
+    }
+}
+
+/// Whether `value` can fill `<placeholder>`. The extension-mismatch
+/// transition names two file-type groups, so only filefacts' group labels
+/// (`scripts_as_fonts`) fill it; a singular or retired label
+/// (`script_as_font`, `binary_as_data`) names a metric that is never emitted.
+/// Other placeholders are open vocabularies.
+fn placeholder_admits(placeholder: &str, value: &str) -> bool {
+    match placeholder {
+        "content" | "extension" => filefacts::Group::from_label(value).is_some(),
+        _ => true,
     }
 }
 

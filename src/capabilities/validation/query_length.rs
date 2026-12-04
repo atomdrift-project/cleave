@@ -21,7 +21,7 @@ pub(crate) const MAX_QUERY_CHARS: usize = 2000;
 ///
 /// Characters alone can be gamed with terse spelling; words count the names,
 /// strings and numbers a query matches on however they are spelled. Measured
-/// over the traits-dev feed (2026-12-04), the median tree-sitter query and
+/// over the full rule feed (2026-12-04), the median tree-sitter query and
 /// YARA rule both hold about 50 words, so 192 only catches the long tail.
 pub(crate) const MAX_QUERY_WORDS: usize = 192;
 

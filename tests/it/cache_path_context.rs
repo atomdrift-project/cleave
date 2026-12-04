@@ -138,10 +138,10 @@ fn cache_preserves_archive_and_memory_api_context() {
             assert_context(&member.path, member.findings.iter().map(|f| f.id.as_str()));
         }
 
-        // Named files of the same bytes are one analysis, through every way
-        // in: the first to be analyzed answers for the rest, each under its
-        // own path. A name a rule reads (`build.rs`) or a directory one
-        // excludes (`/tests/`) does not hold it back.
+        // Named files of the same bytes share an analysis only where the
+        // rules read their paths alike, through every way in. A name a rule
+        // reads (`build.rs`) or a directory one excludes (`/tests/`) is
+        // analyzed afresh, so each path keeps its own context.
         let first = root.join("ordinary/lib.rs");
         let first = first.to_str().unwrap();
         let analyzed = cleave::analyze_bytes_owned(SOURCE.to_vec(), first, &options).unwrap();
@@ -162,9 +162,9 @@ fn cache_preserves_archive_and_memory_api_context() {
                 _ => cleave::analyze_file(path, &options),
             }
             .unwrap();
-            assert!(report.cache_hit, "{path}");
+            assert!(!report.cache_hit, "{path}");
             assert_eq!(report.target.path, path);
-            assert_context(first, report.findings.iter().map(|f| f.id.as_str()));
+            assert_context(path, report.findings.iter().map(|f| f.id.as_str()));
         }
         let warm = root.join("warm/lib.rs");
         let _ =

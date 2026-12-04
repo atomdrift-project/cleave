@@ -4,6 +4,11 @@ use serde_json::{Value, json};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+/// Validators these miniature bundles do not satisfy and do not test: the
+/// repository-wide allowlist's rules are absent, and `fixed-alias` is the
+/// real fixed query, longer than `long-query` admits for a new rule.
+const EXCLUDED: &str = "stale-ft-cap,long-query";
+
 fn write_fixture(path: &std::path::Path, source: &str) {
     use std::io::Write;
     let compressed = std::path::PathBuf::from(format!("{}.xz", path.display()));
@@ -64,7 +69,7 @@ fn unchanged_validation_is_ten_times_faster_after_a_yaml_addition() {
     }
     let measured = |threshold: &str| -> (Output, Duration) {
         let started = Instant::now();
-        let output = run(root, threshold, &["--exclude", "stale-ft-cap"]);
+        let output = run(root, threshold, &["--exclude", EXCLUDED]);
         (output, started.elapsed())
     };
     let (initial, _) = measured("60000");
@@ -205,7 +210,7 @@ fn original_slow_query_is_a_soft_outlier_and_fixed_queries_pass() {
     );
 
     // The miniature bundle omits the repository-wide allowlist's rules.
-    let strict = run(root, "60000", &["--exclude", "stale-ft-cap"]);
+    let strict = run(root, "60000", &["--exclude", EXCLUDED]);
     let errors = String::from_utf8_lossy(&strict.stderr);
     assert!(!strict.status.success(), "{errors}");
     assert!(
@@ -222,14 +227,14 @@ fn original_slow_query_is_a_soft_outlier_and_fixed_queries_pass() {
     );
 
     // Confirmation samples cannot waive the original whole-rule deadline.
-    let absolute = run(root, "1", &["--exclude", "stale-ft-cap"]);
+    let absolute = run(root, "1", &["--exclude", EXCLUDED]);
     let absolute_errors = String::from_utf8_lossy(&absolute.stderr);
     assert!(
         !absolute.status.success() && absolute_errors.contains("slow-rule threshold 1ms"),
         "{absolute_errors}"
     );
 
-    let soft = run(root, "60000", &["--exclude", "stale-ft-cap", "--soft"]);
+    let soft = run(root, "60000", &["--exclude", EXCLUDED, "--soft"]);
     let errors = String::from_utf8_lossy(&soft.stderr);
     assert!(soft.status.success(), "{errors}");
     assert!(
@@ -240,7 +245,7 @@ fn original_slow_query_is_a_soft_outlier_and_fixed_queries_pass() {
     let excluded = run(
         root,
         "60000",
-        &["--exclude", "stale-ft-cap,rule-performance"],
+        &["--exclude", "stale-ft-cap,long-query,rule-performance"],
     );
     assert!(
         excluded.status.success(),
@@ -262,13 +267,13 @@ fn original_slow_query_is_a_soft_outlier_and_fixed_queries_pass() {
                 "var alias=String.fromCharCode; const table={{{wide}}}; for(var i=0;i<1;i++){{output+=String(bytes[i]^1);}}"
             ),
         );
-        let bounded = run(root, "60000", &["--exclude", "stale-ft-cap"]);
+        let bounded = run(root, "60000", &["--exclude", EXCLUDED]);
         let errors = String::from_utf8_lossy(&bounded.stderr);
         assert!(
             !bounded.status.success() && errors.contains("AST query exhausted its"),
             "{errors}"
         );
-        let bounded_soft = run(root, "60000", &["--exclude", "stale-ft-cap", "--soft"]);
+        let bounded_soft = run(root, "60000", &["--exclude", EXCLUDED, "--soft"]);
         let errors = String::from_utf8_lossy(&bounded_soft.stderr);
         assert!(
             bounded_soft.status.success() && errors.contains("AST query exhausted its"),
@@ -287,19 +292,19 @@ fn original_slow_query_is_a_soft_outlier_and_fixed_queries_pass() {
         .unwrap()
         .retain(|t| !t["id"].as_str().unwrap().starts_with("old-"));
     std::fs::write(&rule_file, serde_json::to_vec(&bundle).unwrap()).unwrap();
-    let fixed = run(root, "60000", &["--exclude", "stale-ft-cap"]);
+    let fixed = run(root, "60000", &["--exclude", EXCLUDED]);
     assert!(
         fixed.status.success(),
         "{}",
         String::from_utf8_lossy(&fixed.stderr)
     );
-    let tighter = run(root, "0", &["--exclude", "stale-ft-cap"]);
+    let tighter = run(root, "0", &["--exclude", EXCLUDED]);
     let errors = String::from_utf8_lossy(&tighter.stderr);
     assert!(
         !tighter.status.success() && errors.contains("slow-rule threshold 0ms"),
         "{errors}"
     );
-    let tighter_soft = run(root, "0", &["--exclude", "stale-ft-cap", "--soft"]);
+    let tighter_soft = run(root, "0", &["--exclude", EXCLUDED, "--soft"]);
     let errors = String::from_utf8_lossy(&tighter_soft.stderr);
     assert!(
         tighter_soft.status.success() && errors.contains("slow-rule threshold 0ms"),
@@ -340,7 +345,7 @@ fn parallel_identical_queries_do_not_become_relative_cost_outliers() {
         .unwrap();
     }
     for _ in 0..3 {
-        let result = run(root, "4000", &["--exclude", "stale-ft-cap"]);
+        let result = run(root, "4000", &["--exclude", EXCLUDED]);
         assert!(
             result.status.success(),
             "{}",

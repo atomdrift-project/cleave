@@ -785,7 +785,7 @@ pub(super) fn literal_coverage_in_bucket(
         .flat_map_iter(|(idx, phrase_idxs)| {
             let source = &bucket[idx].original_value;
             // Compiled only when some phrase has no stored verdict.
-            let mut compiled: Option<Option<regex::Regex>> = None;
+            let mut compiled: Option<Option<CoverageMatcher>> = None;
             phrase_idxs
                 .iter()
                 .copied()
@@ -805,8 +805,8 @@ pub(super) fn literal_coverage_in_bucket(
                         return known;
                     }
                     let matched = compiled
-                        .get_or_insert_with(|| regex::Regex::new(source).ok())
-                        .as_ref()
+                        .get_or_insert_with(|| CoverageMatcher::compile(source, None))
+                        .as_mut()
                         .is_some_and(|pattern| pattern.is_match(haystack));
                     if let Some((facts, key)) = fact {
                         facts.put(key, &matched);
@@ -886,6 +886,71 @@ pub(super) fn literal_coverage_in_bucket(
     findings
 }
 
+enum CoverageMatcher {
+    Bytes {
+        re: regex::bytes::Regex,
+        size_limit: Option<usize>,
+        unicode: Option<Option<regex::Regex>>,
+    },
+    Unicode(regex::Regex),
+}
+
+impl CoverageMatcher {
+    fn compile(source: &str, size_limit: Option<usize>) -> Option<Self> {
+        // Byte-mode compilation avoids Unicode UTF-8 class expansion and is
+        // ~5-10x faster for ASCII patterns on ASCII phrases.
+        if source.is_ascii()
+            && !source.contains("\\u")
+            && !source.contains("\\p")
+            && !source.contains("\\P")
+        {
+            let mut builder = regex::bytes::RegexBuilder::new(source);
+            builder.unicode(false);
+            if let Some(limit) = size_limit {
+                builder.size_limit(limit);
+            }
+            if let Ok(re) = builder.build() {
+                return Some(Self::Bytes {
+                    re,
+                    size_limit,
+                    unicode: None,
+                });
+            }
+        }
+        let mut builder = regex::RegexBuilder::new(source);
+        if let Some(limit) = size_limit {
+            builder.size_limit(limit);
+        }
+        builder.build().ok().map(Self::Unicode)
+    }
+
+    fn is_match(&mut self, haystack: &str) -> bool {
+        match self {
+            Self::Bytes {
+                re,
+                size_limit,
+                unicode,
+            } => {
+                if haystack.is_ascii() {
+                    re.is_match(haystack.as_bytes())
+                } else {
+                    unicode
+                        .get_or_insert_with(|| {
+                            let mut builder = regex::RegexBuilder::new(re.as_str());
+                            if let Some(limit) = *size_limit {
+                                builder.size_limit(limit);
+                            }
+                            builder.build().ok()
+                        })
+                        .as_ref()
+                        .is_some_and(|u| u.is_match(haystack))
+                }
+            }
+            Self::Unicode(re) => re.is_match(haystack),
+        }
+    }
+}
+
 /// Which patterns of one chunk of ungated patterns match each haystack, as
 /// indices into `bucket`, ascending within the chunk. A haystack's matches
 /// are stored under the chunk's patterns and the haystack, so an unchanged
@@ -901,41 +966,60 @@ pub(super) fn ungated_matches(
     use rayon::prelude::*;
 
     if facts.is_none() {
+        // Deduplicate identical pattern strings inside the chunk so shared
+        // regexes compile and scan once, then fan hits out to every owner.
+        let mut by_source: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        for &idx in chunk {
+            by_source
+                .entry(bucket[idx].original_value.as_str())
+                .or_default()
+                .push(idx);
+        }
+        let groups: Vec<(&str, Vec<usize>)> = by_source.into_iter().collect();
         // A combined set with no useful literal prefilter traverses the
         // whole NFA for every phrase. Search one pattern at a time instead,
         // so each worker reuses its lazy DFA across all of the short inputs.
-        let hits_by_pattern: Vec<Vec<usize>> = chunk
-            .par_iter()
-            .map(|&idx| {
-                let pattern = &bucket[idx].original_value;
-                let regex = match regex::RegexBuilder::new(pattern)
-                    .size_limit(REGEX_SET_SIZE_LIMIT)
-                    .build()
-                {
-                    Ok(regex) => regex,
-                    Err(err) => {
-                        tracing::debug!(
-                            "literal-coverage: skipping oversized pattern {}: {err}",
-                            bucket[idx].trait_id
-                        );
-                        return Vec::new();
-                    }
+        let hits_by_group: Vec<(Vec<usize>, Vec<usize>)> = groups
+            .into_par_iter()
+            .map(|(pattern, owners)| {
+                let Some(mut matcher) =
+                    CoverageMatcher::compile(pattern, Some(REGEX_SET_SIZE_LIMIT))
+                else {
+                    tracing::debug!(
+                        "literal-coverage: skipping oversized pattern {}",
+                        bucket[owners[0]].trait_id
+                    );
+                    return (owners, Vec::new());
                 };
-                let mask = bucket[idx].for_types.overlap_mask();
-                haystacks
+                let union_mask = owners
+                    .iter()
+                    .fold(crate::composite_rules::TypeMask::EMPTY, |acc, &idx| {
+                        acc | bucket[idx].for_types.overlap_mask()
+                    });
+                let hits: Vec<usize> = haystacks
                     .iter()
                     .enumerate()
                     .filter_map(|(i, haystack)| {
-                        (mask.intersects(phrase_scopes[i]) && regex.is_match(haystack)).then_some(i)
+                        (union_mask.intersects(phrase_scopes[i]) && matcher.is_match(haystack))
+                            .then_some(i)
                     })
-                    .collect()
+                    .collect();
+                (owners, hits)
             })
             .collect();
         let mut matches = vec![Vec::new(); haystacks.len()];
-        for (&pattern, hits) in chunk.iter().zip(hits_by_pattern) {
-            for i in hits {
-                matches[i].push(pattern);
+        for (owners, hits) in hits_by_group {
+            for &idx in &owners {
+                let mask = bucket[idx].for_types.overlap_mask();
+                for &i in &hits {
+                    if mask.intersects(phrase_scopes[i]) {
+                        matches[i].push(idx);
+                    }
+                }
             }
+        }
+        for row in &mut matches {
+            row.sort_unstable();
         }
         return matches;
     }

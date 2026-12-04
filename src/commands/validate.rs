@@ -234,11 +234,16 @@ pub fn run_with_options(
         }
         start.elapsed().as_millis()
     };
-    let (mapper, mapper_and_lint_ms, index_ms, yara_ms) =
+    let (mapper, mapper_and_lint_ms, index_ms, yara_ms, early_conflict_digests) =
         std::thread::scope(|scope| -> Result<_> {
-            // A large uncached run will use every index. Start YARA while the
-            // mapper parses and lints. A plain thread leaves Rayon available to both.
+            // A large uncached run will use every index. Start YARA and
+            // conflict-candidate hashing while the mapper discovers/parses/lints.
+            // Plain threads leave Rayon available to the mapper and avoid
+            // serializing fixture conflict I/O after validation finishes.
             let early_yara = warm_buckets.then(|| scope.spawn(prepare_yara));
+            let early_digests = result_cache
+                .is_none()
+                .then(|| scope.spawn(|| conflicting_size_candidate_digests(&targets)));
             let start = Instant::now();
             let mapper = Arc::new(
                 CapabilityMapper::load(cleave::LoadOptions {
@@ -255,7 +260,15 @@ pub fn run_with_options(
             }
             let index_ms = start.elapsed().as_millis();
             let yara_ms = yara.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
-            Ok((mapper, mapper_and_lint_ms, index_ms, yara_ms))
+            let conflict_digests =
+                early_digests.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            Ok((
+                mapper,
+                mapper_and_lint_ms,
+                index_ms,
+                yara_ms,
+                conflict_digests,
+            ))
         })?;
 
     // Which fixtures this edit can have changed. The last run's per-fixture
@@ -294,10 +307,17 @@ pub fn run_with_options(
         let computed;
         let digests = match &incremental {
             Some((_, _, _, digests)) => digests,
-            None => {
-                computed = fixture_state::fixture_digests(&targets);
-                &computed
-            }
+            None => match &early_conflict_digests {
+                Some(digests) => digests,
+                None => {
+                    // Only byte-identical fixtures with *different* expected
+                    // severities can conflict, and identical stored bytes have
+                    // identical stored length. Skip reading and hashing every
+                    // target whose size appears under only one expected severity.
+                    computed = conflicting_size_candidate_digests(&targets);
+                    &computed
+                }
+            },
         };
         let conflicts = conflicting_duplicate_fixtures(&targets, digests);
         if !conflicts.is_empty() {
@@ -357,8 +377,8 @@ pub fn run_with_options(
             Some(scoped) if !plan.fixture_changed(i) => scoped,
             _ => &mapper,
         };
-        let report = stage.analyze(t.path(), |p| {
-            cleave::analyze_file_with_mapper(p, &options, rules)
+        let report = stage.analyze_in_memory(t.path(), |data, p, sha256| {
+            cleave::analyze_bytes_owned_with_mapper(data, p, Some(sha256), &options, rules)
         });
         let elapsed_ms = fixture_started.elapsed().as_millis();
         if elapsed_ms >= 500 {
@@ -393,35 +413,88 @@ pub fn run_with_options(
     const SOURCE: usize = 0;
     const ARCHIVE: usize = 1;
     const OTHER: usize = 2;
+    let queued_items: Vec<(usize, usize, u64, Option<&std::ffi::OsStr>)> = {
+        use rayon::prelude::*;
+        selected
+            .par_iter()
+            .copied()
+            .filter(|i| !whales.contains(i))
+            .map(|i| {
+                let target = &targets[i];
+                let size = target.metadata.as_ref().map_or(0, std::fs::Metadata::len);
+                let path = target.path();
+                let xz = path.extension().is_some_and(|ext| ext == "xz");
+                // Even a very small XZ wrapper can expand into a large source file or archive.
+                // An unreadable index leaves the on-disk size as the scheduling estimate.
+                let size = if xz {
+                    std::fs::File::open(path)
+                        .and_then(|file| {
+                            lzma_rust2::xz_uncompressed_size(std::io::BufReader::new(file))
+                        })
+                        .unwrap_or(size)
+                } else {
+                    size
+                };
+                let logical = if xz {
+                    path.file_stem().map(Path::new).unwrap_or(path)
+                } else {
+                    path
+                };
+                let double_compressed = xz
+                    && logical.extension().is_some_and(|e| {
+                        matches!(
+                            e.to_str(),
+                            Some(
+                                "xz" | "gz"
+                                    | "bz2"
+                                    | "zst"
+                                    | "tgz"
+                                    | "zip"
+                                    | "7z"
+                                    | "rar"
+                                    | "whl"
+                                    | "vsix"
+                                    | "apk"
+                                    | "jar"
+                                    | "egg"
+                                    | "gem"
+                                    | "nupkg"
+                                    | "xpi"
+                                    | "crx"
+                                    | "deb"
+                                    | "rpm"
+                                    | "tar"
+                            )
+                        )
+                    });
+                // Double-compressed archives (e.g. `.zip.xz`, `.vsix.xz`, `.tar.xz.xz`)
+                // report only the inner archive byte length; schedule them up front in
+                // `ARCHIVE` so multi-second archives finish early instead of forming a
+                // tail after small fixtures drain.
+                let sort_size = if double_compressed {
+                    size.max(256 * 1024)
+                } else {
+                    size
+                };
+                let kind = (sort_size >= 16 * 1024)
+                    .then(|| filefacts::fileid::detect_path(logical))
+                    .flatten();
+                let queue = if double_compressed {
+                    ARCHIVE
+                } else {
+                    match kind {
+                        Some(d) if d.file_type.is_source_code() => SOURCE,
+                        Some(d) if d.file_type.is_archive() => ARCHIVE,
+                        _ => OTHER,
+                    }
+                };
+                (queue, i, sort_size, logical.extension())
+            })
+            .collect()
+    };
     let mut queues = [Vec::new(), Vec::new(), Vec::new()];
-    for &i in selected.iter().filter(|i| !whales.contains(i)) {
-        let target = &targets[i];
-        let size = target.metadata.as_ref().map_or(0, std::fs::Metadata::len);
-        let path = target.path();
-        let xz = path.extension().is_some_and(|ext| ext == "xz");
-        // Even a very small XZ wrapper can expand into a large source file or archive.
-        // An unreadable index leaves the on-disk size as the scheduling estimate.
-        let size = if xz {
-            std::fs::File::open(path)
-                .and_then(|file| lzma_rust2::xz_uncompressed_size(std::io::BufReader::new(file)))
-                .unwrap_or(size)
-        } else {
-            size
-        };
-        let logical = if xz {
-            path.file_stem().map(Path::new).unwrap_or(path)
-        } else {
-            path
-        };
-        let kind = (size >= 16 * 1024)
-            .then(|| filefacts::fileid::detect_path(logical))
-            .flatten();
-        let queue = match kind {
-            Some(d) if d.file_type.is_source_code() => SOURCE,
-            Some(d) if d.file_type.is_archive() => ARCHIVE,
-            _ => OTHER,
-        };
-        queues[queue].push((i, size, logical.extension()));
+    for (queue, i, sort_size, ext) in queued_items {
+        queues[queue].push((i, sort_size, ext));
     }
     let pending = crate::rayon_nest::PendingPaths::new(queues.iter().map(Vec::len).sum());
     let queues = queues.map(|mut queue| {
@@ -435,26 +508,30 @@ pub fn run_with_options(
         });
         parking_lot::Mutex::new(queue.into_iter())
     });
+    let _saturated = crate::rayon_nest::SaturatedBroadcastGuard::enter();
     rayon::broadcast(|lane| {
-        // Leave spare pool threads for work within large archives. Each active
-        // lane prefers one queue so the biggest parses do not start together.
-        let lanes = lane.num_threads() - lane.num_threads() / 4;
-        let small_only = lane.index() >= lanes;
-        if lane.index() >= lanes + (lane.num_threads() - lanes) / 2 {
-            return;
-        }
-        let order = if lane.index() < lanes.div_ceil(10) {
-            [SOURCE, OTHER, ARCHIVE]
-        } else if lane.index() < lanes.div_ceil(3) {
-            [ARCHIVE, OTHER, SOURCE]
+        // Put every pool thread to work on independent fixtures while
+        // `SaturatedBroadcastGuard` suppresses nested Rayon fan-out. Once the
+        // queues drain below `num_threads`, finished lanes return into Rayon's
+        // work-stealing loop and help fan out any tail archives.
+        let total_lanes = lane.num_threads();
+        let small_lanes = (total_lanes / 8).max(1);
+        let lanes = total_lanes.saturating_sub(small_lanes).max(1);
+        let small_only = total_lanes > 1 && lane.index() >= lanes;
+        let order = if lane.index() < lanes.div_ceil(8) {
+            [SOURCE, ARCHIVE, OTHER]
+        } else if lane.index() < lanes.div_ceil(2) {
+            [ARCHIVE, SOURCE, OTHER]
         } else {
-            [OTHER, SOURCE, ARCHIVE]
+            [OTHER, ARCHIVE, SOURCE]
         };
         let mut analyzed = 0usize;
         loop {
             let job = if small_only {
                 // Use spare workers for the cheapest remaining fixtures while
-                // the primary lanes carry the large parses and archives.
+                // the primary lanes carry the large parses and archives. Once
+                // small `OTHER` items drain, help drain the small tail of the
+                // remaining queues instead of idling for the last few seconds.
                 let mut other = queues[OTHER].lock();
                 if other
                     .as_slice()
@@ -463,7 +540,10 @@ pub fn run_with_options(
                 {
                     other.next_back()
                 } else {
-                    None
+                    drop(other);
+                    [OTHER, SOURCE, ARCHIVE]
+                        .into_iter()
+                        .find_map(|q| queues[q].lock().next_back())
                 }
             } else {
                 order.iter().find_map(|&i| queues[i].lock().next())
@@ -824,8 +904,18 @@ fn read_fixture(fixture: &Path) -> Result<(PathBuf, Vec<u8>)> {
     // Resolve symlinks first: a hard link to a relative symlink would dangle.
     let source = std::fs::canonicalize(fixture)
         .with_context(|| format!("resolving fixture {}", fixture.display()))?;
+    read_fixture_from(&source, fixture)
+}
+
+/// Like [`read_fixture`], without `canonicalize`: in-memory analysis never
+/// hard-links the path, and `std::fs::read` already follows symlinks.
+fn read_fixture_direct(fixture: &Path) -> Result<(PathBuf, Vec<u8>)> {
+    read_fixture_from(fixture, fixture)
+}
+
+fn read_fixture_from(source: &Path, fixture: &Path) -> Result<(PathBuf, Vec<u8>)> {
     let stored =
-        std::fs::read(&source).with_context(|| format!("reading fixture {}", fixture.display()))?;
+        std::fs::read(source).with_context(|| format!("reading fixture {}", fixture.display()))?;
     if fixture.extension().is_none_or(|ext| ext != "xz") {
         return Ok((fixture.to_path_buf(), stored));
     }
@@ -859,6 +949,47 @@ fn read_fixture(fixture: &Path) -> Result<(PathBuf, Vec<u8>)> {
 /// incremental plan already read; only those are decoded and typed, the way
 /// the analysis will see them. A fixture that cannot be read is skipped; its
 /// analysis reports the failure.
+/// Compute SHA-256 digests only for targets whose stored file size appears
+/// under at least two different expected severities (or that lack metadata).
+/// Two byte-identical fixtures must have the same stored length, so any other
+/// target cannot participate in a cross-severity duplicate conflict.
+fn conflicting_size_candidate_digests(targets: &[Target]) -> Vec<Option<[u8; 32]>> {
+    use rayon::prelude::*;
+    use rustc_hash::FxHashMap;
+    use sha2::Digest;
+
+    let mut by_size: FxHashMap<u64, Option<Criticality>> = FxHashMap::default();
+    let mut mixed_sizes: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+    for target in targets {
+        if let Some(meta) = &target.metadata {
+            let len = meta.len();
+            match by_size.get(&len) {
+                None => {
+                    by_size.insert(len, Some(target.expected));
+                }
+                Some(Some(prev)) if *prev != target.expected => {
+                    mixed_sizes.insert(len);
+                }
+                _ => {}
+            }
+        }
+    }
+    targets
+        .par_iter()
+        .map(|target| {
+            let needs_hash = target
+                .metadata
+                .as_ref()
+                .is_none_or(|meta| mixed_sizes.contains(&meta.len()));
+            if !needs_hash {
+                return None;
+            }
+            let bytes = std::fs::read(target.path()).ok()?;
+            Some(sha2::Sha256::digest(&bytes).into())
+        })
+        .collect()
+}
+
 fn conflicting_duplicate_fixtures(targets: &[Target], digests: &[Option<[u8; 32]>]) -> Vec<String> {
     use std::collections::BTreeMap;
 
@@ -1159,7 +1290,9 @@ struct NeutralStage {
     dir: tempfile::TempDir,
     /// Lowercased substrings that must not appear in any path-derived value.
     forbidden: Vec<String>,
-    paths: parking_lot::Mutex<std::collections::BTreeMap<String, String>>,
+    /// Sharded map from neutral virtual path to original fixture path, used
+    /// only when performance diagnostics need relabeling at the end of a run.
+    paths: [parking_lot::Mutex<rustc_hash::FxHashMap<String, String>>; 64],
     /// Per staged content directory, the analyses using it. The last one out
     /// removes it, so the stage empties during the run instead of in one
     /// serial removal of every fixture after the verdict is known.
@@ -1201,7 +1334,7 @@ impl NeutralStage {
         Ok(Self {
             dir,
             forbidden,
-            paths: parking_lot::Mutex::default(),
+            paths: std::array::from_fn(|_| Default::default()),
             users: std::array::from_fn(|_| Default::default()),
         })
     }
@@ -1259,19 +1392,61 @@ impl NeutralStage {
         Ok(dest)
     }
 
+    fn record_path(&self, neutral: &Path, fixture: &Path) {
+        use std::hash::{Hash, Hasher};
+        let key = neutral.to_string_lossy().into_owned();
+        let mut hash = rustc_hash::FxHasher::default();
+        key.hash(&mut hash);
+        self.paths[hash.finish() as usize % self.paths.len()]
+            .lock()
+            .insert(key, fixture.to_string_lossy().into_owned());
+    }
+
+    /// Analyze `fixture` in memory under its neutral virtual path without
+    /// creating or removing staged files on disk.
+    fn analyze_in_memory(
+        &self,
+        fixture: &Path,
+        analyze: impl FnOnce(Vec<u8>, &Path, String) -> Result<AnalysisReport>,
+    ) -> Result<AnalysisReport> {
+        use sha2::Digest;
+        let (logical, data) = read_fixture_direct(fixture)?;
+        let name = logical
+            .file_name()
+            .with_context(|| format!("fixture has no file name: {}", logical.display()))?;
+        let digest = sha2::Sha256::digest(&data);
+        let sha256_hex = hex::encode(digest);
+        let directory = sha256_hex[..16].replace("e2e", "e2g");
+        let neutral = self.dir.path().join(directory).join(name);
+        self.record_path(&neutral, fixture);
+        let mut report = analyze(data, &neutral, sha256_hex)?;
+        report.finalize();
+        let leaks = path_leaks(&report, &self.forbidden);
+        if !leaks.is_empty() {
+            anyhow::bail!(
+                "path-derived values still name the fixture's location, so path exemptions could apply: {}",
+                leaks.join("; ")
+            );
+        }
+        relabel_paths(
+            &mut report,
+            &neutral.to_string_lossy(),
+            &fixture.to_string_lossy(),
+        );
+        Ok(report)
+    }
+
     /// Analyze `fixture` from its neutral path and return the finalized
     /// report, re-labelled under the fixture's real path. Fails if any
     /// path-derived value still names the fixture's location.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn analyze(
         &self,
         fixture: &Path,
         analyze: impl FnOnce(&Path) -> Result<AnalysisReport>,
     ) -> Result<AnalysisReport> {
         let neutral = self.stage(fixture)?;
-        self.paths.lock().insert(
-            neutral.to_string_lossy().into_owned(),
-            fixture.to_string_lossy().into_owned(),
-        );
+        self.record_path(&neutral, fixture);
         let analyzed = analyze(&neutral);
         self.release(&neutral);
         let mut report = analyzed?;
@@ -1328,11 +1503,16 @@ impl NeutralStage {
     /// Diagnostics survive the temporary stage, including when a rejected
     /// outcome is replayed later. Name the original fixture in those messages.
     fn relabel_issues(&self, issues: &mut [validation_controls::ValidationIssue]) {
-        let paths = self.paths.lock();
-        for issue in issues {
-            for (neutral, original) in paths.iter() {
-                if issue.message.contains(neutral) {
-                    issue.message = issue.message.replace(neutral, original);
+        if issues.is_empty() {
+            return;
+        }
+        for shard in &self.paths {
+            let paths = shard.lock();
+            for issue in issues.iter_mut() {
+                for (neutral, original) in paths.iter() {
+                    if issue.message.contains(neutral) {
+                        issue.message = issue.message.replace(neutral, original);
+                    }
                 }
             }
         }

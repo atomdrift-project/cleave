@@ -372,6 +372,61 @@ pub(crate) fn extract_nibble_table_payloads(data: &[u8]) -> Vec<ExtractedPayload
         .collect()
 }
 
+/// PE images a binary carries under a single-byte XOR key, such as a dropper's
+/// payload in a resource or its overlay. stng's XOR scan decodes their DOS
+/// stub text, so the byte search runs only from just before a decoded stub:
+/// files without one cost nothing. An image at offset 0 is the whole file,
+/// which [`xor_encoded_pe`] already decodes.
+#[must_use]
+pub(crate) fn xor_embedded_pes(
+    data: &[u8],
+    strings: &[stng::ExtractedString],
+) -> Vec<ExtractedPayload> {
+    /// How far before its stub text a DOS header starts; linkers put the
+    /// text at 0x4e.
+    const STUB_LEAD: usize = 0x80;
+    let mut out: Vec<ExtractedPayload> = Vec::new();
+    let stubs = strings
+        .iter()
+        .filter(|s| {
+            s.method == stng::StringMethod::XorDecode
+                && s.value.contains("This program cannot be run in DOS mode")
+        })
+        .filter_map(|s| usize::try_from(s.data_offset).ok())
+        .take(8);
+    for stub in stubs {
+        let from = stub.saturating_sub(STUB_LEAD);
+        // A stub inside an image already decoded is that image's own.
+        if out
+            .iter()
+            .any(|p| (p.original_offset..p.original_offset + p.data.len()).contains(&stub))
+        {
+            continue;
+        }
+        let Some(tail) = data.get(from..) else {
+            continue;
+        };
+        // Only an image starting ahead of this stub owns it.
+        for image in unpack::media_pe::xor_pes(tail)
+            .into_iter()
+            .filter(|image| image.offset < stub - from)
+        {
+            let offset = from + image.offset;
+            if offset == 0 || out.iter().any(|p| p.original_offset == offset) {
+                continue;
+            }
+            out.push(ExtractedPayload {
+                preview: generate_preview(&image.data),
+                data: image.data,
+                encoding_chain: vec!["xor".to_string()],
+                detected_type: FileType::Pe,
+                original_offset: offset,
+            });
+        }
+    }
+    out
+}
+
 /// A whole file that is a PE under a repeating XOR key: a dropper's payload
 /// shipped as opaque bytes. filefacts recovered the key while identifying the
 /// file, so this only decodes, and the image joins the other decoded payloads.

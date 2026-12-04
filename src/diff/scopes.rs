@@ -412,6 +412,8 @@ fn is_redundant_kv_path(path: &str) -> bool {
         || path == "archive.member_count"
         || path == "file.basename"
         || path == "file.stem"
+        // Every edit changes the digest; the content facts say what changed.
+        || path == "file.sha256"
 }
 
 pub(super) fn diff_kv(old: &DiffUnit, new: &DiffUnit, limit: usize) -> ScopeDiff<KvChange> {

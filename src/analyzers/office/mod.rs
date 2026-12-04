@@ -183,15 +183,18 @@ impl OfficeAnalyzer {
         // (e.g., composites requiring both OOXML metadata markers AND VBA behavioral traits)
         let nested_findings: Vec<_> = report.findings[findings_before_subfiles..].to_vec();
         if !nested_findings.is_empty() {
-            let container_findings = self.engine.rules().evaluate_container_composites(
-                &report,
-                data,
-                &nested_findings,
-                &report.target.file_type,
-                // Office subfile findings are not origin-stamped yet; see
-                // SCOPE_PLAN.md ("Open").
-                None,
-            );
+            let container_findings = self
+                .engine
+                .rules()
+                .evaluate_container_composites_after_own_traits(
+                    &report,
+                    data,
+                    &nested_findings,
+                    &report.target.file_type,
+                    // Office subfile findings are not origin-stamped yet; see
+                    // SCOPE_PLAN.md ("Open").
+                    None,
+                );
             report.findings.extend(container_findings);
         }
 

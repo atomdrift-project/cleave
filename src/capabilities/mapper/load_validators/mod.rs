@@ -127,6 +127,7 @@ pub(super) fn run(
     let input = ValidationInput::new(dir_path, yaml_files, rules);
     let reports: Vec<Report<'_>> = VALIDATORS
         .par_iter()
+        .with_max_len(1)
         .map(|&(id, check)| {
             let _span = tracing::trace_span!("validator_check", id).entered();
             check(&input)
@@ -193,6 +194,7 @@ const VALIDATORS: &[(&str, Check)] = &[
     ("memory-hungry-regexes", patterns::memory_hungry_regexes),
     ("pathological-regexes", patterns::pathological_regexes),
     ("uncompilable-ast-queries", patterns::uncompilable_ast_queries),
+    ("long-queries", patterns::long_queries),
     ("non-capturing-groups", patterns::non_capturing_groups),
     ("incompatible-regexes", patterns::incompatible_regexes),
     ("brittle-path-patterns", patterns::brittle_path_patterns),

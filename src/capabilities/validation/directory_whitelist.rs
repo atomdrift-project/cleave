@@ -840,24 +840,24 @@ const ALLOWED_LATERAL_MOVEMENT: &[&str] = &[
 ///
 /// Update this list AND TAXONOMY.md when adding new execution categories.
 const ALLOWED_EXECUTION: &[&str] = &[
-    "activex",     // COM/ActiveX execution                        E1569
-    "autoinstall", // Automatic dependency installation
-    "automation",  // Compiled automation (AppleScript)             E1059
-    "compile",     // Compile after delivery
-    "condition",   // Conditional execution / guardrails            B0025
-    "database",    // Database-hosted code execution (CLR, xp_cmdshell, OLE)
-    "exploit",     // Exploitation for client execution             E1203
-    "file-exec",   // Execution of a file through a command, process, or installer
-    "interpreter", // Script/code interpreters                      E1059
-    "interpreter-stdin", // Source supplied through interpreter stdin
-    "lnk",         // LNK-based execution                           E1204
-    "lolbin",      // Living-off-the-land binaries                  T1218
-    "lure",        // User execution via social engineering          E1204
-    "payload",     // Admitted payload chains by activation sink; migrating from c2/dropper
-    "script-eval", // Dynamic evaluation of script source
-    "staging",     // Admitted executable-payload preparation without activation
-    "trigger",     // Document exploitation triggers                 E1203
-    "wmi",         // WMI execution                                  E1569
+    "activex",           // COM/ActiveX execution                        E1569
+    "autoinstall",       // Automatic dependency installation
+    "automation",        // Compiled automation (AppleScript)             E1059
+    "compile",           // Compile after delivery
+    "condition",         // Conditional execution / guardrails            B0025
+    "database",          // Database-hosted code execution (CLR, xp_cmdshell, OLE)
+    "exploit",           // Exploitation for client execution             E1203
+    "file-exec",         // Execution of a file through a command, process, or installer
+    "interpreter",       // Script/code interpreters                      E1059
+    "interpreter-stdin", // Source passed to an interpreter by stdin  E1059
+    "lnk",               // LNK-based execution                           E1204
+    "lolbin",            // Living-off-the-land binaries                  T1218
+    "lure",              // User execution via social engineering          E1204
+    "payload",           // Admitted payload chains by activation sink; migrating from c2/dropper
+    "script-eval",       // Source evaluation by activation sink          E1059
+    "staging",           // Admitted executable-payload preparation without activation
+    "trigger",           // Document exploitation triggers                 E1203
+    "wmi",               // WMI execution                                  E1569
 ];
 
 /// Allowed subdirectories in objectives/impact/

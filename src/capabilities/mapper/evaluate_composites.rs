@@ -1286,24 +1286,35 @@ impl super::CapabilityMapper {
         let evaluate = |(ti, pt): (usize, &PathTrait)| {
             let regex_only = pt.exact.is_none() && pt.substr.is_none();
             let matched_entry = if let (true, Some(re)) = (regex_only, &pt.regex) {
-                // A regex-only trait leases its scratch cache once for all
-                // entries; a checkout per entry was ~31 s of a benign run.
-                re.with_scratch(|cache| {
-                    let hit = |entry_name: &&String| {
-                        let target = pt.scope.of(entry_name);
-                        !target.is_empty() && re.is_match_cached(target, cache)
-                    };
-                    if index.gated[ti] {
-                        let start = nominated.partition_point(|&(t, _)| (t as usize) < ti);
-                        let end = nominated.partition_point(|&(t, _)| (t as usize) <= ti);
-                        nominated[start..end]
-                            .iter()
-                            .map(|&(_, ei)| &entry_names[ei as usize])
-                            .find(hit)
+                if index.gated[ti] {
+                    let start = nominated.partition_point(|&(t, _)| (t as usize) < ti);
+                    let end = nominated.partition_point(|&(t, _)| (t as usize) <= ti);
+                    let slice = &nominated[start..end];
+                    if slice.is_empty() {
+                        None
                     } else {
-                        entry_names.iter().find(hit)
+                        // A regex-only trait leases its scratch cache once for all
+                        // nominated entries; checking emptiness first avoids taking
+                        // a shard lock for the ~99% of gated traits with no hits.
+                        re.with_scratch(|cache| {
+                            slice.iter().map(|&(_, ei)| &entry_names[ei as usize]).find(
+                                |entry_name| {
+                                    let target = pt.scope.of(entry_name);
+                                    !target.is_empty() && re.is_match_cached(target, cache)
+                                },
+                            )
+                        })
                     }
-                })
+                } else {
+                    // A regex-only trait leases its scratch cache once for all
+                    // entries; a checkout per entry was ~31 s of a benign run.
+                    re.with_scratch(|cache| {
+                        entry_names.iter().find(|entry_name| {
+                            let target = pt.scope.of(entry_name);
+                            !target.is_empty() && re.is_match_cached(target, cache)
+                        })
+                    })
+                }
             } else {
                 entry_names.iter().find(|entry_name| {
                     let target: &str = pt.scope.of(entry_name);
@@ -1410,6 +1421,7 @@ impl super::CapabilityMapper {
     /// container -- the honest option for a call site that cannot say where its
     /// findings came from, since the alternative is every composite here
     /// silently losing its legs.
+    #[cfg(test)]
     pub(crate) fn evaluate_container_composites<'a>(
         &self,
         container_report: &'a AnalysisReport,
@@ -1418,13 +1430,35 @@ impl super::CapabilityMapper {
         file_type: &str,
         finding_origins: Option<&rustc_hash::FxHashMap<String, TypeMask>>,
     ) -> Vec<Finding> {
-        self.evaluate_container_composites_with_members(
+        self.evaluate_container_composites_inner(
             container_report,
             container_bytes,
             nested_findings,
             file_type,
             finding_origins,
             None,
+            false,
+        )
+    }
+
+    /// Like [`Self::evaluate_container_composites`], when the caller already
+    /// evaluated the container's own atomic traits on `container_bytes`.
+    pub(crate) fn evaluate_container_composites_after_own_traits<'a>(
+        &self,
+        container_report: &'a AnalysisReport,
+        container_bytes: &[u8],
+        nested_findings: impl IntoIterator<Item = &'a Finding>,
+        file_type: &str,
+        finding_origins: Option<&rustc_hash::FxHashMap<String, TypeMask>>,
+    ) -> Vec<Finding> {
+        self.evaluate_container_composites_inner(
+            container_report,
+            container_bytes,
+            nested_findings,
+            file_type,
+            finding_origins,
+            None,
+            true,
         )
     }
 
@@ -1443,6 +1477,52 @@ impl super::CapabilityMapper {
         file_type: &str,
         finding_origins: Option<&rustc_hash::FxHashMap<String, TypeMask>>,
         member_files: Option<&'a [&'a crate::types::FileAnalysis]>,
+    ) -> Vec<Finding> {
+        self.evaluate_container_composites_inner(
+            container_report,
+            container_bytes,
+            nested_findings,
+            file_type,
+            finding_origins,
+            member_files,
+            false,
+        )
+    }
+
+    /// Like [`Self::evaluate_container_composites_with_members`], when the
+    /// caller already evaluated the container's own atomic traits on
+    /// `container_bytes`. Only atomic traits that can newly fire from pooled
+    /// member findings or sibling value comparisons need to run here.
+    pub(crate) fn evaluate_container_composites_with_members_after_own_traits<'a>(
+        &self,
+        container_report: &'a AnalysisReport,
+        container_bytes: &[u8],
+        nested_findings: impl IntoIterator<Item = &'a Finding>,
+        file_type: &str,
+        finding_origins: Option<&rustc_hash::FxHashMap<String, TypeMask>>,
+        member_files: Option<&'a [&'a crate::types::FileAnalysis]>,
+    ) -> Vec<Finding> {
+        self.evaluate_container_composites_inner(
+            container_report,
+            container_bytes,
+            nested_findings,
+            file_type,
+            finding_origins,
+            member_files,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_container_composites_inner<'a>(
+        &self,
+        container_report: &'a AnalysisReport,
+        container_bytes: &[u8],
+        nested_findings: impl IntoIterator<Item = &'a Finding>,
+        file_type: &str,
+        finding_origins: Option<&rustc_hash::FxHashMap<String, TypeMask>>,
+        member_files: Option<&'a [&'a crate::types::FileAnalysis]>,
+        own_atomics_evaluated: bool,
     ) -> Vec<Finding> {
         let nested_findings: Vec<&Finding> = nested_findings.into_iter().collect();
         // Anonymous embedded leaves are this file for `scope: file`; see
@@ -1487,34 +1567,79 @@ impl super::CapabilityMapper {
         // evaluate(). Reuse its cached bitset instead of walking every loaded
         // trait for each archive; retain index order and the dynamic gates.
         let indexes = self.match_indexes();
-        let raw_text = rule_file_type.uses_raw_text_search_in(container_report);
-        let absent = self
-            .text_indexes(rule_file_type)
-            .string_match_index
-            .absent_container_atoms(
-                raw_text.then_some(container_bytes),
-                &container_report.strings,
-            );
-        // Where each indexed regex's atoms sit in the container's bytes, as the
-        // atomic pass over a file has them: a raw regex then searches windows
-        // around its own atoms instead of the whole container, once per trait.
-        let raw_hits = (raw_text && indexes.raw_content_regex_index.has_patterns()).then(|| {
-            indexes.raw_content_regex_index.find_matches_detailed(
-                container_bytes,
-                &rule_file_type,
-                true,
-            )
-        });
+        let (raw_hits, pending): (_, Vec<usize>) = if own_atomics_evaluated {
+            // The parent's own independent atomic traits already ran against
+            // `(container_report, container_bytes)`. Only traits whose positive
+            // condition reads pooled findings (`Condition::Trait`) or sibling
+            // members (`Condition::Kv` with `eq`/`ne`) can newly match here.
+            let has_members = member_files.is_some() || !container_report.files.is_empty();
+            let pending = indexes
+                .trait_index
+                .applicable(&rule_file_type)
+                .into_indices_static()
+                .filter(|&idx| {
+                    let trait_def = self.rules.trait_def(idx);
+                    if seen_ids.contains(trait_def.id.as_str()) {
+                        return false;
+                    }
+                    match &trait_def.r#if {
+                        crate::composite_rules::Condition::Trait { .. } => true,
+                        crate::composite_rules::Condition::Kv(kv) => {
+                            has_members && (kv.eq.is_some() || kv.ne.is_some())
+                        }
+                        _ => false,
+                    }
+                })
+                .collect();
+            (None, pending)
+        } else {
+            let raw_text = rule_file_type.uses_raw_text_search_in(container_report);
+            let absent = self
+                .text_indexes(rule_file_type)
+                .string_match_index
+                .absent_container_atoms(
+                    raw_text.then_some(container_bytes),
+                    &container_report.strings,
+                );
+            // Where each indexed regex's atoms sit in the container's bytes, as the
+            // atomic pass over a file has them: a raw regex then searches windows
+            // around its own atoms instead of the whole container, once per trait.
+            let raw_hits =
+                (raw_text && indexes.raw_content_regex_index.has_patterns()).then(|| {
+                    indexes.raw_content_regex_index.find_matches_detailed(
+                        container_bytes,
+                        &rule_file_type,
+                        true,
+                    )
+                });
+            let no_decoded_strings = container_report
+                .strings
+                .iter()
+                .all(|s| s.encoding_chain.is_empty());
+            let pending = indexes
+                .trait_index
+                .applicable(&rule_file_type)
+                .into_indices_static()
+                .filter(|&idx| {
+                    if absent.contains(idx)
+                        || seen_ids.contains(self.rules.trait_def(idx).id.as_str())
+                    {
+                        return false;
+                    }
+                    if let Some(hits) = &raw_hits
+                        && no_decoded_strings
+                        && indexes.raw_content_regex_index.is_indexed_trait(idx)
+                        && !hits.traits.contains(&idx)
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            (raw_hits, pending)
+        };
         parent_trait_ctx = parent_trait_ctx
             .with_raw_atom_offsets(raw_hits.as_ref().map(|hits| &hits.atom_offsets));
-        let pending: Vec<usize> = indexes
-            .trait_index
-            .applicable(&rule_file_type)
-            .into_indices_static()
-            .filter(|&idx| {
-                !absent.contains(idx) && !seen_ids.contains(self.rules.trait_def(idx).id.as_str())
-            })
-            .collect();
         // Every rule here reads the same scope and none reads another's
         // result, so chunks run on whichever workers are free. A file holding
         // one decoded child reaches this pass with its own bytes as the
@@ -1842,118 +1967,10 @@ impl super::CapabilityMapper {
         }
         start..container_findings.len()
     }
-
-    /// Evaluate package-scoped composites over the union of a fetched
-    /// artifact's findings and its registry metadata's findings.
-    ///
-    /// This is the fetch-driven counterpart to
-    /// [`Self::evaluate_container_composites`]: it lets a composite correlate a
-    /// registry fact (deprecated, low downloads, fresh publish) with a behavior
-    /// in the artifact bytes, even though the two were analyzed separately and
-    /// never share an archive. The "package" is a synthetic, byte-less
-    /// container — there is no on-disk file for the pair — so only
-    /// finding-based composites pool here.
-    ///
-    /// Only composites with `scope: outer` participate. `scope: package` no
-    /// longer means "pool by presence" — it now means "nearest enclosing
-    /// package-ecosystem archive," a real location-keyed scope evaluated
-    /// through the normal per-node pass, same as `archive`. `outer` is the
-    /// one scope left that pools by presence (empty scope key), which is what
-    /// this synthetic pass needs: by the time the artifact and registry
-    /// reports meet they are both finalized, so their evidence locations are
-    /// gone, and a location-keyed scope would collapse every item to the
-    /// empty key and fire spuriously. `file`/`archive`/`leaf`/`package` are
-    /// excluded for that reason. Returns only newly-matched composite
-    /// findings (none of the `seed_findings` are echoed back).
-    #[must_use]
-    pub(crate) fn evaluate_package_composites<'a>(
-        &self,
-        seed_findings: impl IntoIterator<Item = &'a Finding>,
-    ) -> Vec<Finding> {
-        use crate::composite_rules::Scope;
-
-        // Composites that pool across the artifact↔registry boundary.
-        let package_rules: Vec<(usize, &crate::composite_rules::CompositeTrait)> = self
-            .rules
-            .loaded_composites()
-            .filter(|(_, r)| matches!(r.scope, Some(Scope::Outer)))
-            .collect();
-        if package_rules.is_empty() {
-            return Vec::new();
-        }
-
-        // A synthetic node with no bytes of its own, typed `registry`: this is
-        // the registry-joined view of the artifact, and `for:` gates it like
-        // any other node. It used to be typed `all`, which worked only while
-        // the gate treated a node of type `All` as a wildcard admitting every
-        // rule. That carve-out is gone (see `evaluate_with_gates`), so a rule
-        // that wants to run here says so: `for: [registry, <what it mixes>]`.
-        let report = AnalysisReport::new(crate::types::TargetInfo {
-            path: String::new(),
-            file_type: "registry".to_string(),
-            size_bytes: 0,
-            sha256: String::new(),
-            architectures: None,
-        });
-        let no_bytes: &[u8] = &[];
-
-        // The seed may span many archive members. Borrow it through every
-        // fixed-point iteration instead of cloning its findings and evidence
-        // for every declaring member in the follow phase.
-        let seed: Vec<&Finding> = seed_findings.into_iter().collect();
-        let composite_by_id = self.composite_id_index();
-        let mut seen_rules: Vec<bool> = vec![false; self.rules.composite_count()];
-        for finding in &seed {
-            if let Some(&pos) = composite_by_id.get(finding.id.as_str()) {
-                seen_rules[pos] = true;
-            }
-        }
-        let mut new_findings: Vec<Finding> = Vec::new();
-
-        // Fixed-point loop so a package composite can feed another.
-        const MAX_ITERATIONS: usize = 5;
-        for _ in 0..MAX_ITERATIONS {
-            // No `finding_origins` here: by the time the artifact and registry
-            // reports meet, both are finalized and merged into one seed list
-            // with no side marked, so nothing can be stamped. `for:` still
-            // gates the node (it must name `registry`); it just cannot also
-            // filter which side a leg came from. See SCOPE_PLAN.md ("Open").
-            let mut ctx = EvaluationContext::new(
-                &report,
-                no_bytes,
-                RuleFileType::Registry,
-                &self.platforms,
-                None,
-                None,
-            );
-            ctx.findings = crate::composite_rules::FindingScope::from_pooled(&seed, &new_findings);
-            let matched: Vec<(usize, Finding)> = package_rules
-                .iter()
-                .filter(|(pos, _)| !seen_rules[*pos])
-                .filter_map(|(pos, rule)| rule.evaluate(&ctx).map(|f| (*pos, f)))
-                .collect();
-            if matched.is_empty() {
-                break;
-            }
-            for (pos, finding) in matched {
-                seen_rules[pos] = true;
-                new_findings.push(finding);
-            }
-        }
-        new_findings
-    }
 }
 
-/// Whether a `downgrade:` asked to see evidence from outside its own file.
-///
-/// The default is [`Scope::File`], which is what `unless:` has always done: a
-/// suppressor resolves against the file the rule matched in. Only a block that
-/// explicitly widens its scope takes part in the container pass below, so one
-/// archive member can no longer silence a rule in an unrelated member unless
-/// the rule author asked for exactly that.
-fn downgrade_spans_container(downgrade: &crate::composite_rules::DowngradeConditions) -> bool {
-    downgrade.scope.unwrap_or_default().pools_members()
-}
+mod package;
+use package::downgrade_spans_container;
 
 #[cfg(test)]
 mod tests;

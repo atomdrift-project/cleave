@@ -808,9 +808,10 @@ pub fn prefetch_capability_mapper() {
 /// inside its analysis. Returns immediately; the engine must already be
 /// initialized (call after [`prefetch_yara_engine`]). Steady-state memory is
 /// unchanged — the buckets are built on first use anyway and never dropped.
-/// Uses a quarter of the available cores, between two and four threads.
+/// Uses half the available cores (clamped between two and six threads) so
+/// background compilation finishes ahead of analysis without starving lint.
 pub fn prewarm_yara_buckets_background(enable_third_party: bool) {
-    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4));
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 6));
     let engine = shared_resources::yara_engine(enable_third_party);
     if let Err(e) = std::thread::Builder::new()
         .name("yara-prewarm".into())
@@ -1176,6 +1177,28 @@ pub fn analyze_file_with_mapper<P: AsRef<Path>>(
 ) -> Result<AnalysisReport> {
     let engine = shared_resources::engine_with_rules(options, capability_mapper.clone());
     analyze_file_with_engine(path, options, &engine, None, None)
+}
+
+/// Analyze in-memory file bytes labeled `path` using a pre-loaded [`CapabilityMapper`].
+///
+/// The path is used for extension-based type detection, path/basename rules, and
+/// report labeling; it need not exist on disk. Passing `precomputed_sha256`
+/// avoids hashing the buffer a second time when the caller already computed it.
+pub fn analyze_bytes_owned_with_mapper<P: AsRef<Path>>(
+    data: Vec<u8>,
+    path: P,
+    precomputed_sha256: Option<String>,
+    options: &AnalysisOptions,
+    capability_mapper: &Arc<CapabilityMapper>,
+) -> Result<AnalysisReport> {
+    let engine = shared_resources::engine_with_rules(options, capability_mapper.clone());
+    analyze_file_with_engine(
+        path,
+        options,
+        &engine,
+        Some(file_io::FileData::Owned(data)),
+        precomputed_sha256,
+    )
 }
 
 #[cfg(test)]

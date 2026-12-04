@@ -12,11 +12,11 @@
 use super::helpers::{find_line_number, is_ast_source_type, is_binary_file_type};
 use super::rule_regexes::rule_regexes;
 use crate::composite_rules::{
-    CommentQuery, EncodedQuery, HexQuery, LiteralQuery, PathQuery, RawQuery, SectionQuery,
-    SymbolQuery, TextQuery, TreeSitterQuery,
+    CompositeTrait, Condition, DowngradeConditions, FileType, KvQuery, TraitDefinition,
 };
 use crate::composite_rules::{
-    CompositeTrait, Condition, DowngradeConditions, FileType, KvQuery, TraitDefinition,
+    EncodedQuery, HexQuery, LiteralQuery, PathQuery, RawQuery, SectionQuery, SymbolQuery,
+    TextQuery, TreeSitterQuery,
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -696,237 +696,11 @@ pub(crate) fn find_slow_regex_patterns(
     }
 }
 
-/// Per-pattern budget for the resident engine's compiled Thompson NFA, checked
-/// by the `regex-memory` validator. Swept over the full trait corpus (23,251
-/// unique patterns, July 2026): the median resident NFA is ~2 KB, 400 patterns
-/// exceed 32 KB, 55 exceed 64 KB, and 14 exceed this budget — every one a
-/// counted repetition over a broad class (`[\s\S]{0,3000}` gap-spans,
-/// `[A-Za-z0-9+/]{20000,}` mega-runs) that unrolls into one NFA state per
-/// repetition. Two small atoms joined by a `near_lines:`/`near_bytes:`
-/// composite express the same detection for a few KB and scan faster.
-const REGEX_NFA_BUDGET_BYTES: usize = 128 * 1024;
-
-/// Build the Thompson NFA for `pattern` the way the evaluation engines do
-/// (implicit-only capture states, the runtime size ceiling). `ascii` selects
-/// the byte-mode engine (`unicode(false)`/`utf8(false)`, as `compile_bytes`
-/// and the raw byte-regex path use); otherwise Unicode `regex::Regex`
-/// semantics. `None` means the engine cannot be built at evaluation time.
-fn engine_nfa_bytes(pattern: &str, ascii: bool) -> Option<usize> {
-    use regex_automata::nfa::thompson;
-    let mut syntax = regex_automata::util::syntax::Config::new();
-    let mut config = thompson::Config::new()
-        .which_captures(thompson::WhichCaptures::Implicit)
-        .nfa_size_limit(Some(crate::composite_rules::evaluators::REGEX_SIZE_LIMIT));
-    if ascii {
-        syntax = syntax.unicode(false).utf8(false);
-        config = config.utf8(false);
-    }
-    thompson::Compiler::new()
-        .configure(config)
-        .syntax(syntax)
-        .build(pattern)
-        .ok()
-        .map(|nfa| nfa.memory_usage())
-}
-
-/// Whether the engines compile an ASCII/byte-mode variant of `pattern` — the
-/// same gate `composite_rules::condition::ascii_compatible` uses. For these
-/// patterns the byte-mode engine is the resident one and the Unicode engine
-/// is built lazily, only for non-ASCII haystacks.
-fn regex_ascii_compatible(pattern: &str) -> bool {
-    pattern.is_ascii()
-        && !pattern.contains("\\u")
-        && !pattern.contains("\\p")
-        && !pattern.contains("\\P")
-}
-
-/// How a rule regex spends engine memory at evaluation time.
-#[derive(serde::Serialize, serde::Deserialize)]
-enum RegexMemoryIssue {
-    /// The resident engine compiles but its NFA exceeds the budget.
-    OverBudget(usize),
-    /// No engine compiles under the runtime ceiling — the pattern can never
-    /// match at evaluation time.
-    NeverCompiles,
-    /// The resident byte-mode engine is fine, but the Unicode engine exceeds
-    /// the runtime ceiling — matching silently degrades on non-ASCII content.
-    UnicodeDegrades,
-}
-
-/// Measure `pattern` against the engine memory budget, mirroring
-/// `TraitRegex::compile`: ASCII-compatible patterns are judged by their
-/// resident byte-mode engine (falling back to Unicode when byte-mode won't
-/// build, as the runtime does), and additionally checked for a Unicode engine
-/// too large to ever compile. Returns `None` for patterns that are cheap or
-/// that don't parse (unparseable regexes never reach the engine caches and
-/// belong to other validators).
-fn regex_memory_issue(pattern: &str) -> Option<RegexMemoryIssue> {
-    // NFA size only escapes the O(pattern length) regime through counted
-    // repetition, so brace-free patterns can't approach the budget: the
-    // largest one in the corpus compiles to 8.8 KB resident (~15x headroom).
-    if !pattern.contains('{') {
-        return None;
-    }
-    regex_syntax::parse(pattern).ok()?;
-    let ascii = regex_ascii_compatible(pattern);
-    let resident = if ascii {
-        engine_nfa_bytes(pattern, true).or_else(|| engine_nfa_bytes(pattern, false))
-    } else {
-        engine_nfa_bytes(pattern, false)
-    };
-    match resident {
-        None => Some(RegexMemoryIssue::NeverCompiles),
-        Some(bytes) if bytes > REGEX_NFA_BUDGET_BYTES => Some(RegexMemoryIssue::OverBudget(bytes)),
-        Some(_) if ascii && engine_nfa_bytes(pattern, false).is_none() => {
-            Some(RegexMemoryIssue::UnicodeDegrades)
-        }
-        Some(_) => None,
-    }
-}
-
-/// The `regex:` field of a condition plus its case-insensitivity flag, for
-/// every condition type that hands a regex to the shared engine caches.
-fn condition_regex(condition: &Condition) -> Option<(&str, bool)> {
-    match condition {
-        Condition::Symbol(SymbolQuery { regex, .. }) => regex.as_deref().map(|r| (r, false)),
-        Condition::Text(TextQuery {
-            regex,
-            case_insensitive,
-            ..
-        })
-        | Condition::Raw(RawQuery {
-            regex,
-            case_insensitive,
-            ..
-        })
-        | Condition::Encoded(EncodedQuery {
-            regex,
-            case_insensitive,
-            ..
-        })
-        | Condition::Comment(CommentQuery {
-            regex,
-            case_insensitive,
-            ..
-        })
-        | Condition::Literal(LiteralQuery {
-            regex,
-            case_insensitive,
-            ..
-        })
-        | Condition::TreeSitter(TreeSitterQuery {
-            regex,
-            case_insensitive,
-            ..
-        })
-        | Condition::Section(SectionQuery {
-            regex,
-            case_insensitive,
-            ..
-        })
-        | Condition::Path(PathQuery {
-            regex,
-            case_insensitive,
-            ..
-        })
-        | Condition::Kv(KvQuery {
-            regex,
-            case_insensitive,
-            ..
-        }) => regex.as_deref().map(|r| (r, *case_insensitive)),
-        _ => None,
-    }
-}
-
-/// Detect rule regexes whose compiled engines hog memory.
-///
-/// Every distinct `regex:` in a rule — including `unless:`, `downgrade:`, and
-/// `not:` exception legs — compiles into the process-global engine stores at
-/// evaluation time, and counted repetitions over broad classes unroll into
-/// one NFA state per repetition: a `[\s\S]{0,3000}` gap-span costs hundreds
-/// of KB resident and scans slower, where two small atoms joined by a
-/// `near_lines:`/`near_bytes:` composite express the same detection for a few
-/// KB. Also calls out patterns so large an engine cannot compile them at all
-/// under the runtime ceiling, which silently loses detection.
-pub(crate) fn find_memory_hungry_regex_patterns(
-    traits: &[TraitDefinition],
-    composites: &[CompositeTrait],
-    warnings: &mut Vec<String>,
-) {
-    // Every regex in rule order, then measured in parallel: each measurement
-    // compiles NFAs, which made this ~15s of the load when run one by one.
-    let regexes = rule_regexes(traits, composites);
-
-    // Measured once per distinct pattern: the same regex recurs across many
-    // rules, and each measurement compiles NFAs.
-    let mut slot_of: HashMap<(&str, bool), usize> = HashMap::new();
-    let mut distinct: Vec<(&str, bool)> = Vec::new();
-    let slots: Vec<usize> = regexes
-        .iter()
-        .map(|r| {
-            *slot_of
-                .entry((r.pattern, r.case_insensitive))
-                .or_insert_with(|| {
-                    distinct.push((r.pattern, r.case_insensitive));
-                    distinct.len() - 1
-                })
-        })
-        .collect();
-    let facts = super::facts_cache::active();
-    let issues: Vec<Option<RegexMemoryIssue>> = distinct
-        .par_iter()
-        .map(|&(pattern, case_insensitive)| {
-            // Measure what evaluation compiles: `lazy_regex` prepends `(?i)`.
-            let measure = || {
-                if case_insensitive {
-                    regex_memory_issue(&format!("(?i){pattern}"))
-                } else {
-                    regex_memory_issue(pattern)
-                }
-            };
-            match &facts {
-                Some(facts) => facts.memoized(
-                    super::facts_cache::key(
-                        "regex-memory",
-                        &[pattern.as_bytes(), &[u8::from(case_insensitive)]],
-                    ),
-                    measure,
-                ),
-                None => measure(),
-            }
-        })
-        .collect();
-
-    for (r, slot) in regexes.iter().zip(slots) {
-        let Some(issue) = &issues[slot] else {
-            continue;
-        };
-        let (rule, place, pattern) = (r.rule(), r.place, r.pattern);
-        let split_hint = "replace the counted run with a loop plus length_min \
-                          (e.g. `[A-Za-z0-9]+` + `length_min: 4000`), or split the wide gap \
-                          into atomic traits joined by a near_lines/near_bytes composite";
-        warnings.push(match *issue {
-            RegexMemoryIssue::OverBudget(bytes) => format!(
-                "Regex memory: {rule} compiles '{pattern}' in its {place} to a {} KB NFA \
-                 (budget {} KB) — {split_hint}",
-                bytes / 1024,
-                REGEX_NFA_BUDGET_BYTES / 1024,
-            ),
-            RegexMemoryIssue::NeverCompiles => format!(
-                "Regex memory: {rule} has pattern '{pattern}' in its {place} beyond the \
-                 {} MB engine compile limit — no engine can be built, so it never matches; \
-                 {split_hint}",
-                crate::composite_rules::evaluators::REGEX_SIZE_LIMIT >> 20,
-            ),
-            RegexMemoryIssue::UnicodeDegrades => format!(
-                "Regex memory: {rule} has pattern '{pattern}' in its {place} whose Unicode \
-                 engine exceeds the {} MB compile limit — matching silently degrades to no-match \
-                 on non-ASCII content; {split_hint}",
-                crate::composite_rules::evaluators::REGEX_SIZE_LIMIT >> 20,
-            ),
-        });
-    }
-}
+mod regex_memory;
+use regex_memory::condition_regex;
+pub(crate) use regex_memory::find_memory_hungry_regex_patterns;
+#[cfg(test)]
+use regex_memory::{REGEX_NFA_BUDGET_BYTES, RegexMemoryIssue, regex_memory_issue};
 
 /// Minimum literal length to recommend `text` over `raw` for binary types.
 /// Shorter substrings are too common in binary data to reliably match via extracted strings.
@@ -1629,25 +1403,63 @@ fn find_uncompilable_ast_queries_with_parallel(
                 for_each_downgrade_ast_query(downgrade, &mut visit);
             }
         }
-        compiled = pending
+        // Compile declared grammar/query pairs in parallel — longest queries
+        // first with fine-grained work stealing so multi-dozen-KB queries do
+        // not form a single-threaded tail — and publish every successfully
+        // compiled query into the runtime AST query cache so fixture analysis
+        // does not compile the same queries a second time.
+        let mut pending_sorted: Vec<(String, String)> = pending.into_iter().collect();
+        pending_sorted.sort_unstable_by_key(|(_, q)| std::cmp::Reverse(q.len()));
+        let results: Vec<(
+            (String, String),
+            Result<(), String>,
+            Option<crate::composite_rules::evaluators::PrecompiledAstQuery>,
+        )> = pending_sorted
             .into_par_iter()
+            .with_max_len(1)
             .map(|(language, query)| {
-                let compile = || {
-                    filefacts::validate_source_query(&language, &query).map_err(|e| e.to_string())
-                };
+                let mut precompiled = None;
                 let outcome = match &facts {
                     Some(facts) => facts.memoized(
                         super::facts_cache::key(
                             "ast-query-v2",
                             &[language.as_bytes(), query.as_bytes()],
                         ),
-                        compile,
+                        || match crate::composite_rules::evaluators::compile_source_query_for_cache(
+                            &language, &query,
+                        ) {
+                            Ok(built) => {
+                                precompiled = Some(built);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        },
                     ),
-                    None => compile(),
+                    None => {
+                        match crate::composite_rules::evaluators::compile_source_query_for_cache(
+                            &language, &query,
+                        ) {
+                            Ok(built) => {
+                                precompiled = Some(built);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                 };
-                ((language, query), outcome)
+                ((language, query), outcome, precompiled)
             })
             .collect();
+        let mut to_cache = Vec::new();
+        for (key, outcome, precompiled) in results {
+            compiled.insert(key, outcome);
+            if let Some(entry) = precompiled {
+                to_cache.push(entry);
+            }
+        }
+        if !to_cache.is_empty() {
+            crate::composite_rules::evaluators::insert_precompiled_queries(to_cache);
+        }
     }
     let mut check = |kind: &str,
                      id: &str,

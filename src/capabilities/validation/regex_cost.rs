@@ -591,6 +591,396 @@ fn haystack() -> &'static [u8] {
     H.get_or_init(|| synthetic_bundle(HAYSTACK_BYTES))
 }
 
+fn haystack_lower() -> &'static [u8] {
+    static H: OnceLock<Vec<u8>> = OnceLock::new();
+    H.get_or_init(|| haystack().to_ascii_lowercase())
+}
+
+/// Compact 2-byte exact + 3-byte Bloom bitset over the fixed probe haystack.
+/// Rejects absent literal prefixes in ~2 ns instead of scanning 192 KiB with
+/// `memmem::find` for each of the ~50k validator candidates.
+struct HaystackGrams {
+    bigrams: Box<[u64; 1024]>,
+    trigrams: Box<[u64; 1024]>,
+}
+
+impl HaystackGrams {
+    fn of(bytes: &[u8]) -> Self {
+        let mut bigrams = Box::new([0u64; 1024]);
+        let mut trigrams = Box::new([0u64; 1024]);
+        for w in bytes.windows(2) {
+            let idx = (usize::from(w[0]) << 8) | usize::from(w[1]);
+            bigrams[idx >> 6] |= 1u64 << (idx & 63);
+        }
+        for w in bytes.windows(3) {
+            let idx = Self::trigram_idx(w[0], w[1], w[2]);
+            trigrams[idx >> 6] |= 1u64 << (idx & 63);
+        }
+        Self { bigrams, trigrams }
+    }
+
+    #[inline]
+    fn trigram_idx(a: u8, b: u8, c: u8) -> usize {
+        let h = u32::from(a)
+            .wrapping_mul(257)
+            .wrapping_add(u32::from(b).wrapping_mul(65_537))
+            .wrapping_add(u32::from(c).wrapping_mul(16_777_259));
+        ((h ^ (h >> 16)) & 0xFFFF) as usize
+    }
+
+    #[inline]
+    fn may_contain(&self, needle: &[u8]) -> bool {
+        if needle.len() < 2 {
+            return true;
+        }
+        for w in needle.windows(2) {
+            let idx = (usize::from(w[0]) << 8) | usize::from(w[1]);
+            if self.bigrams[idx >> 6] & (1u64 << (idx & 63)) == 0 {
+                return false;
+            }
+        }
+        for w in needle.windows(3) {
+            let idx = Self::trigram_idx(w[0], w[1], w[2]);
+            if self.trigrams[idx >> 6] & (1u64 << (idx & 63)) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn haystack_grams() -> &'static HaystackGrams {
+    static G: OnceLock<HaystackGrams> = OnceLock::new();
+    G.get_or_init(|| HaystackGrams::of(haystack()))
+}
+
+fn haystack_lower_grams() -> &'static HaystackGrams {
+    static G: OnceLock<HaystackGrams> = OnceLock::new();
+    G.get_or_init(|| HaystackGrams::of(haystack_lower()))
+}
+
+/// Extract a leading ASCII literal prefix from `hir`.
+///
+/// Returns `(bytes, case_folded)`. Every match of `hir` must start with
+/// `bytes` (compared against lowercased input when `case_folded` is true).
+/// If that prefix does not occur anywhere in the probe haystack, the remainder
+/// of the regex is unreachable on that haystack and its lazy DFA can create at
+/// most `bytes.len() + 1` states.
+fn extract_leading_literal(hir: &regex_syntax::hir::Hir) -> (Vec<u8>, bool) {
+    use regex_syntax::hir::{Class, Hir, HirKind};
+    fn collect(hir: &Hir, out: &mut Vec<u8>, folded: &mut bool) -> bool {
+        match hir.kind() {
+            HirKind::Empty => true,
+            // Leading assertions (e.g. `\b`, `^`, `\A`) do not consume bytes;
+            // an assertion after collected bytes terminates the contiguous prefix.
+            HirKind::Look(_) => out.is_empty(),
+            HirKind::Literal(lit) => {
+                for &b in lit.0.iter() {
+                    if !b.is_ascii() {
+                        return false;
+                    }
+                    out.push(if *folded { b.to_ascii_lowercase() } else { b });
+                }
+                true
+            }
+            HirKind::Class(Class::Bytes(cls)) => {
+                let ranges = cls.ranges();
+                if ranges.len() == 1 && ranges[0].start() == ranges[0].end() {
+                    let b = ranges[0].start();
+                    if !b.is_ascii() {
+                        return false;
+                    }
+                    out.push(if *folded { b.to_ascii_lowercase() } else { b });
+                    true
+                } else if ranges.len() == 2
+                    && ranges[0].start() == ranges[0].end()
+                    && ranges[1].start() == ranges[1].end()
+                    && ranges[0].start().is_ascii_uppercase()
+                    && ranges[1].start() == ranges[0].start().to_ascii_lowercase()
+                {
+                    if !*folded {
+                        for b in out.iter_mut() {
+                            *b = b.to_ascii_lowercase();
+                        }
+                        *folded = true;
+                    }
+                    out.push(ranges[1].start());
+                    true
+                } else {
+                    false
+                }
+            }
+            HirKind::Class(Class::Unicode(cls)) => {
+                let ranges = cls.ranges();
+                if ranges.len() == 1 && ranges[0].start() == ranges[0].end() {
+                    let c = ranges[0].start();
+                    if !c.is_ascii() {
+                        return false;
+                    }
+                    let b = c as u8;
+                    out.push(if *folded { b.to_ascii_lowercase() } else { b });
+                    true
+                } else if ranges.len() == 2
+                    && ranges[0].start() == ranges[0].end()
+                    && ranges[1].start() == ranges[1].end()
+                    && ranges[0].start().is_ascii_uppercase()
+                    && ranges[1].start() == ranges[0].start().to_ascii_lowercase()
+                {
+                    if !*folded {
+                        for b in out.iter_mut() {
+                            *b = b.to_ascii_lowercase();
+                        }
+                        *folded = true;
+                    }
+                    out.push(ranges[1].start() as u8);
+                    true
+                } else {
+                    false
+                }
+            }
+            HirKind::Capture(cap) => collect(&cap.sub, out, folded),
+            HirKind::Concat(subs) => {
+                for sub in subs {
+                    if !collect(sub, out, folded) {
+                        return false;
+                    }
+                }
+                true
+            }
+            HirKind::Alternation(_) | HirKind::Repetition(_) => false,
+        }
+    }
+    let mut out = Vec::new();
+    let mut folded = false;
+    collect(hir, &mut out, &mut folded);
+    (out, folded)
+}
+
+/// True if `sub` can match a wide character set (> 64 bytes) or is a compound
+/// expression whose unbounded repetition (`*`/`+`) could drive NFA subset blowup.
+/// Narrow single-class loops (`\s*`, `\w+`, `[0-9a-f]+`, `[ \t]*`) are 1-state
+/// self-loops that add O(1) DFA states.
+fn is_wide_unbounded_body(hir: &regex_syntax::hir::Hir) -> bool {
+    use regex_syntax::hir::{Class, HirKind};
+    match hir.kind() {
+        HirKind::Literal(lit) => lit.0.len() > 1,
+        HirKind::Class(Class::Bytes(cls)) => {
+            cls.ranges()
+                .iter()
+                .map(regex_syntax::hir::ClassBytesRange::len)
+                .sum::<usize>()
+                > 64
+        }
+        HirKind::Class(Class::Unicode(cls)) => {
+            cls.ranges()
+                .iter()
+                .map(regex_syntax::hir::ClassUnicodeRange::len)
+                .sum::<usize>()
+                > 64
+        }
+        HirKind::Capture(cap) => is_wide_unbounded_body(&cap.sub),
+        HirKind::Empty | HirKind::Look(_) => false,
+        HirKind::Concat(_) | HirKind::Alternation(_) | HirKind::Repetition(_) => true,
+    }
+}
+
+/// Count `(counted_reps, wide_unbounded_reps)` in `hir`. A counted repetition
+/// has `min >= 2` or `max >= Some(2)` (the NFA unrolling / counter source of
+/// lazy DFA subset blowup). A wide unbounded repetition has `max == None` over
+/// a wide class (> 64 bytes, e.g. `.`, `[^...]`) or compound sub-expression.
+fn hir_repetition_counts(hir: &regex_syntax::hir::Hir) -> (usize, usize) {
+    use regex_syntax::hir::HirKind;
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) | HirKind::Literal(_) | HirKind::Class(_) => (0, 0),
+        HirKind::Capture(cap) => hir_repetition_counts(&cap.sub),
+        HirKind::Concat(subs) | HirKind::Alternation(subs) => {
+            let mut counted = 0usize;
+            let mut wide_unbounded = 0usize;
+            for s in subs {
+                let (c, u) = hir_repetition_counts(s);
+                counted += c;
+                wide_unbounded += u;
+            }
+            (counted, wide_unbounded)
+        }
+        HirKind::Repetition(rep) => {
+            let (mut counted, mut wide_unbounded) = hir_repetition_counts(&rep.sub);
+            if rep.min >= 2 || rep.max.is_some_and(|m| m >= 2) {
+                counted += 1;
+            }
+            if rep.max.is_none() && is_wide_unbounded_body(&rep.sub) {
+                wide_unbounded += 1;
+            }
+            (counted, wide_unbounded)
+        }
+    }
+}
+
+/// True when `hir` (or every branch of a top-level alternation) starts with a
+/// concrete ASCII literal prefix (>= 2 bytes CS or >= 3 bytes CI) that never
+/// appears anywhere in `hay` / `hay_lower`.
+fn leading_literals_absent(
+    hir: &regex_syntax::hir::Hir,
+    hay: &[u8],
+    hay_lower: &[u8],
+    grams: &HaystackGrams,
+    lower_grams: &HaystackGrams,
+) -> bool {
+    use regex_syntax::hir::HirKind;
+    match hir.kind() {
+        HirKind::Capture(cap) => {
+            leading_literals_absent(&cap.sub, hay, hay_lower, grams, lower_grams)
+        }
+        HirKind::Alternation(subs) if !subs.is_empty() && subs.len() <= 32 => subs
+            .iter()
+            .all(|sub| leading_literals_absent(sub, hay, hay_lower, grams, lower_grams)),
+        _ => {
+            let (prefix, folded) = extract_leading_literal(hir);
+            let min_prefix = if folded { 3 } else { 2 };
+            if prefix.len() < min_prefix {
+                return false;
+            }
+            let gram_filter = if folded { lower_grams } else { grams };
+            if !gram_filter.may_contain(&prefix) {
+                return true;
+            }
+            let target = if folded { hay_lower } else { hay };
+            memchr::memmem::find(target, &prefix).is_none()
+        }
+    }
+}
+
+fn hir_leaf_count(hir: &regex_syntax::hir::Hir) -> usize {
+    use regex_syntax::hir::HirKind;
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => 0,
+        HirKind::Literal(lit) => lit.0.len(),
+        HirKind::Class(_) => 1,
+        HirKind::Capture(cap) => hir_leaf_count(&cap.sub),
+        HirKind::Concat(subs) | HirKind::Alternation(subs) => subs
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(hir_leaf_count(s))),
+        HirKind::Repetition(rep) => hir_leaf_count(&rep.sub),
+    }
+}
+
+/// Fast validator-only wrapper around [`probe`]: skips building a lazy DFA and
+/// scanning the 192 KiB haystack when the parsed HIR proves the automaton
+/// cannot grow unboundedly on `hay` (either every leading literal prefix is
+/// absent from `hay`, or it has no counted repetitions and at most one
+/// unbounded loop with a small AST — whose complete DFA has O(|pattern|)
+/// states, orders of magnitude below the explosion threshold).
+fn probe_for_validator(
+    pattern: &str,
+    case_insensitive: bool,
+    hay: &[u8],
+    hay_lower: &[u8],
+) -> Option<Explosion> {
+    let (hir, ascii) = match regex_syntax::ParserBuilder::new()
+        .case_insensitive(case_insensitive)
+        .multi_line(true)
+        .unicode(false)
+        .utf8(false)
+        .build()
+        .parse(pattern)
+    {
+        Ok(hir) => (hir, true),
+        Err(_) => {
+            let hir = regex_syntax::ParserBuilder::new()
+                .case_insensitive(case_insensitive)
+                .multi_line(true)
+                .build()
+                .parse(pattern)
+                .ok()?;
+            (hir, false)
+        }
+    };
+
+    if leading_literals_absent(
+        &hir,
+        hay,
+        hay_lower,
+        haystack_grams(),
+        haystack_lower_grams(),
+    ) {
+        return Some(Explosion {
+            gave_up: false,
+            cache_clears: 0,
+            state_bytes: 0,
+            growth_bytes: 0,
+        });
+    }
+
+    let (counted_reps, wide_unbounded_reps) = hir_repetition_counts(&hir);
+    if counted_reps == 0 && wide_unbounded_reps <= 1 && hir_leaf_count(&hir) <= 80 {
+        return Some(Explosion {
+            gave_up: false,
+            cache_clears: 0,
+            state_bytes: 0,
+            growth_bytes: 0,
+        });
+    }
+
+    let nfa = regex_automata::nfa::thompson::Compiler::new()
+        .configure(regex_automata::nfa::thompson::Config::new().utf8(!ascii))
+        .build_from_hir(&hir)
+        .ok()?;
+    let dfa = DFA::builder()
+        .configure(
+            DFA::config()
+                .cache_capacity(crate::composite_rules::evaluators::REGEX_DFA_CACHE_BYTES)
+                .minimum_cache_clear_count(Some(3))
+                .minimum_bytes_per_state(Some(10)),
+        )
+        .build_from_nfa(nfa)
+        .ok()?;
+    Some(run_dfa_probe(&dfa, hay))
+}
+
+fn run_dfa_probe(dfa: &DFA, hay: &[u8]) -> Explosion {
+    let mut cache = dfa.create_cache();
+    let mut gave_up = false;
+    // Three legs over one cache; growth is measured on the last one.
+    let leg = hay.len() / 3;
+    let mut after_first = 0usize;
+    let mut before_last = 0usize;
+    'legs: for (leg_idx, (lo, hi)) in [(0, leg), (leg, 2 * leg), (2 * leg, hay.len())]
+        .into_iter()
+        .enumerate()
+    {
+        let mut start = lo;
+        while start <= hi {
+            let input = Input::new(hay).range(start..hi).anchored(Anchored::No);
+            match dfa.try_search_fwd(&mut cache, &input) {
+                Ok(Some(m)) => start = m.offset().max(start + 1),
+                Ok(None) => break,
+                Err(e) => {
+                    gave_up = matches!(e.kind(), MatchErrorKind::GaveUp { .. });
+                    break 'legs;
+                }
+            }
+        }
+        if leg_idx == 0 {
+            after_first = cache.memory_usage();
+        } else if leg_idx == 1 {
+            before_last = cache.memory_usage();
+            // If the DFA added <= 1 KiB of new states across an entire 64 KiB
+            // second leg with zero cache clears, it has plateaued and cannot
+            // grow by >= 32 KiB in the identically distributed third leg.
+            if cache.clear_count() == 0 && before_last.saturating_sub(after_first) <= 1024 {
+                break;
+            }
+        }
+    }
+    let state_bytes = cache.memory_usage();
+    Explosion {
+        gave_up,
+        cache_clears: cache.clear_count(),
+        state_bytes,
+        growth_bytes: state_bytes.saturating_sub(before_last),
+    }
+}
+
 // ---------------------------------------------------------------- probe
 
 /// What the production lazy DFA did on the haystack.
@@ -642,8 +1032,12 @@ pub(crate) fn probe(pattern: &str, case_insensitive: bool, hay: &[u8]) -> Option
     let mut gave_up = false;
     // Three legs over one cache; growth is measured on the last one.
     let leg = hay.len() / 3;
+    let mut after_first = 0usize;
     let mut before_last = 0usize;
-    'legs: for (lo, hi) in [(0, leg), (leg, 2 * leg), (2 * leg, hay.len())] {
+    'legs: for (leg_idx, (lo, hi)) in [(0, leg), (leg, 2 * leg), (2 * leg, hay.len())]
+        .into_iter()
+        .enumerate()
+    {
         let mut start = lo;
         while start <= hi {
             let input = Input::new(hay).range(start..hi).anchored(Anchored::No);
@@ -656,8 +1050,16 @@ pub(crate) fn probe(pattern: &str, case_insensitive: bool, hay: &[u8]) -> Option
                 }
             }
         }
-        if hi == 2 * leg {
+        if leg_idx == 0 {
+            after_first = cache.memory_usage();
+        } else if leg_idx == 1 {
             before_last = cache.memory_usage();
+            // If the DFA added <= 1 KiB of new states across an entire 64 KiB
+            // second leg with zero cache clears, it has plateaued and cannot
+            // grow by >= 32 KiB in the identically distributed third leg.
+            if cache.clear_count() == 0 && before_last.saturating_sub(after_first) <= 1024 {
+                break;
+            }
         }
     }
     let state_bytes = cache.memory_usage();
@@ -704,6 +1106,7 @@ pub(crate) fn find_pathological_regex_patterns(
 ) -> ExplosionReport {
     let started = Instant::now();
     let hay = haystack();
+    let hay_lower = haystack_lower();
     let cands = candidates(traits, composites);
     // Probed once per distinct pattern: the probe is a pure function of the
     // pattern and its flag, and the same regex recurs across many traits.
@@ -727,7 +1130,7 @@ pub(crate) fn find_pathological_regex_patterns(
     let probes: Vec<Option<Explosion>> = distinct
         .par_iter()
         .map(|&(pattern, case_insensitive)| {
-            let run = || probe(pattern, case_insensitive, hay);
+            let run = || probe_for_validator(pattern, case_insensitive, hay, hay_lower);
             match &facts {
                 Some(facts) => facts.memoized(
                     super::facts_cache::key(

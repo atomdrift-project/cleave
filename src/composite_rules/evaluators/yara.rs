@@ -504,6 +504,32 @@ fn mandatory_hex_atoms(segments: &[HexSegment]) -> Option<Vec<HexAtom<'_>>> {
     best
 }
 
+/// Extract a sound set of mandatory fixed-byte atoms (`>= 4` bytes each,
+/// excluding uniform padding runs like `00 00 00 00`) for prefiltering unpinned
+/// `Condition::Hex` traits across a file. If `Some(atoms)` is returned, any
+/// match of `pattern` anywhere in a file must contain at least one byte
+/// sequence in `atoms`.
+pub(crate) fn extract_hex_gate_atoms(pattern: &str) -> Option<Vec<Vec<u8>>> {
+    let segments = parse_hex_pattern(pattern).ok()?;
+    if segments.is_empty() {
+        return None;
+    }
+    let is_useful = |bytes: &[u8]| bytes.len() >= 4 && !bytes.iter().all(|&b| b == bytes[0]);
+    let top = extract_best_atom(&segments);
+    let stronger = mandatory_hex_atoms(&segments).filter(|atoms| {
+        !atoms.is_empty()
+            && atoms.iter().all(|a| is_useful(a.bytes))
+            && top.is_none_or(|t| atoms.iter().all(|a| a.bytes.len() > t.len()))
+    });
+    if let Some(atoms) = stronger {
+        let mut out: Vec<Vec<u8>> = atoms.into_iter().map(|a| a.bytes.to_vec()).collect();
+        out.sort_unstable();
+        out.dedup();
+        return Some(out);
+    }
+    top.filter(|b| is_useful(b)).map(|b| vec![b.to_vec()])
+}
+
 /// Enumerate real matches from mandatory branch anchors, retaining the first
 /// `limit` starts in file order. Wildcards and variable gaps before each atom
 /// produce a range of possible starts; verify the complete original pattern at

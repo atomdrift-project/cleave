@@ -268,10 +268,19 @@ impl SymbolMatchIndex {
         }
     }
 
-    /// Legacy entry point — returns only the matched trait indices.
-    /// Prefer `find_matches_with_evidence`.
+    /// Presence-only match sweep over `symbols`: skips `Evidence` construction
+    /// and breaks out of each regex's symbol loop on the first match.
     pub(crate) fn find_matches(&self, symbols: &[&str]) -> FxHashSet<usize> {
-        self.find_matches_with_evidence(symbols).0
+        const PARALLEL_THRESHOLD: usize = 4096;
+        if symbols.len() >= PARALLEL_THRESHOLD
+            && crate::rayon_nest::inner_work_parallel()
+            && (self.substr_automaton.is_some()
+                || self.regex_literal_automaton.is_some()
+                || !self.regex_fallback_regexes.is_empty())
+        {
+            return self.find_matches_parallel_inner(symbols, false).0;
+        }
+        self.find_matches_sequential_inner(symbols, false).0
     }
 
     /// Emit one Evidence for (trait_idx, symbol) into `evidence`, respecting the
@@ -312,14 +321,15 @@ impl SymbolMatchIndex {
                 || self.regex_literal_automaton.is_some()
                 || !self.regex_fallback_regexes.is_empty())
         {
-            return self.find_matches_parallel(symbols);
+            return self.find_matches_parallel_inner(symbols, true);
         }
-        self.find_matches_sequential(symbols)
+        self.find_matches_sequential_inner(symbols, true)
     }
 
-    pub(super) fn find_matches_sequential(
+    pub(super) fn find_matches_sequential_inner(
         &self,
         symbols: &[&str],
+        collect_evidence: bool,
     ) -> (FxHashSet<usize>, FxHashMap<usize, Vec<Evidence>>) {
         let mut matched: FxHashSet<usize> = FxHashSet::default();
         let mut evidence: FxHashMap<usize, Vec<Evidence>> = FxHashMap::default();
@@ -357,7 +367,9 @@ impl SymbolMatchIndex {
             if let Some(trait_indices) = self.exact_symbols.get(normalized) {
                 for &trait_idx in trait_indices {
                     matched.insert(trait_idx);
-                    Self::push_evidence(&mut evidence, trait_idx, symbol);
+                    if collect_evidence {
+                        Self::push_evidence(&mut evidence, trait_idx, symbol);
+                    }
                 }
             }
 
@@ -368,7 +380,9 @@ impl SymbolMatchIndex {
                     // Safety: idx from AC always < substr_to_traits.len().
                     for &trait_idx in &self.substr_to_traits[idx] {
                         matched.insert(trait_idx);
-                        Self::push_evidence(&mut evidence, trait_idx, symbol);
+                        if collect_evidence {
+                            Self::push_evidence(&mut evidence, trait_idx, symbol);
+                        }
                     }
                 }
             }
@@ -455,13 +469,20 @@ impl SymbolMatchIndex {
         }
         for group in regex_candidates.chunk_by(|a, b| a.0 == b.0) {
             let trait_idx = group[0].0;
+            if !collect_evidence && matched.contains(&trait_idx) {
+                continue;
+            }
             if let Some(re) = self.trait_regex(trait_idx) {
                 re.with_scratch(|cache| {
                     for &(_, pos) in group {
                         let symbol = symbols[pos as usize];
                         if re.is_match_cached(normalize(symbol), cache) {
                             matched.insert(trait_idx);
-                            Self::push_evidence(&mut evidence, trait_idx, symbol);
+                            if collect_evidence {
+                                Self::push_evidence(&mut evidence, trait_idx, symbol);
+                            } else {
+                                break;
+                            }
                         }
                     }
                 });
@@ -473,6 +494,9 @@ impl SymbolMatchIndex {
         // being re-entered per symbol.
         if !symbols.is_empty() {
             for (fi, &trait_idx) in self.regex_fallback_traits.iter().enumerate() {
+                if !collect_evidence && matched.contains(&trait_idx) {
+                    continue;
+                }
                 let gated = fallback_gated(fi);
                 let nominated: &[(u32, u32)] = if gated {
                     let nominated = fallback_nominated(fi);
@@ -487,30 +511,43 @@ impl SymbolMatchIndex {
                     continue;
                 };
                 re.with_matcher(|is_match| {
-                    let mut check = |symbol: &str| {
+                    let mut check = |symbol: &str| -> bool {
                         let normalized = normalize(symbol);
                         if !normalized.is_empty() && is_match(normalized) {
                             matched.insert(trait_idx);
-                            Self::push_evidence(&mut evidence, trait_idx, symbol);
+                            if collect_evidence {
+                                Self::push_evidence(&mut evidence, trait_idx, symbol);
+                            } else {
+                                return true;
+                            }
                         }
+                        false
                     };
                     if gated {
                         for &(_, pos) in nominated {
-                            check(symbols[pos as usize]);
+                            if check(symbols[pos as usize]) {
+                                break;
+                            }
                         }
                     } else {
                         for &symbol in symbols {
-                            check(symbol);
+                            if check(symbol) {
+                                break;
+                            }
                         }
                     }
                 });
             }
         }
 
-        let evidence: FxHashMap<usize, Vec<Evidence>> = evidence
-            .into_iter()
-            .map(|(k, v)| (k, deduplicate_evidence(v)))
-            .collect();
+        let evidence: FxHashMap<usize, Vec<Evidence>> = if collect_evidence {
+            evidence
+                .into_iter()
+                .map(|(k, v)| (k, deduplicate_evidence(v)))
+                .collect()
+        } else {
+            FxHashMap::default()
+        };
 
         (matched, evidence)
     }
@@ -534,34 +571,41 @@ impl SymbolMatchIndex {
     /// Parallel scan: chunks the symbol list across rayon workers and merges
     /// per-chunk (matched, evidence) results. Only used when the symbol set is
     /// large enough to amortize the merge cost.
-    pub(super) fn find_matches_parallel(
+    pub(super) fn find_matches_parallel_inner(
         &self,
         symbols: &[&str],
+        collect_evidence: bool,
     ) -> (FxHashSet<usize>, FxHashMap<usize, Vec<Evidence>>) {
         let chunk_size = (symbols.len() / rayon::current_num_threads().max(1)).max(512);
         let results: Vec<(FxHashSet<usize>, FxHashMap<usize, Vec<Evidence>>)> = symbols
             .par_chunks(chunk_size)
-            .map(|chunk| self.find_matches_sequential(chunk))
+            .map(|chunk| self.find_matches_sequential_inner(chunk, collect_evidence))
             .collect();
 
         let mut merged_matched: FxHashSet<usize> = FxHashSet::default();
         let mut merged_evidence: FxHashMap<usize, Vec<Evidence>> = FxHashMap::default();
         for (m, e) in results {
             merged_matched.extend(m);
-            for (trait_idx, evs) in e {
-                let entry = merged_evidence.entry(trait_idx).or_default();
-                for ev in evs {
-                    if entry.len() >= MAX_EVIDENCE_PER_TRAIT {
-                        break;
+            if collect_evidence {
+                for (trait_idx, evs) in e {
+                    let entry = merged_evidence.entry(trait_idx).or_default();
+                    for ev in evs {
+                        if entry.len() >= MAX_EVIDENCE_PER_TRAIT {
+                            break;
+                        }
+                        entry.push(ev);
                     }
-                    entry.push(ev);
                 }
             }
         }
-        let merged_evidence: FxHashMap<usize, Vec<Evidence>> = merged_evidence
-            .into_iter()
-            .map(|(k, v)| (k, deduplicate_evidence(v)))
-            .collect();
+        let merged_evidence: FxHashMap<usize, Vec<Evidence>> = if collect_evidence {
+            merged_evidence
+                .into_iter()
+                .map(|(k, v)| (k, deduplicate_evidence(v)))
+                .collect()
+        } else {
+            FxHashMap::default()
+        };
         (merged_matched, merged_evidence)
     }
 

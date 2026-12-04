@@ -358,23 +358,32 @@ impl RuleSources {
         let mut paths = Vec::new();
         let mut directories = Vec::new();
         let mut directory_stamps = Vec::new();
-        let mut symlink_directories: Vec<(usize, PathBuf)> = Vec::new();
+        let mut subtrees: Vec<(PathBuf, Vec<(usize, PathBuf)>)> = Vec::new();
+        // Walk the top two levels serially so `is_rule_source_entry`'s depth-1
+        // filter runs identically and root/top-level directory stamps are taken
+        // before their subtrees are listed; then walk each depth-2 subtree in
+        // parallel across up to `SNAPSHOT_READERS` threads.
+        let mut top_symlinks: Vec<(usize, PathBuf)> = Vec::new();
         for entry in walkdir::WalkDir::new(&root)
+            .max_depth(2)
             .follow_links(true)
             .sort_by_file_name()
             .into_iter()
             .filter_entry(crate::traits_repo::is_rule_source_entry)
         {
             let entry = entry?;
-            symlink_directories.retain(|(depth, _)| *depth < entry.depth());
+            top_symlinks.retain(|(depth, _)| *depth < entry.depth());
             let relative = entry.path().strip_prefix(&root)?.to_path_buf();
             if entry.file_type().is_dir() {
                 if entry.depth() > 0 && entry.path_is_symlink() {
-                    symlink_directories.push((entry.depth(), relative.clone()));
+                    top_symlinks.push((entry.depth(), relative.clone()));
                 }
-                // Before the walk lists it, which happens on the next step.
-                directory_stamps.push(entry.metadata().ok().as_ref().and_then(Stamp::of));
-                directories.push(relative);
+                if entry.depth() == 2 {
+                    subtrees.push((entry.into_path(), top_symlinks.clone()));
+                } else {
+                    directory_stamps.push(entry.metadata().ok().as_ref().and_then(Stamp::of));
+                    directories.push(relative);
+                }
             } else if entry.file_type().is_file() {
                 let compressed = entry.path().extension().is_some_and(|e| e == "zst");
                 let source_path = if compressed {
@@ -391,7 +400,7 @@ impl RuleSources {
                         relative,
                         source_path.strip_prefix(&root)?.to_path_buf(),
                         compressed,
-                        symlink_directories
+                        top_symlinks
                             .iter()
                             .map(|(_, p)| p.clone())
                             .collect::<Vec<_>>(),
@@ -399,6 +408,85 @@ impl RuleSources {
                 }
             }
         }
+        let walk_subtree = |(sub_root, base_symlinks): (PathBuf, Vec<(usize, PathBuf)>)| -> Result<(
+            Vec<(PathBuf, PathBuf, bool, Vec<PathBuf>)>,
+            Vec<PathBuf>,
+            Vec<Option<Stamp>>,
+        )> {
+            let mut sub_paths = Vec::new();
+            let mut sub_dirs = Vec::new();
+            let mut sub_stamps = Vec::new();
+            let mut symlinks = base_symlinks;
+            for entry in walkdir::WalkDir::new(&sub_root)
+                .follow_links(true)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_entry(|e| {
+                    if e.depth() == 0 || !e.file_type().is_dir() {
+                        return true;
+                    }
+                    let name = e.file_name().to_string_lossy();
+                    !name.starts_with('.') && !name.starts_with('_') && name != "testdata"
+                })
+            {
+                let entry = entry?;
+                let abs_depth = entry.depth() + 2;
+                symlinks.retain(|(depth, _)| *depth < abs_depth);
+                let relative = entry.path().strip_prefix(&root)?.to_path_buf();
+                if entry.file_type().is_dir() {
+                    if entry.depth() > 0 && entry.path_is_symlink() {
+                        symlinks.push((abs_depth, relative.clone()));
+                    }
+                    sub_stamps.push(entry.metadata().ok().as_ref().and_then(Stamp::of));
+                    sub_dirs.push(relative);
+                } else if entry.file_type().is_file() {
+                    let compressed = entry.path().extension().is_some_and(|e| e == "zst");
+                    let source_path = if compressed {
+                        entry.path().with_extension("")
+                    } else {
+                        entry.path().to_path_buf()
+                    };
+                    if matches!(
+                        source_path.extension().and_then(|e| e.to_str()),
+                        Some("yaml" | "yml" | "yar" | "yara" | "yrc")
+                    ) || !compressed && entry.file_name() == "manifest.json"
+                    {
+                        sub_paths.push((
+                            relative,
+                            source_path.strip_prefix(&root)?.to_path_buf(),
+                            compressed,
+                            symlinks.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+                        ));
+                    }
+                }
+            }
+            Ok((sub_paths, sub_dirs, sub_stamps))
+        };
+        let subtree_results: Vec<_> =
+            if rayon::current_thread_index().is_some() || subtrees.len() <= 1 {
+                subtrees
+                    .into_iter()
+                    .map(walk_subtree)
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                let per_reader = subtrees.len().div_ceil(SNAPSHOT_READERS).max(1);
+                subtrees
+                    .into_par_iter()
+                    .with_min_len(per_reader)
+                    .map(walk_subtree)
+                    .collect::<Result<Vec<_>>>()?
+            };
+        for (sub_paths, sub_dirs, sub_stamps) in subtree_results {
+            paths.extend(sub_paths);
+            directories.extend(sub_dirs);
+            directory_stamps.extend(sub_stamps);
+        }
+        // Keep deterministic directory order for TreeStamp regardless of parallel split.
+        let mut dir_pairs: Vec<(PathBuf, Option<Stamp>)> =
+            directories.into_iter().zip(directory_stamps).collect();
+        dir_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let (directories, directory_stamps): (Vec<PathBuf>, Vec<Option<Stamp>>) =
+            dir_pairs.into_iter().unzip();
         let found = paths.len();
         let read_file = |(stored_path, relative_path, compressed, symlink_directories): (
             PathBuf,
@@ -614,20 +702,42 @@ impl RuleSources {
 }
 
 static SOURCES: RwLock<Vec<Arc<RuleSources>>> = RwLock::new(Vec::new());
+/// Single-flight lock for off-pool callers so concurrent startup loads
+/// (e.g. mapper + YARA) read the ~61k rule tree once instead of racing twice.
+static LOAD_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 const MAX_SNAPSHOTS: usize = 8;
 
-/// Reuse the snapshot for this load. Never hold a lock while doing parallel I/O:
-/// nested Rayon work may re-enter this function.
+/// Reuse the snapshot for this load. Never hold a lock while doing parallel I/O
+/// on the Rayon pool: nested Rayon work may re-enter this function.
 pub(crate) fn shared(root: &Path) -> Result<Arc<RuleSources>> {
     let root = fs::canonicalize(root)?;
-    {
+    let lookup = || {
         let snapshots = SOURCES.read();
-        if let Some(snapshot) = snapshots.iter().find(|s| s.root == root) {
-            return Ok(snapshot.clone());
-        }
-        if let Some(view) = snapshots.iter().find_map(|s| s.subtree(&root)) {
-            return Ok(Arc::new(view));
-        }
+        let found = snapshots
+            .iter()
+            .find(|s| s.root == root)
+            .cloned()
+            .or_else(|| {
+                snapshots
+                    .iter()
+                    .find_map(|s| s.subtree(&root))
+                    .map(Arc::new)
+            });
+        drop(snapshots);
+        found
+    };
+    if let Some(snapshot) = lookup() {
+        return Ok(snapshot);
+    }
+    // Off the Rayon pool (normal startup in both `cleave` and `scan`),
+    // serialize cold snapshot reads so mapper + YARA don't read all ~61k
+    // files twice concurrently. On a Rayon worker, skip the lock so nested
+    // parallel I/O cannot deadlock.
+    let _single_flight = rayon::current_thread_index()
+        .is_none()
+        .then(|| LOAD_LOCK.lock());
+    if let Some(snapshot) = lookup() {
+        return Ok(snapshot);
     }
     let snapshot = Arc::new(RuleSources::fresh(&root)?);
     let mut snapshots = SOURCES.write();

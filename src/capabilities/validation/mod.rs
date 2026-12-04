@@ -37,6 +37,7 @@ pub(crate) mod emitted;
 pub(crate) mod facts_cache;
 mod helpers;
 mod patterns;
+mod query_length;
 pub(crate) mod regex_cost;
 mod rule_regexes;
 mod taxonomy;
@@ -178,6 +179,7 @@ pub(crate) use patterns::{
     find_short_pattern_warnings, find_slow_regex_patterns, find_string_literal_should_use_text,
     find_uncompilable_ast_queries,
 };
+pub(crate) use query_length::find_long_queries;
 pub(crate) use regex_cost::find_pathological_regex_patterns;
 
 // Taxonomy validation

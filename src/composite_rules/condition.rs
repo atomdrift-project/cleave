@@ -1540,7 +1540,7 @@ impl PathInput {
                 }
                 // Derived from the bytes, not the path: identical content
                 // reads the same value anywhere.
-                "file.size" | "file.size_bytes" | "file.entropy" => true,
+                "file.size" | "file.size_bytes" | "file.entropy" | "file.sha256" => true,
                 _ => a == b,
             },
             Self::Query(q) => {

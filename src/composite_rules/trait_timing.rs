@@ -244,6 +244,7 @@ mod eval_clock {
         ps
     }
 
+    #[derive(Clone, Copy)]
     pub(crate) enum EvalTimer {
         Tsc(u64),
         Precise(Instant),
@@ -273,10 +274,89 @@ mod eval_clock {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+mod eval_clock {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Counter frequency in Hz from `CNTFRQ_EL0`; 0 = uncalibrated, `u64::MAX` = unavailable.
+    static FREQ_HZ: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    fn cntvct() -> u64 {
+        let v: u64;
+        // SAFETY: `CNTVCT_EL0` is an unprivileged, side-effect-free monotonic
+        // virtual counter readable in EL0 on every AArch64 processor.
+        unsafe {
+            std::arch::asm!(
+                "mrs {}, cntvct_el0",
+                out(reg) v,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        v
+    }
+
+    #[inline]
+    fn cntfrq() -> u64 {
+        let f: u64;
+        // SAFETY: `CNTFRQ_EL0` is an unprivileged, read-only architectural
+        // register reporting the counter frequency in Hz.
+        unsafe {
+            std::arch::asm!(
+                "mrs {}, cntfrq_el0",
+                out(reg) f,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        f
+    }
+
+    fn freq_hz() -> u64 {
+        let cached = FREQ_HZ.load(Ordering::Relaxed);
+        if cached != 0 {
+            return if cached == u64::MAX { 0 } else { cached };
+        }
+        let f = cntfrq();
+        FREQ_HZ.store(if f == 0 { u64::MAX } else { f }, Ordering::Relaxed);
+        f
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum EvalTimer {
+        Cnt(u64),
+        Precise(Instant),
+    }
+
+    impl EvalTimer {
+        #[inline]
+        pub(crate) fn start() -> Self {
+            if freq_hz() != 0 {
+                EvalTimer::Cnt(cntvct())
+            } else {
+                EvalTimer::Precise(Instant::now())
+            }
+        }
+
+        #[inline]
+        pub(crate) fn elapsed(&self) -> Duration {
+            match self {
+                EvalTimer::Cnt(t0) => {
+                    let dt = cntvct().saturating_sub(*t0);
+                    let hz = freq_hz().max(1);
+                    Duration::from_nanos((u128::from(dt) * 1_000_000_000 / u128::from(hz)) as u64)
+                }
+                EvalTimer::Precise(i0) => i0.elapsed(),
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod eval_clock {
     use std::time::{Duration, Instant};
 
+    #[derive(Clone, Copy)]
     pub(crate) enum EvalTimer {
         Precise(Instant),
     }

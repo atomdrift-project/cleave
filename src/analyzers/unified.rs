@@ -662,6 +662,27 @@ impl UnifiedSourceAnalyzer {
                     self.cancellation.as_deref(),
                 ),
             );
+            if self.file_type == FileType::Lua
+                && let Some(ast) =
+                    source_ctx.and_then(crate::analysis_context::AnalysisContext::source_ast)
+                && let Some(decoded) = unpack::lua_constants::decode(ast.source, ast.tree)
+                && let Some(layer) =
+                    crate::analyzers::embedded_code_detector::analyze_decoded_script_layer(
+                        &parent,
+                        &decoded,
+                        0,
+                        FileType::Lua,
+                        &crate::analyzers::Lineage::new(
+                            self.file_type,
+                            Some(vec!["lua-constant-strings".to_string()]),
+                        ),
+                        &self.engine,
+                        0,
+                        false,
+                    )
+            {
+                report.files.push(layer);
+            }
             // Reduce only proved constant decoder calls; retain the original
             // host and expose the result as a separate, bounded source layer.
             if matches!(self.config.name, "javascript" | "typescript")

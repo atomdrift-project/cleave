@@ -52,8 +52,30 @@ pub(crate) fn find_dead_regex_exceptions(
     traits: &[TraitDefinition],
     composites: &[CompositeTrait],
 ) -> Vec<DeadException> {
-    rules(traits, composites)
+    let mut targets = rules_with_not(traits, composites);
+    // Process exception-heavy rules first with fine-grained work stealing so
+    // rules with dozens of `not:` clauses do not clump in one tail chunk.
+    targets.sort_unstable_by_key(|r| {
+        let own_nots: usize = r
+            .conditions
+            .iter()
+            .map(|c| match c {
+                Condition::Text(TextQuery { not, .. })
+                | Condition::Encoded(EncodedQuery { not, .. })
+                | Condition::Comment(CommentQuery { not, .. })
+                | Condition::Raw(RawQuery { not, .. })
+                | Condition::Literal(LiteralQuery { not, .. })
+                | Condition::Kv(KvQuery { not, .. })
+                | Condition::Symbol(SymbolQuery { not, .. }) => not.as_ref().map_or(0, Vec::len),
+                _ => 0,
+            })
+            .sum();
+        let rule_nots = r.not.map_or(0, <[NotException]>::len);
+        std::cmp::Reverse(own_nots + rule_nots * r.conditions.len())
+    });
+    targets
         .par_iter()
+        .with_max_len(1)
         .flat_map_iter(|rule| {
             rule_problems(rule)
                 .into_iter()
@@ -75,6 +97,21 @@ pub(super) struct RuleConditions<'a> {
     pub(super) not: Option<&'a [NotException]>,
 }
 
+fn condition_has_not(condition: &Condition) -> bool {
+    match condition {
+        Condition::Text(TextQuery { not, .. })
+        | Condition::Encoded(EncodedQuery { not, .. })
+        | Condition::Comment(CommentQuery { not, .. })
+        | Condition::Raw(RawQuery { not, .. })
+        | Condition::Literal(LiteralQuery { not, .. })
+        | Condition::Kv(KvQuery { not, .. })
+        | Condition::Symbol(SymbolQuery { not, .. }) => not.as_ref().is_some_and(|n| !n.is_empty()),
+        _ => false,
+    }
+}
+
+/// Every rule, for sibling checks (`is_subjects`) that inspect conditions
+/// without requiring a `not:` clause.
 pub(super) fn rules<'a>(
     traits: &'a [TraitDefinition],
     composites: &'a [CompositeTrait],
@@ -98,6 +135,54 @@ pub(super) fn rules<'a>(
             .chain(downgrade_conditions(c.downgrade.as_ref()))
             .collect(),
         not: c.not.as_deref(),
+    });
+    traits.chain(composites).collect()
+}
+
+fn rules_with_not<'a>(
+    traits: &'a [TraitDefinition],
+    composites: &'a [CompositeTrait],
+) -> Vec<RuleConditions<'a>> {
+    let traits = traits.iter().filter_map(|t| {
+        let has_rule_not = t.not.as_ref().is_some_and(|n| !n.is_empty());
+        let has_cond_not = condition_has_not(&t.r#if)
+            || t.unless.iter().flatten().any(condition_has_not)
+            || downgrade_conditions(t.downgrade.as_ref()).any(condition_has_not);
+        if !has_rule_not && !has_cond_not {
+            return None;
+        }
+        Some(RuleConditions {
+            id: &t.id,
+            file: &t.defined_in,
+            conditions: std::iter::once(&t.r#if)
+                .chain(t.unless.iter().flatten())
+                .chain(downgrade_conditions(t.downgrade.as_ref()))
+                .collect(),
+            not: t.not.as_deref(),
+        })
+    });
+    let composites = composites.iter().filter_map(|c| {
+        let has_rule_not = c.not.as_ref().is_some_and(|n| !n.is_empty());
+        let has_cond_not = [&c.all, &c.any, &c.unless]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(condition_has_not)
+            || downgrade_conditions(c.downgrade.as_ref()).any(condition_has_not);
+        if !has_rule_not && !has_cond_not {
+            return None;
+        }
+        Some(RuleConditions {
+            id: &c.id,
+            file: &c.defined_in,
+            conditions: [&c.all, &c.any, &c.unless]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .chain(downgrade_conditions(c.downgrade.as_ref()))
+                .collect(),
+            not: c.not.as_deref(),
+        })
     });
     traits.chain(composites).collect()
 }
@@ -280,6 +365,14 @@ fn leg_problems(
     if !problems.is_empty() {
         return problems;
     }
+    if own.is_empty() && inherited.is_empty() {
+        return Vec::new();
+    }
+    // Fast witness check: most patterns have a short accepting string that no
+    // exception excludes, settling the check without building a union DFA.
+    if has_unexcluded_witness(matched, own, inherited) {
+        return Vec::new();
+    }
     let alternatives: Vec<String> = own
         .iter()
         .chain(inherited)
@@ -304,24 +397,632 @@ fn leg_problems(
     Vec::new()
 }
 
+/// Try to find a short UTF-8 string accepted by `matched` that none of the
+/// exceptions match. A concrete witness proves the exceptions do not exclude
+/// every match without compiling a union automaton.
+fn has_unexcluded_witness(
+    matched: &mut Lazy,
+    own: &[&NotException],
+    inherited: &[&NotException],
+) -> bool {
+    let Some(start) = matched.start() else {
+        return false;
+    };
+    let mut seen_classes = rustc_hash::FxHashSet::default();
+    let alphabet: Vec<u8> = (0..=127u8)
+        .filter(|&byte| seen_classes.insert(matched.dfa.byte_classes().get(byte)))
+        .collect();
+    let mut visited = rustc_hash::FxHashSet::default();
+    let mut stack: Vec<(LazyStateID, Vec<u8>)> = vec![(start, Vec::new())];
+    visited.insert(start);
+    let mut steps = 0usize;
+    let mut witnesses = 0usize;
+    while let Some((state, bytes)) = stack.pop() {
+        if steps >= 128 || witnesses >= 4 {
+            break;
+        }
+        steps += 1;
+        if matched.accepts(state) == Some(true) {
+            witnesses += 1;
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && !own.iter().chain(inherited).any(|ex| ex.matches(text))
+            {
+                return true;
+            }
+        }
+        if bytes.len() >= 128 {
+            continue;
+        }
+        for &byte in &alphabet {
+            let Some(next) = matched.next(state, byte) else {
+                return false;
+            };
+            if next.is_dead() || next.is_quit() {
+                continue;
+            }
+            if visited.insert(next) {
+                let mut next_bytes = bytes.clone();
+                next_bytes.push(byte);
+                stack.push((next, next_bytes));
+            }
+        }
+    }
+    false
+}
+
+/// Minimal KMP automaton for an ASCII substring exception (case-sensitive or
+/// ASCII case-insensitive). States are `0..=needle.len()`, where
+/// `needle.len()` is absorbing/accepting.
+struct AsciiKmp {
+    needle: Vec<u8>,
+    fail: Vec<usize>,
+    in_needle: [bool; 128],
+    case_insensitive: bool,
+}
+
+impl AsciiKmp {
+    fn new(bytes: &[u8], case_insensitive: bool) -> Self {
+        let needle: Vec<u8> = if case_insensitive {
+            bytes.iter().map(u8::to_ascii_lowercase).collect()
+        } else {
+            bytes.to_vec()
+        };
+        let mut fail = vec![0usize; needle.len()];
+        let mut k = 0usize;
+        for i in 1..needle.len() {
+            while k > 0 && needle[k] != needle[i] {
+                k = fail[k - 1];
+            }
+            if needle[k] == needle[i] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        let mut in_needle = [false; 128];
+        for &b in &needle {
+            if b < 128 {
+                in_needle[usize::from(b)] = true;
+            }
+        }
+        Self {
+            needle,
+            fail,
+            in_needle,
+            case_insensitive,
+        }
+    }
+
+    fn normalize(&self, byte: u8) -> u8 {
+        if self.case_insensitive {
+            byte.to_ascii_lowercase()
+        } else {
+            byte
+        }
+    }
+
+    fn byte_class(&self, byte: u8) -> u8 {
+        let norm = self.normalize(byte);
+        if norm < 128 && self.in_needle[usize::from(norm)] {
+            norm
+        } else {
+            u8::MAX
+        }
+    }
+
+    fn next(&self, mut state: usize, byte: u8) -> usize {
+        if state == self.needle.len() {
+            return state;
+        }
+        let norm = self.normalize(byte);
+        while state > 0 && self.needle[state] != norm {
+            state = self.fail[state - 1];
+        }
+        if self.needle[state] == norm {
+            state += 1;
+        }
+        state
+    }
+}
+
+/// Whether `matched` can reach any accepting state starting from `start_state`.
+fn can_reach_accept(matched: &mut Lazy, start_state: LazyStateID) -> Option<bool> {
+    if matched.accepts(start_state)? {
+        return Some(true);
+    }
+    let mut seen_classes = rustc_hash::FxHashSet::default();
+    let alphabet: Vec<u8> = (0..=255u8)
+        .filter(|&byte| seen_classes.insert(matched.dfa.byte_classes().get(byte)))
+        .collect();
+    let mut seen = rustc_hash::FxHashSet::default();
+    seen.insert(start_state);
+    let mut stack = vec![start_state];
+    let mut budget = 64_000usize;
+    while let Some(state) = stack.pop() {
+        budget = budget.checked_sub(1)?;
+        for &byte in &alphabet {
+            let next = matched.next(state, byte)?;
+            if next.is_dead() || next.is_quit() {
+                continue;
+            }
+            if matched.accepts(next)? {
+                return Some(true);
+            }
+            if seen.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Try matching `kmp.needle` directly from `state`, returning the end state if
+/// a direct path exists in `matched`.
+fn try_match_needle_from(
+    matched: &mut Lazy,
+    start: LazyStateID,
+    kmp: &AsciiKmp,
+) -> Option<LazyStateID> {
+    let mut state = start;
+    for &want in &kmp.needle {
+        let next = matched.next(state, want)?;
+        if !next.is_dead() && !next.is_quit() {
+            state = next;
+            continue;
+        }
+        if kmp.case_insensitive && want.is_ascii_lowercase() {
+            let alt = matched.next(state, want.to_ascii_uppercase())?;
+            if !alt.is_dead() && !alt.is_quit() {
+                state = alt;
+                continue;
+            }
+        }
+        return None;
+    }
+    Some(state)
+}
+
+/// Lockstep walk of `matched` against an ASCII substring KMP automaton. Exact
+/// equivalent of `walk(matched, containing(...), ...)` without compiling a
+/// regex NFA/DFA or running `remaining_bytes` BFS.
+fn walk_kmp(matched: &mut Lazy, kmp: &AsciiKmp) -> Option<bool> {
+    use std::cmp::Reverse;
+    let start_a = matched.start()?;
+    let target = kmp.needle.len();
+    if target == 0 {
+        return can_reach_accept(matched, start_a);
+    }
+    // Fast probe: most live substring exceptions match directly from start
+    // (or after a short prefix). Settling here avoids building the product
+    // alphabet and determinizing all 20-40 byte classes at every state.
+    if let Some(end) = try_match_needle_from(matched, start_a, kmp)
+        && can_reach_accept(matched, end) == Some(true)
+    {
+        return Some(true);
+    }
+    let mut seen_classes = rustc_hash::FxHashSet::default();
+    let alphabet: Vec<u8> = (0..=255u8)
+        .filter(|&byte| {
+            seen_classes.insert((matched.dfa.byte_classes().get(byte), kmp.byte_class(byte)))
+        })
+        .collect();
+    let mut seen = rustc_hash::FxHashSet::default();
+    seen.insert((start_a, 0usize));
+    let mut queue = std::collections::BinaryHeap::new();
+    queue.push(Reverse((target as u32, 0u32, start_a, 0usize)));
+    let mut budget = 250_000usize;
+    while let Some(Reverse((_, depth, state_a, state_b))) = queue.pop() {
+        budget = budget.checked_sub(1)?;
+        if state_b == target {
+            if matched.accepts(state_a)? {
+                return Some(true);
+            }
+            // Once the substring has been matched, any suffix accepted by
+            // `matched` settles the check; no need to track KMP states.
+            if let Some(true) = can_reach_accept(matched, state_a) {
+                return Some(true);
+            }
+            continue;
+        }
+        // Fast greed: try advancing directly along the expected needle byte
+        // before expanding the full product alphabet.
+        let want = kmp.needle[state_b];
+        let want_candidates = if kmp.case_insensitive && want.is_ascii_lowercase() {
+            [want, want.to_ascii_uppercase()]
+        } else {
+            [want, want]
+        };
+        for &byte in &want_candidates {
+            let next_a = matched.next(state_a, byte)?;
+            if !next_a.is_dead() && !next_a.is_quit() {
+                let next_b = state_b + 1;
+                if next_b == target && matched.accepts(next_a)? {
+                    return Some(true);
+                }
+                if seen.insert((next_a, next_b)) {
+                    let remaining = (target - next_b) as u32;
+                    queue.push(Reverse((remaining, depth + 1, next_a, next_b)));
+                }
+            }
+            if want_candidates[0] == want_candidates[1] {
+                break;
+            }
+        }
+        for &byte in &alphabet {
+            let next_a = matched.next(state_a, byte)?;
+            if next_a.is_dead() || next_a.is_quit() {
+                continue;
+            }
+            let next_b = kmp.next(state_b, byte);
+            if seen.insert((next_a, next_b)) {
+                let remaining = (target - next_b) as u32;
+                queue.push(Reverse((remaining, depth + 1, next_a, next_b)));
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Flatten top-level alternations (through capturing groups and 1-element
+/// concats) so `M ∩ (⋃ B_i) ≠ ∅` can be settled branch-by-branch without
+/// building a single giant subset-construction DFA over `.*(B_1|...|B_k).*`.
+fn collect_top_level_branches<'a>(hir: &'a Hir, out: &mut Vec<&'a Hir>) {
+    match hir.kind() {
+        HirKind::Capture(cap) => collect_top_level_branches(&cap.sub, out),
+        HirKind::Concat(subs) if subs.len() == 1 => collect_top_level_branches(&subs[0], out),
+        HirKind::Alternation(subs) => {
+            for sub in subs {
+                collect_top_level_branches(sub, out);
+            }
+        }
+        _ => out.push(hir),
+    }
+}
+
+/// Simple ASCII literal shape extracted from a branch HIR, if the branch is a
+/// pure (optionally start/end anchored) ASCII literal or ASCII case-insensitive
+/// literal.
+struct AsciiBranchLiteral {
+    bytes: Vec<u8>,
+    case_insensitive: bool,
+    anchored_start: bool,
+    anchored_end: bool,
+}
+
+fn extract_ascii_branch_literal(hir: &Hir) -> Option<AsciiBranchLiteral> {
+    let mut parts: Vec<&Hir> = Vec::new();
+    fn flatten_concat<'a>(h: &'a Hir, out: &mut Vec<&'a Hir>) {
+        match h.kind() {
+            HirKind::Capture(c) => flatten_concat(&c.sub, out),
+            HirKind::Concat(subs) => {
+                for s in subs {
+                    flatten_concat(s, out);
+                }
+            }
+            HirKind::Empty => {}
+            _ => out.push(h),
+        }
+    }
+    flatten_concat(hir, &mut parts);
+    let mut anchored_start = false;
+    let mut anchored_end = false;
+    let mut slice = parts.as_slice();
+    if let Some((first, rest)) = slice.split_first()
+        && matches!(first.kind(), HirKind::Look(Look::Start))
+    {
+        anchored_start = true;
+        slice = rest;
+    }
+    if let Some((last, rest)) = slice.split_last()
+        && matches!(last.kind(), HirKind::Look(Look::End))
+    {
+        anchored_end = true;
+        slice = rest;
+    }
+    if slice.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut has_ci_letter = false;
+    let mut has_cs_letter = false;
+    for h in slice {
+        match h.kind() {
+            HirKind::Literal(lit) => {
+                if !lit.0.is_ascii() {
+                    return None;
+                }
+                for &b in &lit.0 {
+                    if b.is_ascii_alphabetic() {
+                        has_cs_letter = true;
+                    }
+                    bytes.push(b);
+                }
+            }
+            HirKind::Class(regex_syntax::hir::Class::Bytes(cls)) => {
+                let mut iter = cls.iter();
+                let r1 = iter.next()?;
+                match iter.next() {
+                    None if r1.start() == r1.end() && r1.start() < 128 => {
+                        let b = r1.start();
+                        if b.is_ascii_alphabetic() {
+                            has_cs_letter = true;
+                        }
+                        bytes.push(b);
+                    }
+                    Some(r2)
+                        if iter.next().is_none()
+                            && r1.start() == r1.end()
+                            && r2.start() == r2.end()
+                            && r1.start().is_ascii_uppercase()
+                            && r2.start() == r1.start().to_ascii_lowercase() =>
+                    {
+                        has_ci_letter = true;
+                        bytes.push(r2.start());
+                    }
+                    _ => return None,
+                }
+            }
+            HirKind::Class(regex_syntax::hir::Class::Unicode(cls)) => {
+                let mut iter = cls.iter();
+                let r1 = iter.next()?;
+                match iter.next() {
+                    None if r1.start() == r1.end() && r1.start().is_ascii() => {
+                        let b = r1.start() as u8;
+                        if b.is_ascii_alphabetic() {
+                            has_cs_letter = true;
+                        }
+                        bytes.push(b);
+                    }
+                    Some(r2)
+                        if iter.next().is_none()
+                            && r1.start() == r1.end()
+                            && r2.start() == r2.end()
+                            && r1.start().is_ascii_uppercase()
+                            && r2.start() == r1.start().to_ascii_lowercase() =>
+                    {
+                        has_ci_letter = true;
+                        bytes.push(r2.start() as u8);
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    if has_ci_letter && has_cs_letter {
+        return None;
+    }
+    Some(AsciiBranchLiteral {
+        bytes,
+        case_insensitive: has_ci_letter,
+        anchored_start,
+        anchored_end,
+    })
+}
+
+fn can_apply_ascii_branch(matched: &mut Lazy, lit: &AsciiBranchLiteral) -> Option<bool> {
+    if lit.anchored_start {
+        // Walk prefix directly from start state. For CI letters, branch over
+        // lower/upper (typically 1 active path in `matched`).
+        let start = matched.start()?;
+        let mut states = vec![start];
+        let mut next_states = Vec::new();
+        for &b in &lit.bytes {
+            next_states.clear();
+            let cands = if lit.case_insensitive && b.is_ascii_alphabetic() {
+                [b.to_ascii_lowercase(), b.to_ascii_uppercase()]
+            } else {
+                [b, b]
+            };
+            for &s in &states {
+                for &ch in &cands {
+                    let ns = matched.next(s, ch)?;
+                    if !ns.is_dead() && !ns.is_quit() && !next_states.contains(&ns) {
+                        next_states.push(ns);
+                    }
+                    if cands[0] == cands[1] {
+                        break;
+                    }
+                }
+            }
+            if next_states.is_empty() {
+                return Some(false);
+            }
+            if next_states.len() > 64 {
+                return None;
+            }
+            std::mem::swap(&mut states, &mut next_states);
+        }
+        if lit.anchored_end {
+            for s in states {
+                if matched.accepts(s)? {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        for s in states {
+            if can_reach_accept(matched, s)? {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    if !lit.anchored_end {
+        let kmp = AsciiKmp::new(&lit.bytes, lit.case_insensitive);
+        return walk_kmp(matched, &kmp);
+    }
+    None
+}
+
+fn hir_starts_with_text_start(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Look(Look::Start) => true,
+        HirKind::Capture(c) => hir_starts_with_text_start(&c.sub),
+        HirKind::Concat(subs) => subs.first().is_some_and(hir_starts_with_text_start),
+        HirKind::Alternation(subs) => {
+            !subs.is_empty() && subs.iter().all(hir_starts_with_text_start)
+        }
+        _ => false,
+    }
+}
+
+fn hir_ends_with_text_end(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Look(Look::End) => true,
+        HirKind::Capture(c) => hir_ends_with_text_end(&c.sub),
+        HirKind::Concat(subs) => subs.last().is_some_and(hir_ends_with_text_end),
+        HirKind::Alternation(subs) => !subs.is_empty() && subs.iter().all(hir_ends_with_text_end),
+        _ => false,
+    }
+}
+
+fn containing_hir(branch: &Hir, utf8: bool) -> Option<Lazy> {
+    let any = if utf8 {
+        Hir::dot(regex_syntax::hir::Dot::AnyChar)
+    } else {
+        Hir::dot(regex_syntax::hir::Dot::AnyByte)
+    };
+    let any_star = || {
+        Hir::repetition(Repetition {
+            min: 0,
+            max: None,
+            greedy: true,
+            sub: Box::new(any.clone()),
+        })
+    };
+    let mut seq = Vec::with_capacity(3);
+    if !hir_starts_with_text_start(branch) {
+        seq.push(any_star());
+    }
+    seq.push(branch.clone());
+    if !hir_ends_with_text_end(branch) {
+        seq.push(any_star());
+    }
+    let wrapped = Hir::concat(seq);
+    let nfa = thompson::Compiler::new()
+        .configure(
+            thompson::Config::new()
+                .utf8(utf8)
+                .which_captures(thompson::WhichCaptures::None),
+        )
+        .build_from_hir(&wrapped)
+        .ok()?;
+    let dfa = dfa::Builder::new()
+        .configure(dfa_config())
+        .build_from_nfa(nfa)
+        .ok()?;
+    Some(lazy(dfa))
+}
+
 /// Whether `exception` applies to some string in `matched`; `None` when the
 /// automata cannot settle it.
 fn can_apply(matched: &mut Lazy, exception: &NotException) -> Option<bool> {
-    let mut contains = containing(&exception_regex(exception)?)?;
-    let remaining = remaining_bytes(&mut contains);
-    walk(
-        matched,
-        &mut contains,
-        |m, x| m && x,
-        |_, state| match &remaining {
-            Some(remaining) => remaining.get(&state).copied(),
-            None => Some(0),
-        },
-    )
+    match exception {
+        // Exact exception: simply test whether `matched` accepts `text` whole.
+        NotException::Structured(NotExceptionStructured {
+            exact: Some(text), ..
+        }) => {
+            let mut state = matched.start()?;
+            for &byte in text.as_bytes() {
+                state = matched.next(state, byte)?;
+                if state.is_dead() || state.is_quit() {
+                    return Some(false);
+                }
+            }
+            matched.accepts(state)
+        }
+        // ASCII case-insensitive substring: exact KMP automaton, zero regex build.
+        NotException::Shorthand(text)
+        | NotException::Structured(NotExceptionStructured {
+            exact: None,
+            regex: None,
+            substr: Some(text),
+            ..
+        }) if text.is_ascii() && !text.is_empty() => {
+            let kmp = AsciiKmp::new(text.as_bytes(), true);
+            walk_kmp(matched, &kmp)
+        }
+        NotException::Structured(NotExceptionStructured {
+            regex: Some(regex), ..
+        }) => {
+            let (hir, utf8) = if regex.is_ascii()
+                && let Ok(hir) = regex_syntax::ParserBuilder::new()
+                    .unicode(false)
+                    .utf8(false)
+                    .build()
+                    .parse(regex)
+            {
+                (hir, false)
+            } else {
+                let hir = regex_syntax::ParserBuilder::new()
+                    .build()
+                    .parse(regex)
+                    .ok()?;
+                (hir, true)
+            };
+            let mut branches = Vec::new();
+            collect_top_level_branches(&hir, &mut branches);
+            // Try simple ASCII literal branches first (shortest first) so an
+            // alternation with 20 branches settles on its first matching literal
+            // without compiling a combined `.*(a|b|...).*` DFA.
+            let mut literal_branches: Vec<(AsciiBranchLiteral, &Hir)> = Vec::new();
+            let mut complex_branches: Vec<&Hir> = Vec::new();
+            for branch in branches {
+                if let Some(lit) = extract_ascii_branch_literal(branch) {
+                    literal_branches.push((lit, branch));
+                } else {
+                    complex_branches.push(branch);
+                }
+            }
+            literal_branches.sort_by_key(|(lit, _)| lit.bytes.len());
+            let mut any_uncertain = false;
+            for (lit, branch) in literal_branches {
+                match can_apply_ascii_branch(matched, &lit) {
+                    Some(true) => return Some(true),
+                    Some(false) => continue,
+                    None => complex_branches.push(branch),
+                }
+            }
+            for branch in complex_branches {
+                let Some(mut contains) = containing_hir(branch, utf8) else {
+                    any_uncertain = true;
+                    continue;
+                };
+                let remaining = remaining_bytes(&mut contains);
+                match walk(
+                    matched,
+                    &mut contains,
+                    |m, x| m && x,
+                    |_, state| match &remaining {
+                        Some(remaining) => remaining.get(&state).copied(),
+                        None => Some(0),
+                    },
+                ) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => any_uncertain = true,
+                }
+            }
+            if any_uncertain { None } else { Some(false) }
+        }
+        _ => {
+            let mut contains = containing(&exception_regex(exception)?)?;
+            let remaining = remaining_bytes(&mut contains);
+            walk(
+                matched,
+                &mut contains,
+                |m, x| m && x,
+                |_, state| match &remaining {
+                    Some(remaining) => remaining.get(&state).copied(),
+                    None => Some(0),
+                },
+            )
+        }
+    }
 }
 
 /// States of an exception's automaton mapped before a walk goes unguided.
-const GUIDE_STATES: usize = 4096;
+const GUIDE_STATES: usize = 512;
 
 /// For every state of `contains` that can still accept, the fewest bytes
 /// until it does. `None` when the automaton has more than [`GUIDE_STATES`]
@@ -511,17 +1212,25 @@ fn containing(regex: &str) -> Option<Lazy> {
 /// The strings `pattern` can report as its match, read whole, with
 /// word-boundary assertions dropped (see the module docs).
 fn match_language(pattern: &str) -> Option<Lazy> {
-    let syntax = syntax_for(pattern);
-    let hir = regex_syntax::ParserBuilder::new()
-        .unicode(syntax.get_unicode())
-        .utf8(syntax.get_utf8())
-        .build()
-        .parse(pattern)
-        .ok()?;
+    let (hir, utf8) = if pattern.is_ascii()
+        && let Ok(hir) = regex_syntax::ParserBuilder::new()
+            .unicode(false)
+            .utf8(false)
+            .build()
+            .parse(pattern)
+    {
+        (hir, false)
+    } else {
+        let hir = regex_syntax::ParserBuilder::new()
+            .build()
+            .parse(pattern)
+            .ok()?;
+        (hir, true)
+    };
     let nfa = thompson::Compiler::new()
         .configure(
             thompson::Config::new()
-                .utf8(syntax.get_utf8())
+                .utf8(utf8)
                 .which_captures(thompson::WhichCaptures::None),
         )
         .build_from_hir(&without_word_boundaries(&hir))

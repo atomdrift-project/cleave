@@ -39,7 +39,8 @@ mod text_index_tests;
 mod tiny_text_tests;
 
 use crate::capabilities::indexes::{
-    RawContentRegexIndex, StringMatchIndex, SymbolMatchIndex, TraitIndex,
+    HexMatchIndex, LiteralMatchIndex, RawContentRegexIndex, StringMatchIndex, SymbolMatchIndex,
+    TraitIndex,
 };
 #[cfg(test)]
 use crate::composite_rules::TraitDefinition;
@@ -69,33 +70,48 @@ pub(super) struct MatchIndexes {
     pub(super) raw_content_regex_index: RawContentRegexIndex,
 }
 
-/// The string and symbol match indexes, over every trait or over one file
-/// type's (see [`CapabilityMapper::text_indexes`]).
+/// The string, symbol, literal, and hex match indexes, over every trait or over
+/// one file type's (see [`CapabilityMapper::text_indexes`]).
 #[derive(Debug)]
 pub(super) struct TextIndexes {
     pub(super) string_match_index: StringMatchIndex,
     pub(super) symbol_match_index: SymbolMatchIndex,
+    pub(super) literal_match_index: LiteralMatchIndex,
+    pub(super) hex_match_index: HexMatchIndex,
 }
 
 impl TextIndexes {
-    /// Both indexes over the on-platform traits `keep` accepts.
+    /// All four indexes over the on-platform traits `keep` accepts.
     fn build(
         traits: &store::RuleStore,
         platforms: &[Platform],
         keep: &(dyn Fn(usize) -> bool + Sync),
     ) -> Self {
         let started = std::time::Instant::now();
-        let (string_match_index, symbol_match_index) = rayon::join(
-            || StringMatchIndex::build_filtered(traits, platforms, keep),
-            || SymbolMatchIndex::build_filtered(traits, platforms, keep),
-        );
+        let (string_match_index, (symbol_match_index, (literal_match_index, hex_match_index))) =
+            rayon::join(
+                || StringMatchIndex::build_filtered(traits, platforms, keep),
+                || {
+                    rayon::join(
+                        || SymbolMatchIndex::build_filtered(traits, platforms, keep),
+                        || {
+                            rayon::join(
+                                || LiteralMatchIndex::build_filtered(traits, platforms, keep),
+                                || HexMatchIndex::build_filtered(traits, platforms, keep),
+                            )
+                        },
+                    )
+                },
+            );
         tracing::debug!(
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "string and symbol indexes built"
+            "string, symbol, literal, and hex indexes built"
         );
         Self {
             string_match_index,
             symbol_match_index,
+            literal_match_index,
+            hex_match_index,
         }
     }
 }
@@ -178,6 +194,10 @@ pub(super) enum UnlessSource {
 #[derive(Debug, Default)]
 pub(super) struct UnlessIndex {
     pub(super) by_id: rustc_hash::FxHashMap<String, UnlessSource>,
+    /// Qualified IDs of `unless:`-bearing rules whose `downgrade:` opts into
+    /// `Parent` or `FileOrParent` scope. Populated once per mapper; replaces a
+    /// full scan over every loaded rule on every archive container pass.
+    pub(super) parent_scoped_unless: std::sync::OnceLock<rustc_hash::FxHashSet<String>>,
 }
 
 impl UnlessIndex {
@@ -207,7 +227,10 @@ impl UnlessIndex {
                 (id, source)
             })
             .collect();
-        Self { by_id }
+        Self {
+            by_id,
+            parent_scoped_unless: std::sync::OnceLock::new(),
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -652,6 +675,12 @@ impl CapabilityMapper {
                 }
                 if indexes.kinds.symbol_match_index.is_symbol_trait(idx) {
                     bits |= flags::IDX_SYMBOL;
+                }
+                if indexes.kinds.literal_match_index.is_indexed_trait(idx) {
+                    bits |= flags::IDX_LITERAL;
+                }
+                if indexes.kinds.hex_match_index.is_indexed_trait(idx) {
+                    bits |= flags::IDX_HEX;
                 }
                 match &t.r#if {
                     Condition::Raw(RawQuery { regex: Some(_), .. })
@@ -1611,6 +1640,8 @@ pub(super) mod flags {
     pub(super) const RAW_INDEXED: u16 = 1 << 8;
     pub(super) const NEEDS_COUNT: u16 = 1 << 9;
     pub(super) const NEEDS_LOCATIONS: u16 = 1 << 10;
+    pub(super) const IDX_LITERAL: u16 = 1 << 11;
+    pub(super) const IDX_HEX: u16 = 1 << 12;
 }
 
 #[cfg(test)]

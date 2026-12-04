@@ -289,6 +289,27 @@ pub(crate) struct FileEvalCaches {
     commentless_ast: Arc<once_cell::sync::OnceCell<Option<tree_sitter::Tree>>>,
 }
 
+/// Pre-order index of named AST nodes in a parsed `tree_sitter::Tree`,
+/// bucketed by `node.kind_id()`. Regular grammar symbols (`0..node_kind_count`)
+/// live in `by_kind`; builtin symbols (`ERROR = u16::MAX`, `ERROR_REPEAT`, etc.)
+/// live in `overflow` (empty for error-free parses).
+#[derive(Debug, Default)]
+pub(crate) struct AstNodesByKind<'a> {
+    by_kind: Box<[Vec<tree_sitter::Node<'a>>]>,
+    overflow: rustc_hash::FxHashMap<u16, Vec<tree_sitter::Node<'a>>>,
+}
+
+impl<'a> AstNodesByKind<'a> {
+    /// Named nodes with `kind_id` in pre-order.
+    pub(crate) fn get(&self, kind_id: u16) -> &[tree_sitter::Node<'a>] {
+        if let Some(nodes) = self.by_kind.get(usize::from(kind_id)) {
+            nodes.as_slice()
+        } else {
+            self.overflow.get(&kind_id).map_or(&[], Vec::as_slice)
+        }
+    }
+}
+
 /// Context for evaluating composite rules
 #[derive(Debug, Clone)]
 pub(crate) struct EvaluationContext<'a> {
@@ -372,6 +393,11 @@ pub(crate) struct EvaluationContext<'a> {
     /// Offset-preserving AST view for queries that explicitly ignore comments.
     /// Only successful views (including no comments) are cached per input.
     pub cached_commentless_ast: Arc<once_cell::sync::OnceCell<Option<tree_sitter::Tree>>>,
+    /// Named AST nodes of `cached_ast` (with `start_byte < AST_QUERY_BYTE_LIMIT`)
+    /// bucketed by `node.kind_id()` in pre-order. Built once per file when
+    /// per-query AST evaluation runs so unanchored `root_kinds` queries jump
+    /// directly to their candidate roots instead of re-walking the whole tree.
+    pub ast_nodes_by_kind: Option<&'a AstNodesByKind<'a>>,
     /// Hard deadline for rule evaluation.
     pub deadline: Option<Instant>,
     /// Cooperative cancellation flag, set by the caller (e.g. on a timeout).
@@ -412,6 +438,11 @@ pub(crate) struct EvaluationContext<'a> {
     /// the regex's prefix literal. `eval_text` runs exactly that pattern
     /// over exactly those strings. Missing key → full sweep.
     pub regex_candidate_strings: Option<&'a rustc_hash::FxHashMap<usize, (&'a str, &'a [u32])>>,
+    /// Indexed `type: literal` traits (by index, with their `if:` primary pattern
+    /// text) and the ascending `report.strings` literal indices whose value
+    /// matched the trait's needle/atoms. `eval_string_literal_with_options`
+    /// sweeps only those indices when the pattern matches. Missing key → full sweep.
+    pub literal_candidate_strings: Option<&'a rustc_hash::FxHashMap<usize, (&'a str, &'a [u32])>>,
     /// Validated UTF-8 view of `binary_data`, populated once per file for source-code
     /// file types. Lets AST/text evaluators skip the per-rule O(N) `from_utf8` check.
     pub cached_source_utf8: Option<&'a str>,
@@ -517,6 +548,7 @@ impl<'a> EvaluationContext<'a> {
             cached_html_comment_free_source: Arc::new(OnceLock::new()),
             cached_comment_free_source: Arc::new(OnceLock::new()),
             cached_commentless_ast: Arc::new(once_cell::sync::OnceCell::new()),
+            ast_nodes_by_kind: None,
             deadline: None,
             cancellation: None,
             arch_ranges: None,
@@ -528,6 +560,7 @@ impl<'a> EvaluationContext<'a> {
             raw_atom_offsets: None,
             decoded_skip: None,
             regex_candidate_strings: None,
+            literal_candidate_strings: None,
             cached_source_utf8,
             parent_is_exception: false,
         }
@@ -961,6 +994,7 @@ impl<'a> EvaluationContext<'a> {
             cached_html_comment_free_source: Arc::new(OnceLock::new()),
             cached_comment_free_source: Arc::new(OnceLock::new()),
             cached_commentless_ast: Arc::new(once_cell::sync::OnceCell::new()),
+            ast_nodes_by_kind: None,
             deadline: None,
             cancellation: None,
             arch_ranges: None,
@@ -972,6 +1006,7 @@ impl<'a> EvaluationContext<'a> {
             raw_atom_offsets: None,
             decoded_skip: None,
             regex_candidate_strings: None,
+            literal_candidate_strings: None,
             cached_source_utf8: None,
             parent_is_exception: false,
         }
@@ -985,6 +1020,67 @@ impl<'a> EvaluationContext<'a> {
     ) -> Self {
         self.regex_candidate_strings = lists;
         self
+    }
+
+    /// Attach the candidate literal string lists (see `literal_candidate_strings`).
+    #[must_use]
+    pub(crate) fn with_literal_candidate_strings(
+        mut self,
+        lists: Option<&'a rustc_hash::FxHashMap<usize, (&'a str, &'a [u32])>>,
+    ) -> Self {
+        self.literal_candidate_strings = lists;
+        self
+    }
+
+    /// Attach pre-indexed named AST nodes by `kind_id`.
+    #[must_use]
+    pub(crate) fn with_ast_nodes_by_kind(
+        mut self,
+        by_kind: Option<&'a AstNodesByKind<'a>>,
+    ) -> Self {
+        self.ast_nodes_by_kind = by_kind;
+        self
+    }
+
+    /// Build a per-`kind_id` pre-order index of named nodes in `tree` whose
+    /// `start_byte < byte_limit`.
+    pub(crate) fn index_ast_nodes_by_kind(
+        tree: &'a tree_sitter::Tree,
+        byte_limit: usize,
+    ) -> AstNodesByKind<'a> {
+        let kind_count = tree.language().node_kind_count();
+        let mut by_kind: Vec<Vec<tree_sitter::Node<'a>>> = vec![Vec::new(); kind_count];
+        let mut overflow: rustc_hash::FxHashMap<u16, Vec<tree_sitter::Node<'a>>> =
+            rustc_hash::FxHashMap::default();
+        let mut walk = tree.walk();
+        'walk: loop {
+            let node = walk.node();
+            if node.start_byte() < byte_limit {
+                if node.is_named() {
+                    let kind_id = node.kind_id();
+                    if let Some(slot) = by_kind.get_mut(usize::from(kind_id)) {
+                        slot.push(node);
+                    } else {
+                        overflow.entry(kind_id).or_default().push(node);
+                    }
+                }
+                if walk.goto_first_child() {
+                    continue;
+                }
+            }
+            loop {
+                if walk.goto_next_sibling() {
+                    continue 'walk;
+                }
+                if !walk.goto_parent() {
+                    break 'walk;
+                }
+            }
+        }
+        AstNodesByKind {
+            by_kind: by_kind.into_boxed_slice(),
+            overflow,
+        }
     }
 
     /// Attach the decoded-layer skip map (see `decoded_skip`).

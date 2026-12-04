@@ -12,6 +12,7 @@
 //! named member (`file.member`), which a carved or quoted leaf is not.
 //! `scope: leaf` keeps each leaf a unit of its own, and two files that merely
 //! ship together in an archive are joined only by `scope: archive`.
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::Command;
 
@@ -463,5 +464,96 @@ fn a_hosts_facts_demote_its_quoted_leaf() {
     assert!(
         demoted.iter().all(|(_, crit)| *crit < 4),
         "host marker did not demote the quoted leaf: {demoted:?}"
+    );
+}
+
+/// `file.sha256` names one exact file, and an archive-scoped downgrade joins
+/// that fact with the member's path.
+#[test]
+fn file_sha256_names_one_member_for_an_archive_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, linux) = host_and_linux_copy();
+    let digest = hex::encode(Sha256::digest(&linux));
+    let rules = dir.path().join("rules");
+    let traits = rules.join("micro-behaviors/data/known-file/traits.yaml");
+    std::fs::create_dir_all(traits.parent().unwrap()).unwrap();
+    std::fs::write(
+        &traits,
+        format!(
+            r#"
+defaults:
+  for: [elf]
+  platforms: [linux]
+  conf: 1.0
+traits:
+  - id: known-build
+    desc: File is the one known build
+    crit: notable
+    if: {{type: value, path: file.sha256, exact: {digest}}}
+  - id: declares-abi
+    desc: ELF declares its OS ABI
+    crit: suspicious
+    if: {{type: value, path: elf.osabi, exists: true}}
+    downgrade:
+      scope: archive
+      all:
+        - id: known-build
+        - type: path
+          regex: 'known\.elf$'
+"#
+        ),
+    )
+    .unwrap();
+    let archive_path = dir.path().join("members.tar");
+    let mut archive = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+    for (name, body) in [("other.elf", &host), ("known.elf", &linux)] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, name, body.as_slice())
+            .unwrap();
+    }
+    archive.finish().unwrap();
+    drop(archive);
+
+    let files = analyze_with_crit(&rules, &archive_path);
+    let crit = |member: &str, id: &str| {
+        files
+            .iter()
+            .filter(|(path, _)| path.ends_with(member))
+            .flat_map(|(_, traits)| traits)
+            .find_map(|(name, crit)| (name == id).then_some(*crit))
+    };
+    assert_eq!(crit("!!known.elf", "known-build"), Some(3), "{files:?}");
+    assert_eq!(crit("!!other.elf", "known-build"), None, "{files:?}");
+    assert_eq!(crit("!!known.elf", "declares-abi"), Some(3), "{files:?}");
+    assert_eq!(crit("!!other.elf", "declares-abi"), Some(4), "{files:?}");
+
+    // An archive is a file as well, and is evaluated on its own path.
+    let tar_digest = hex::encode(Sha256::digest(std::fs::read(&archive_path).unwrap()));
+    std::fs::write(
+        &traits,
+        format!(
+            r#"
+defaults:
+  for: [tar]
+  platforms: [linux]
+  conf: 1.0
+traits:
+  - id: known-archive
+    desc: File is the one known archive
+    crit: notable
+    if: {{type: value, path: file.sha256, exact: {tar_digest}}}
+"#
+        ),
+    )
+    .unwrap();
+    let files = analyze(&rules, &archive_path);
+    assert!(
+        files.iter().any(|(path, ids)| path.ends_with("members.tar")
+            && ids.iter().any(|id| id == "known-archive")),
+        "{files:?}"
     );
 }

@@ -476,37 +476,26 @@ pub(crate) fn process_encoded_payloads(
             [only] if only == "gguf-trailing-data" => "gguf-trailing-data",
             _ => "",
         };
-        let temp_file =
-            tempfile::Builder::new()
-                .suffix(suffix)
-                .tempfile()
-                .and_then(|mut temp_file| {
-                    std::io::Write::write_all(&mut temp_file, &payload.data).map(|()| temp_file)
-                });
-        let temp_file = match temp_file {
-            Ok(temp_file) => Some(temp_file),
-            Err(error) => {
-                // The decoded child is missing for this run only.
-                tracing::warn!(%error, "decoded payload not analyzed: temp file failed");
-                report.analysis_gaps.record(types::AnalysisGap::IoFailure);
-                None
-            }
-        };
+        // Analyze the decoded payload directly in memory under a synthetic path
+        // carrying `suffix`, avoiding a temp-file create/write/re-read/unlink
+        // round-trip on disk for every decoded layer.
+        let synthetic_path = std::path::PathBuf::from(format!(
+            "/cleave-decoded/payload-{}{suffix}",
+            payload.original_offset
+        ));
         // A decoded payload is a leaf of this file: its rules know the file's
         // type and the chain it was decoded through, and its findings stay
         // its own, as an archive member's do.
         let lineage = analyzers::Lineage::new(file_type, Some(payload.encoding_chain.clone()));
-        if let Some(temp_file) = temp_file
-            && let Ok(payload_report) = analyze_file_with_resources_at_depth(
-                temp_file.path(),
-                options,
-                engine,
-                None,
-                None,
-                analysis_depth + 1,
-                Some(&lineage),
-            )
-        {
+        if let Ok(payload_report) = analyze_file_with_resources_at_depth(
+            &synthetic_path,
+            options,
+            engine,
+            Some(file_io::FileData::Owned(payload.data.clone())),
+            None,
+            analysis_depth + 1,
+            Some(&lineage),
+        ) {
             let virtual_path = types::leaf_path(
                 &path.display().to_string(),
                 &payload.encoding_chain.join("+"),
@@ -516,7 +505,7 @@ pub(crate) fn process_encoded_payloads(
                 payload_report.into_leaf(engine, virtual_path.clone(), 1, &payload.data);
             let member = decoded_member_root(&virtual_path, payload.detected_type);
             let rebase =
-                |p: &str| rebase_decoded_child_path(p, temp_file.path(), &virtual_path, &member);
+                |p: &str| rebase_decoded_child_path(p, &synthetic_path, &virtual_path, &member);
             for child in &mut children {
                 child.path = rebase(&child.path);
                 child.depth += 1;
@@ -574,14 +563,16 @@ fn evaluate_child_composites(report: &mut AnalysisReport, source: &[u8], engine:
         .flat_map(|child| &child.findings)
         .collect();
     let members: Vec<_> = report.files.iter().collect();
-    let findings = engine.rules().evaluate_container_composites_with_members(
-        report,
-        source,
-        nested,
-        &report.target.file_type,
-        Some(&origins),
-        Some(&members),
-    );
+    let findings = engine
+        .rules()
+        .evaluate_container_composites_with_members_after_own_traits(
+            report,
+            source,
+            nested,
+            &report.target.file_type,
+            Some(&origins),
+            Some(&members),
+        );
     report.findings.extend(findings);
 }
 
@@ -641,6 +632,10 @@ pub(crate) fn encoded_payloads(
         extractors::encoded_payload::xor_encoded_pe(ctx.parsed.fileid(), file_data)
     }));
     payloads.extend(extractors::encoded_payload::xor_encoded_machos(
+        file_data,
+        stng_strings,
+    ));
+    payloads.extend(extractors::encoded_payload::xor_embedded_pes(
         file_data,
         stng_strings,
     ));

@@ -549,6 +549,101 @@ pub(crate) fn evaluate_kv(condition: &Condition, ctx: &EvaluationContext<'_>) ->
 
     let tree = ctx.report.values_tree.as_ref()?;
     let file_path = std::path::Path::new(&ctx.report.target.path);
+
+    // Zero-allocation fast path for plain dotted object paths (`a.b.c`), which
+    // make up the overwhelming majority of `type: value` conditions.
+    if !path.is_empty() && !path.contains(['[', '*']) {
+        let mut cur = tree.as_ref();
+        let mut resolved = true;
+        let mut any_segment = false;
+        for seg in path.split('.') {
+            if seg.is_empty() {
+                continue;
+            }
+            any_segment = true;
+            match cur {
+                Value::Object(obj) => match obj.get(seg) {
+                    Some(next) => cur = next,
+                    None => {
+                        resolved = false;
+                        break;
+                    }
+                },
+                _ => {
+                    resolved = false;
+                    break;
+                }
+            }
+        }
+        if !any_segment {
+            return None;
+        }
+        if let Some(should_exist) = exists {
+            if *should_exist && !resolved {
+                return None;
+            }
+            if !*should_exist && resolved {
+                return None;
+            }
+            if !*should_exist && !resolved {
+                return Some(Evidence {
+                    method: "value".to_string(),
+                    source: file_path.display().to_string(),
+                    value: format!("field '{}' does not exist", path),
+                    location: Some(format!("value:{}", path)),
+                    ..Default::default()
+                });
+            }
+        }
+        if !resolved {
+            return None;
+        }
+        let resolved_regex_owned: Option<
+            std::sync::Arc<crate::composite_rules::condition::TraitRegex>,
+        > = regex.as_deref().and_then(|r| {
+            crate::composite_rules::condition::lazy_regex(Some(r), *case_insensitive)
+        });
+        let resolved_regex = resolved_regex_owned.as_ref();
+        let mut matcher = KvMatcher::new(
+            exact.as_ref(),
+            substr.as_ref(),
+            resolved_regex,
+            *case_insensitive,
+            *length_min,
+            *length_max,
+        );
+        matcher.is_check = *is_check;
+        matcher.not = not.clone().unwrap_or_default();
+        if matcher.matches(cur) {
+            let matched_value = format_evidence_value_with_size(cur, *length_min, *length_max);
+            let segments = parse_path(path).ok()?;
+            return Some(Evidence {
+                method: "value".to_string(),
+                source: file_path.display().to_string(),
+                value: matched_value,
+                location: Some(kv_location(path, &segments, ctx)),
+                ..Default::default()
+            });
+        }
+        return None;
+    }
+
+    // Even for bracketed or wildcard paths (`deps.*`, `items[0].name`), reject
+    // missing leading object keys before allocating `PathSegment`s.
+    if let Some(first_sep) = path.find(['.', '[']) {
+        let head = &path[..first_sep];
+        if !head.is_empty()
+            && head != "*"
+            && *exists != Some(false)
+            && tree
+                .as_ref()
+                .as_object()
+                .is_none_or(|obj| !obj.contains_key(head))
+        {
+            return None;
+        }
+    }
+
     let segments = parse_path(path).ok()?;
     let values = navigate(tree.as_ref(), &segments);
 

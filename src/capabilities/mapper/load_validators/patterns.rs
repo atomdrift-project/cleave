@@ -11,9 +11,9 @@ use crate::capabilities::validation::{
     find_case_insensitive_overlap_issues, find_duplicate_atomic_traits,
     find_duplicate_composite_rules, find_duplicate_inline_exclusions,
     find_incompatible_regex_features, find_literal_regex_patterns,
-    find_literals_covered_by_regexes, find_memory_hungry_regex_patterns, find_non_capturing_groups,
-    find_raw_should_use_text, find_regex_literal_overlap_issues, find_slow_regex_patterns,
-    find_string_literal_should_use_text, find_string_pattern_duplicates,
+    find_literals_covered_by_regexes, find_long_queries, find_memory_hungry_regex_patterns,
+    find_non_capturing_groups, find_raw_should_use_text, find_regex_literal_overlap_issues,
+    find_slow_regex_patterns, find_string_literal_should_use_text, find_string_pattern_duplicates,
     find_structural_regex_duplicates, find_uncompilable_ast_queries,
 };
 
@@ -233,6 +233,19 @@ pub(super) fn uncompilable_ast_queries<'a>(input: &'a ValidationInput<'a>) -> Re
             warnings.collect_as("ast-query-compile", |warnings| warnings.extend(messages));
         }
         tracing::trace!("Step 1h1a completed in {:?}", step_start.elapsed());
+    })
+}
+
+/// Flag tree-sitter `query:` and YARA `source:` bodies too long to review or
+/// reuse; they belong as native traits joined by a composite (soft).
+pub(super) fn long_queries<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
+    let long = collect_early("long-query", |w| {
+        find_long_queries(input.trait_definitions, input.composite_rules, w);
+    });
+    report(move |warnings| {
+        if let Some(messages) = long {
+            warnings.collect_as("long-query", |warnings| warnings.extend(messages));
+        }
     })
 }
 

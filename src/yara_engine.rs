@@ -547,6 +547,9 @@ pub(crate) struct YaraEngine {
     /// Used to split scan results: inline matches (keyed here) go to trait evaluation;
     /// all other matches are returned as regular YARA findings.
     compiled_inline_namespaces: Vec<String>,
+    /// Precomputed lookup set for `compiled_inline_namespaces`, avoiding a
+    /// fresh `HashSet` allocation + SipHash pass on every `scan_bytes` call.
+    inline_ns_set: OnceLock<rustc_hash::FxHashSet<String>>,
     /// Large buckets, held whole as well as sharded (see
     /// [`sources::shard_large_buckets`]), by bucket.
     wholes: HashMap<String, Whole>,
@@ -1071,6 +1074,7 @@ impl YaraEngine {
             rule_counts: (0, 0),
             rule_contexts: HashMap::new(),
             compiled_inline_namespaces: Vec::new(),
+            inline_ns_set: OnceLock::new(),
             wholes: HashMap::new(),
             this: OnceLock::new(),
         }
@@ -1164,6 +1168,7 @@ impl YaraEngine {
         self.rule_counts = (0, 0);
         self.rule_contexts.clear();
         self.compiled_inline_namespaces.clear();
+        self.inline_ns_set = OnceLock::new();
         self.wholes.clear();
         YARA_SCANS_DISABLED_AFTER_PANIC.store(false, Ordering::Relaxed);
 
@@ -1513,11 +1518,9 @@ impl YaraEngine {
         let buckets_to_scan = self.buckets_to_scan(file_type_filter);
         self.note_shard_scans(&buckets_to_scan);
 
-        let inline_ns_set: std::collections::HashSet<&str> = self
-            .compiled_inline_namespaces
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let inline_ns_set = self
+            .inline_ns_set
+            .get_or_init(|| self.compiled_inline_namespaces.iter().cloned().collect());
 
         tracing::debug!(buckets = buckets_to_scan.len(), "YARA scan starting");
 
@@ -1653,7 +1656,7 @@ impl YaraEngine {
             // Fixture lanes cover the entire type catalog. Keep the common
             // tiers hot without retaining 64 Wasm instances on every worker.
             let limit = if crate::validation_performance::running_fixtures() {
-                4
+                16
             } else {
                 ENGINE_SCANNER_CACHE_SIZE
             };

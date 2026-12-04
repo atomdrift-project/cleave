@@ -27,6 +27,36 @@ static TOPLEVEL_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 /// concurrent scans in one process neither reset nor hide each other's queues.
 static ORDERED_SCANS: AtomicUsize = AtomicUsize::new(0);
 static TOPLEVEL_PENDING: AtomicUsize = AtomicUsize::new(0);
+/// Active full-pool `rayon::broadcast` scans where every Rayon worker already
+/// owns an independent top-level fixture lane. While non-zero and not draining,
+/// inner parallelism is suppressed so workers do not spin on `rayon::join`
+/// against sibling lanes that are busy with their own fixtures; once
+/// [`toplevel_draining`] becomes true, finished lanes return into Rayon's
+/// work-stealing loop and inner fan-out resumes for the tail.
+static SATURATED_BROADCASTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Guard marking a full-pool `rayon::broadcast` scan as saturated.
+#[cfg(feature = "lint")]
+pub(crate) struct SaturatedBroadcastGuard;
+
+#[cfg(feature = "lint")]
+impl SaturatedBroadcastGuard {
+    pub(crate) fn enter() -> Self {
+        SATURATED_BROADCASTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(feature = "lint")]
+impl Drop for SaturatedBroadcastGuard {
+    fn drop(&mut self) {
+        SATURATED_BROADCASTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn saturated_broadcast_active() -> bool {
+    SATURATED_BROADCASTS.load(Ordering::Acquire) > 0 && !toplevel_draining()
+}
 
 /// An ordered scan's share of [`TOPLEVEL_PENDING`], returned when dropped.
 pub(crate) struct PendingPaths(AtomicUsize);
@@ -468,7 +498,7 @@ fn serial_traits_forced() -> bool {
 /// with no idle worker runs them on the caller's thread as before. Only
 /// `CLEAVE_SERIAL_TRAITS` keeps them serial.
 pub(crate) fn heavy_tail_parallel() -> bool {
-    !serial_traits_forced()
+    !serial_traits_forced() && !saturated_broadcast_active()
 }
 
 fn max_inner_parallel_owners() -> usize {
@@ -539,7 +569,10 @@ fn try_claim_nested_member_owner() -> bool {
 /// do not inherit this thread-local flag, so this permits one extra level of
 /// fan-out without recreating unbounded recursive trees.
 pub(crate) fn try_enter_nested_member_parallelism() -> Option<NestedMemberParallelGuard> {
-    if rayon::current_thread_index().is_none() || serial_traits_forced() {
+    if rayon::current_thread_index().is_none()
+        || serial_traits_forced()
+        || saturated_broadcast_active()
+    {
         return None;
     }
     let previous = NESTED_MEMBER_PARALLELISM.with(Cell::get);
@@ -588,6 +621,9 @@ pub(crate) fn inner_work_parallel() -> bool {
     }
     if DEDICATED_POOL.with(Cell::get) {
         return true;
+    }
+    if saturated_broadcast_active() {
+        return false;
     }
     if toplevel_in_flight().load(Ordering::Acquire) <= 1 || toplevel_draining() {
         return true;

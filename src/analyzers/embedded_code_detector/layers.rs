@@ -131,8 +131,6 @@ pub(super) fn host_may_contain_script_obfuscation(content: &str) -> bool {
             .as_bytes()
             .windows(7)
             .any(|w| w.eq_ignore_ascii_case(b"execute"))
-        || stng::script::detect_script_language(content.as_bytes())
-            == Some(stng::script::ScriptLanguage::Lua)
 }
 
 pub(super) fn encoded_powershell_finding(

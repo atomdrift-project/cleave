@@ -1264,7 +1264,7 @@ impl ArchiveAnalyzer {
             nested_findings.extend(basename_findings);
         }
 
-        let container_findings = mapper.evaluate_container_composites(
+        let container_findings = mapper.evaluate_container_composites_after_own_traits(
             report,
             archive_data,
             &nested_findings,

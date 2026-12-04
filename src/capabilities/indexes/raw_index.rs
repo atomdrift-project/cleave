@@ -71,26 +71,33 @@ impl OffsetRecorder {
         }
     }
 
-    pub(super) fn hit_traits(&mut self, traits: &[usize], offset: u32) {
+    pub(super) fn hit_traits(&mut self, traits: &[usize], offset: u32) -> bool {
+        let mut all_overflowed = true;
         for &t in traits {
-            self.hit(t, offset);
+            if !self.hit(t, offset) {
+                all_overflowed = false;
+            }
         }
+        all_overflowed
     }
 
-    pub(super) fn hit(&mut self, trait_idx: usize, offset: u32) {
+    /// Record `offset` for `trait_idx`. Returns `true` if `trait_idx` is now
+    /// overflowed and no longer accepts offsets.
+    pub(super) fn hit(&mut self, trait_idx: usize, offset: u32) -> bool {
         if self.overflowed.contains(&trait_idx) {
-            return;
+            return true;
         }
         let entry = self.map.entry(trait_idx).or_default();
         if entry.last() == Some(&offset) {
-            return;
+            return false;
         }
         if entry.len() >= MAX_ATOM_OFFSETS {
             self.map.remove(&trait_idx);
             self.overflowed.insert(trait_idx);
-            return;
+            return true;
         }
         entry.push(offset);
+        false
     }
 
     pub(super) fn finish(mut self) -> FxHashMap<usize, Vec<u32>> {
@@ -107,15 +114,19 @@ pub(super) fn record_mapped(
     mapped: &[usize],
     via_patterns: Option<&[Vec<usize>]>,
     offset: u32,
-) {
+) -> bool {
     if let Some(pattern_to_traits) = via_patterns {
+        let mut all_overflowed = true;
         for &pattern_idx in mapped {
-            if let Some(traits) = pattern_to_traits.get(pattern_idx) {
-                rec.hit_traits(traits, offset);
+            if let Some(traits) = pattern_to_traits.get(pattern_idx)
+                && !rec.hit_traits(traits, offset)
+            {
+                all_overflowed = false;
             }
         }
+        all_overflowed
     } else {
-        rec.hit_traits(mapped, offset);
+        rec.hit_traits(mapped, offset)
     }
 }
 
@@ -492,13 +503,27 @@ impl FileTypeRegexSet {
         via_patterns: Option<&[Vec<usize>]>,
     ) -> FxHashSet<usize> {
         let mut out = FxHashSet::default();
+        let words_len = index_map.len().div_ceil(64);
+        let mut seen = vec![0u64; words_len];
+        let mut exhausted = vec![0u64; words_len];
         for mat in ac.find_overlapping_iter(content) {
             let idx = mat.pattern().as_usize();
+            let word_idx = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            if exhausted[word_idx] & bit != 0 {
+                continue;
+            }
             let Some(mapped) = index_map.get(idx) else {
+                exhausted[word_idx] |= bit;
                 continue;
             };
-            out.extend(mapped.iter().copied());
-            record_mapped(rec, mapped, via_patterns, mat.start() as u32);
+            if seen[word_idx] & bit == 0 {
+                seen[word_idx] |= bit;
+                out.extend(mapped.iter().copied());
+            }
+            if record_mapped(rec, mapped, via_patterns, mat.start() as u32) {
+                exhausted[word_idx] |= bit;
+            }
         }
         out
     }
@@ -511,8 +536,16 @@ impl FileTypeRegexSet {
     ) -> FxHashSet<usize> {
         let mut out = FxHashSet::default();
         let content_len = content.len();
+        let words_len = word_to_traits.len().div_ceil(64);
+        let mut seen = vec![0u64; words_len];
+        let mut exhausted = vec![0u64; words_len];
         for mat in ac.find_overlapping_iter(content) {
             let idx = mat.pattern().as_usize();
+            let word_idx = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            if exhausted[word_idx] & bit != 0 {
+                continue;
+            }
             let start = mat.start();
             let end = mat.end();
             let before_ok = start == 0
@@ -523,8 +556,13 @@ impl FileTypeRegexSet {
                 && after_ok
                 && let Some(trait_indices) = word_to_traits.get(idx)
             {
-                out.extend(trait_indices.iter().copied());
-                rec.hit_traits(trait_indices, start as u32);
+                if seen[word_idx] & bit == 0 {
+                    seen[word_idx] |= bit;
+                    out.extend(trait_indices.iter().copied());
+                }
+                if rec.hit_traits(trait_indices, start as u32) {
+                    exhausted[word_idx] |= bit;
+                }
             }
         }
         out
@@ -584,21 +622,26 @@ impl FileTypeRegexSet {
     ) -> FxHashSet<usize> {
         let mut out = FxHashSet::default();
         let total = index_map.len();
-        let mut seen: FxHashSet<usize> = FxHashSet::default();
+        let mut seen = vec![0u64; total.div_ceil(64)];
+        let mut seen_count = 0usize;
         // Overlapping iteration is required for correctness: `find_iter` is
         // non-overlapping, so when one pattern's match spans another's (e.g.
         // atoms "fs.readdirSync" and ".readdirSync" from different traits),
         // the contained pattern is silently consumed and its traits never
         // marked — which turns the atom gate into a false-negative machine.
-        // The per-pattern dedup plus the all-seen early exit keep the extra
+        // The per-pattern bitset plus the all-seen early exit keep the extra
         // match volume bounded.
         for mat in ac.find_overlapping_iter(content) {
             let idx = mat.pattern().as_usize();
-            if seen.insert(idx) {
+            let word = &mut seen[idx >> 6];
+            let bit = 1u64 << (idx & 63);
+            if *word & bit == 0 {
+                *word |= bit;
+                seen_count += 1;
                 if let Some(mapped) = index_map.get(idx) {
                     out.extend(mapped.iter().copied());
                 }
-                if seen.len() == total {
+                if seen_count == total {
                     break;
                 }
             }
@@ -647,10 +690,13 @@ impl FileTypeRegexSet {
         // match span must still get its own boundary check. `satisfied` skips
         // re-checking words that already passed, and exits once every word
         // has.
-        let mut satisfied: FxHashSet<usize> = FxHashSet::default();
+        let mut satisfied = vec![0u64; total.div_ceil(64)];
+        let mut satisfied_count = 0usize;
         for mat in ac.find_overlapping_iter(&content[lo..hi]) {
             let idx = mat.pattern().as_usize();
-            if satisfied.contains(&idx) {
+            let word_idx = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            if satisfied[word_idx] & bit != 0 {
                 continue;
             }
             let start = lo + mat.start();
@@ -664,8 +710,9 @@ impl FileTypeRegexSet {
                 && let Some(trait_indices) = word_to_traits.get(idx)
             {
                 out.extend(trait_indices.iter().copied());
-                satisfied.insert(idx);
-                if satisfied.len() == total {
+                satisfied[word_idx] |= bit;
+                satisfied_count += 1;
+                if satisfied_count == total {
                     break;
                 }
             }
@@ -883,7 +930,9 @@ impl RawContentRegexIndex {
                     // Derived now although the per-type sets that use it are
                     // built lazily: `MatchIndexes::build` saves new derivations
                     // when it finishes, and one first derived later is never saved.
-                    let _ = super::super::derivation_memo::prefix_literal(&pattern);
+                    if super::super::derivation_memo::prefix_literal(&pattern).is_none() {
+                        let _ = super::super::derivation_memo::shared_atom_set(&pattern);
+                    }
                     if trait_def.r#for.contains(&RuleFileType::All) {
                         universal_patterns.push((pattern, trait_idx));
                     } else {
@@ -1111,9 +1160,11 @@ impl RawContentRegexIndex {
                 .map(|(pattern, idx)| (pattern.clone(), *idx)),
         );
 
-        // Literal prefixes for Aho-Corasick pre-filtering, case-sensitive and
-        // case-insensitive (lowercased) apart; a pattern without one must
-        // always run.
+        // Literal atoms for Aho-Corasick pre-filtering, case-sensitive and
+        // case-insensitive (lowercased) apart. Prefer a single prefix literal;
+        // when absent, fall back to a mandatory any-of atom set so anchored or
+        // alternation `type: raw` patterns leave `no_literal_pass` and record
+        // atom offsets for windowed `eval_raw`.
         let mut cs_literals = Vec::new();
         let mut ci_literals = Vec::new();
         let mut patterns_without_literals: Vec<usize> = Vec::new();
@@ -1123,7 +1174,23 @@ impl RawContentRegexIndex {
                     ci_literals.push((literal.to_lowercase(), pattern_idx));
                 }
                 Some(literal) => cs_literals.push((literal, pattern_idx)),
-                None => patterns_without_literals.push(pattern_idx),
+                None => {
+                    if let Some(atoms) = super::super::derivation_memo::shared_atom_set(pattern)
+                        && !atoms.is_empty()
+                        && atoms.iter().all(|(a, _)| !a.is_empty())
+                    {
+                        let pattern_ci = pattern.starts_with("(?i)");
+                        for (literal, atom_ci) in atoms.iter() {
+                            if pattern_ci || *atom_ci {
+                                ci_literals.push((literal.to_ascii_lowercase(), pattern_idx));
+                            } else {
+                                cs_literals.push((literal.clone(), pattern_idx));
+                            }
+                        }
+                    } else {
+                        patterns_without_literals.push(pattern_idx);
+                    }
+                }
             }
         }
         let (cs_literal_prefixes, cs_literal_to_patterns) = group_by_key(cs_literals);

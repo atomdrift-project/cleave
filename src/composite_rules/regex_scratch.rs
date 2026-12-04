@@ -131,7 +131,7 @@ impl Drop for CheckoutReservation<'_> {
 
 /// Shard count for the global pool: enough that a wide rayon pool rarely
 /// collides on one lock.
-const GLOBAL_SHARDS: usize = 64;
+const GLOBAL_SHARDS: usize = 256;
 
 /// Parked caches one regex may hold. Live cache count per regex tracks its
 /// peak concurrent use; beyond this cap a returning cache is dropped rather

@@ -131,7 +131,7 @@ pub(super) fn product_walk(
     // *both* automata treat them alike, so the alphabet is one representative
     // per distinct pair of classes -- typically a dozen bytes, not 256.
     let (classes_a, classes_b) = (dfa_a.byte_classes(), dfa_b.byte_classes());
-    let mut seen_classes = HashSet::new();
+    let mut seen_classes = rustc_hash::FxHashSet::default();
     let alphabet: Vec<u8> = (0..=255u8)
         .filter(|&byte| seen_classes.insert((classes_a.get(byte), classes_b.get(byte))))
         .collect();
@@ -140,7 +140,7 @@ pub(super) fn product_walk(
     // and stepping it on could only walk it into a dead state and prune a
     // search that is still live for the other side. Under `anchored` there is
     // nothing to freeze -- the match has to end exactly at the value's end.
-    let mut seen = HashSet::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     let mut queue = std::collections::VecDeque::new();
     queue.push_back((start_a, start_b, false, false));
     seen.insert((start_a, start_b, false, false));

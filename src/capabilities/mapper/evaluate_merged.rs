@@ -87,6 +87,12 @@ pub(crate) fn merge_filefacts_context(
             report.merge_kv_subtree(&namespace, subtree);
         }
     }
+    // The digest already taken of this file's bytes, so a rule can name one
+    // exact file. Synthetic reports carry none.
+    if !report.target.sha256.is_empty() {
+        let digest = serde_json::json!({ "sha256": report.target.sha256 });
+        report.merge_kv_subtree("file", digest);
+    }
     let metrics = ctx.parsed.metrics();
     if !metrics.is_empty() {
         let dest = report
@@ -412,6 +418,18 @@ impl super::CapabilityMapper {
             cancellation,
             analysis.ast_node_text,
         );
+        let ast_nodes_by_kind = if ast_query_cache.is_none() {
+            cached_ast.map(|tree| {
+                crate::composite_rules::EvaluationContext::index_ast_nodes_by_kind(
+                    tree,
+                    binary_data
+                        .len()
+                        .min(crate::composite_rules::evaluators::AST_QUERY_BYTE_LIMIT),
+                )
+            })
+        } else {
+            None
+        };
 
         // Build all_strings ONCE — combines report strings, imports, and exports.
         // Source files use the raw file as the haystack (see `build_string_prefilter`).
@@ -440,6 +458,13 @@ impl super::CapabilityMapper {
         } else {
             text.symbol_match_index.find_matches(&all_symbols)
         };
+        let literal_candidates = text.literal_match_index.find_candidates(report);
+        let hex_matched_traits = if text.hex_match_index.is_empty() {
+            None
+        } else {
+            Some(text.hex_match_index.find_matches(binary_data))
+        };
+        let file_signatures = std::sync::OnceLock::new();
 
         let _d_strings = t_strings.elapsed();
 
@@ -469,10 +494,14 @@ impl super::CapabilityMapper {
             cached_evidence: &cached_evidence,
             regex_candidates: &regex_candidates,
             regex_candidate_strings: Some(&regex_candidate_strings),
+            literal_candidates: Some(&literal_candidates),
+            hex_matched_traits: hex_matched_traits.as_ref(),
+            file_signatures: &file_signatures,
             arch_ranges,
             ast_kind_cache,
             source_text_prefiltered,
             ast_query_cache: ast_query_cache.as_ref(),
+            ast_nodes_by_kind: ast_nodes_by_kind.as_ref(),
             ast_node_text: analysis.ast_node_text,
             // Decoded layers (`\uXXXX` escapes, base64, xor) can carry non-ASCII
             // text that the raw bytes do not: a `\u30xx`-escaped JS bundle is
@@ -798,72 +827,38 @@ impl super::CapabilityMapper {
         unless_context: Option<&FxHashSet<&str>>,
         leg_context: Option<&FxHashSet<&str>>,
     ) {
-        // Archive assembly normally rechecks only findings produced at the
-        // container level; a sibling's marker must not erase a member-local
-        // decision. A rule that explicitly declares a parent-aware downgrade
-        // opts into that parent context, though. Its inherited container copy
-        // must also be eligible for the same parent `unless:` after member
-        // downgrades have been applied, or the stale hostile copy survives on
-        // the package while its source member is already downgraded.
-        let parent_scoped_unless = if targets.is_some() {
-            let has_parent_scope =
-                |downgrade: Option<&crate::composite_rules::DowngradeConditions>| {
-                    downgrade.is_some_and(|downgrade| {
-                        matches!(
-                            downgrade.scope,
-                            Some(
-                                crate::composite_rules::Scope::Parent
-                                    | crate::composite_rules::Scope::FileOrParent
-                            )
-                        )
-                    })
-                };
-            self.rules
-                .loaded_traits()
-                .map(|(_, rule)| rule)
-                .filter(|rule| rule.unless.is_some() && has_parent_scope(rule.downgrade.as_ref()))
-                .map(|rule| rule.id.as_str())
-                .chain(
-                    self.rules
-                        .loaded_composites()
-                        .map(|(_, rule)| rule)
-                        .filter(|rule| {
-                            rule.unless.is_some() && has_parent_scope(rule.downgrade.as_ref())
-                        })
-                        .map(|rule| rule.id.as_str()),
-                )
-                .collect::<FxHashSet<_>>()
-        } else {
-            FxHashSet::default()
-        };
-
         // Third-party YARA findings are emitted by the scanner before the YAML
         // trait pass, so they cannot carry a normal `unless:` condition. Their
         // per-rule config may name a YAML context finding; apply that guard now,
         // once all same-file traits and composites are available.
-        let finding_ids: Vec<String> = findings.iter().map(|f| f.id.to_string()).collect();
-        let finding_id_refs: Vec<&str> = finding_ids.iter().map(String::as_str).collect();
-        let mut suppressed_third_party = FxHashSet::default();
-        for finding in findings.iter() {
-            if !finding.id.as_str().starts_with("third_party/")
-                || targets.is_some_and(|selected| !selected.contains(finding.id.as_str()))
-            {
-                continue;
+        let has_third_party = findings.iter().any(|finding| {
+            finding.id.as_str().starts_with("third_party/")
+                && targets.is_none_or(|selected| selected.contains(finding.id.as_str()))
+        });
+        if has_third_party {
+            let finding_id_refs: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+            let mut suppressed_third_party = FxHashSet::default();
+            for finding in findings.iter() {
+                if !finding.id.as_str().starts_with("third_party/")
+                    || targets.is_some_and(|selected| !selected.contains(finding.id.as_str()))
+                {
+                    continue;
+                }
+                if let Some(context_id) = crate::third_party_config::third_party_unless_match(
+                    finding.id.as_str(),
+                    &finding_id_refs,
+                ) {
+                    tracing::debug!(
+                        trait_id = %finding.id,
+                        context_id,
+                        "suppressed third-party YARA finding by configured unless context"
+                    );
+                    suppressed_third_party.insert(finding.id.to_string());
+                }
             }
-            if let Some(context_id) = crate::third_party_config::third_party_unless_match(
-                finding.id.as_str(),
-                &finding_id_refs,
-            ) {
-                tracing::debug!(
-                    trait_id = %finding.id,
-                    context_id,
-                    "suppressed third-party YARA finding by configured unless context"
-                );
-                suppressed_third_party.insert(finding.id.to_string());
+            if !suppressed_third_party.is_empty() {
+                findings.retain(|finding| !suppressed_third_party.contains(finding.id.as_str()));
             }
-        }
-        if !suppressed_third_party.is_empty() {
-            findings.retain(|finding| !suppressed_third_party.contains(finding.id.as_str()));
         }
 
         let index = self.unless_index();
@@ -871,19 +866,61 @@ impl super::CapabilityMapper {
             return;
         }
 
+        // Archive assembly normally rechecks only findings produced at the
+        // container level; a sibling's marker must not erase a member-local
+        // decision. A rule that explicitly declares a parent-aware downgrade
+        // opts into that parent context, though. Its inherited container copy
+        // must also be eligible for the same parent `unless:` after member
+        // downgrades have been applied, or the stale hostile copy survives on
+        // the package while its source member is already downgraded.
+        let parent_scoped_unless: Option<&FxHashSet<String>> = targets.map(|_| {
+            index.parent_scoped_unless.get_or_init(|| {
+                let has_parent_scope =
+                    |downgrade: Option<&crate::composite_rules::DowngradeConditions>| {
+                        downgrade.is_some_and(|downgrade| {
+                            matches!(
+                                downgrade.scope,
+                                Some(
+                                    crate::composite_rules::Scope::Parent
+                                        | crate::composite_rules::Scope::FileOrParent
+                                )
+                            )
+                        })
+                    };
+                index
+                    .by_id
+                    .iter()
+                    .filter(|(_, source)| match **source {
+                        super::UnlessSource::Trait(i) => {
+                            has_parent_scope(self.rules.trait_def(i).downgrade.as_ref())
+                        }
+                        super::UnlessSource::Composite(i) => {
+                            has_parent_scope(self.rules.composite(i).downgrade.as_ref())
+                        }
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+        });
+
         // Iterate to fixed point: removing a finding can expose further suppressions
         // in rules whose `unless:` referenced the just-removed finding.
         loop {
             let own_ids: FxHashSet<&str> = findings.iter().map(|f| f.id.as_str()).collect();
-            let mut file_ids = own_ids.clone();
-            file_ids.extend(unless_context.into_iter().flatten().copied());
+            let file_ids: Option<FxHashSet<&str>> =
+                unless_context.filter(|ctx| !ctx.is_empty()).map(|ctx| {
+                    let mut merged = own_ids.clone();
+                    merged.extend(ctx.iter().copied());
+                    merged
+                });
 
             let suppressed: FxHashSet<crate::types::Istr> = findings
                 .iter()
                 .filter(|finding| {
                     targets.is_none_or(|ids| {
                         ids.contains(finding.id.as_str())
-                            || parent_scoped_unless.contains(finding.id.as_str())
+                            || parent_scoped_unless
+                                .is_some_and(|set| set.contains(finding.id.as_str()))
                     })
                 })
                 .filter_map(|finding| {
@@ -893,7 +930,11 @@ impl super::CapabilityMapper {
                         super::UnlessSource::Composite(i)
                             if self.rules.composite(i).scope == Some(crate::composite_rules::Scope::Leaf)
                     );
-                    let visible = if leaf_scoped { &own_ids } else { &file_ids };
+                    let visible = if leaf_scoped {
+                        &own_ids
+                    } else {
+                        file_ids.as_ref().unwrap_or(&own_ids)
+                    };
                     let unless_conds = self.unless_conditions(*source);
                     let should_suppress = unless_conds.iter().any(|cond| {
                         cond.trait_references()
@@ -1058,13 +1099,21 @@ impl super::CapabilityMapper {
         current_ids: &FxHashSet<&str>,
     ) -> Option<Vec<crate::types::Istr>> {
         let backing = |condition: &Condition| -> Vec<&str> {
+            let refs = condition.trait_references();
+            if refs
+                .iter()
+                .all(|id| id.trim_end_matches('/').contains("::"))
+            {
+                return refs
+                    .iter()
+                    .filter_map(|id| current_ids.get(id.trim_end_matches('/')).copied())
+                    .collect();
+            }
             current_ids
                 .iter()
                 .copied()
                 .filter(|candidate| {
-                    condition
-                        .trait_references()
-                        .iter()
+                    refs.iter()
                         .any(|id| self.trait_reference_matches(id, candidate))
                 })
                 .collect()
@@ -1118,11 +1167,15 @@ impl super::CapabilityMapper {
         current_ids: &FxHashSet<&str>,
     ) -> bool {
         let matches = |id: &str| {
-            // Reuse the same exact, suffix, and directory-prefix rules as an
+            let trimmed = id.trim_end_matches('/');
+            if trimmed.contains("::") {
+                return current_ids.contains(trimmed);
+            }
+            // Reuse the same suffix and directory-prefix rules as an
             // ordinary trait reference.
             current_ids
                 .iter()
-                .any(|candidate| self.trait_reference_matches(id, candidate))
+                .any(|candidate| self.trait_reference_matches(trimmed, candidate))
         };
 
         if let Some(all) = &rule.all {
@@ -1140,15 +1193,23 @@ impl super::CapabilityMapper {
         {
             let mut matched = 0;
             for condition in any {
-                let count = current_ids
+                let refs = condition.trait_references();
+                let count = if refs
                     .iter()
-                    .filter(|candidate| {
-                        condition
-                            .trait_references()
-                            .iter()
-                            .any(|id| self.trait_reference_matches(id, candidate))
-                    })
-                    .count();
+                    .all(|id| id.trim_end_matches('/').contains("::"))
+                {
+                    refs.iter()
+                        .filter(|id| current_ids.contains(id.trim_end_matches('/')))
+                        .count()
+                } else {
+                    current_ids
+                        .iter()
+                        .filter(|candidate| {
+                            refs.iter()
+                                .any(|id| self.trait_reference_matches(id, candidate))
+                        })
+                        .count()
+                };
                 matched += count;
             }
             if matched < rule.needs.unwrap_or(1) {
@@ -1204,9 +1265,22 @@ impl super::CapabilityMapper {
     /// Mirrors the ID-matching logic used in `eval_trait` so that retroactive suppression
     /// behaves identically to runtime evaluation.
     fn unless_trait_id_matches(&self, id: &str, all_ids: &FxHashSet<&str>) -> bool {
-        all_ids
-            .iter()
-            .any(|finding_id| self.trait_reference_matches(id, finding_id))
+        let trimmed = id.trim_end_matches('/');
+        if trimmed.contains("::") {
+            return all_ids.contains(trimmed);
+        }
+        if !trimmed.contains('/') {
+            return all_ids.iter().any(|finding_id| {
+                finding_id
+                    .strip_suffix(trimmed)
+                    .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('/'))
+            });
+        }
+        all_ids.iter().any(|finding_id| {
+            finding_id.strip_prefix(trimmed).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with("::") || rest.starts_with('/')
+            })
+        })
     }
 
     /// Check whether one finding id satisfies a trait reference, including
@@ -1222,18 +1296,16 @@ impl super::CapabilityMapper {
         // No slashes: suffix match (short name, same-directory style).
         // e.g. "terminate" matches "execution/process::terminate"
         if !id.contains('/') {
-            let suffix_new = format!("::{id}");
-            let suffix_legacy = format!("/{id}");
-            return finding_id.ends_with(&suffix_new) || finding_id.ends_with(&suffix_legacy);
+            return finding_id
+                .strip_suffix(id)
+                .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('/'));
         }
 
         // Has slashes but no `::`: directory-prefix match.
         // e.g. "micro-behaviors/fs" matches any finding under that path.
-        let prefix_new = format!("{id}::");
-        let prefix_legacy = format!("{id}/");
-        finding_id == id
-            || finding_id.starts_with(&prefix_new)
-            || finding_id.starts_with(&prefix_legacy)
+        finding_id
+            .strip_prefix(id)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('/'))
     }
 }
 

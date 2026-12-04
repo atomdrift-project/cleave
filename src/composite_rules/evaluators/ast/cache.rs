@@ -1,0 +1,142 @@
+//! Compilation and process-wide caching for individual tree-sitter queries.
+
+use super::{
+    Anchors, CompiledAstQuery, DeferredPredicates, QUERY_CACHE, RequiredLiterals, RequiredNodes,
+    RequiredSubqueries, compile_query, count_unbounded_any_wildcards, per_root_kinds,
+    query_compiler,
+};
+use crate::composite_rules::types::FileType;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub(super) fn cached_ast_query(
+    lang: &tree_sitter::Language,
+    file_type: FileType,
+    query_str: &str,
+) -> Option<Arc<CompiledAstQuery>> {
+    cached_ast_query_for_source(lang, file_type, query_str, None)
+}
+
+pub(super) fn build_compiled_ast_query(
+    lang: &tree_sitter::Language,
+    query: tree_sitter::Query,
+    query_str: &str,
+) -> Arc<CompiledAstQuery> {
+    let literals = RequiredLiterals::of(&query, query_str);
+    crate::capabilities::derivation_memo::record_ast_literals(query_str, literals.to_stored());
+    let nodes = RequiredNodes::of(lang, &query, query_str);
+    let subqueries = if RequiredSubqueries::enabled() {
+        RequiredSubqueries::of(lang, &query, query_str)
+    } else {
+        RequiredSubqueries::default()
+    };
+    let deferred = DeferredPredicates::of(&query, query_str);
+    let ignore_comments = super::super::ast_comment_view::requested(&query);
+    let root_kinds = per_root_kinds(lang, &query, query_str);
+    let anchors = Anchors::of(lang, &query, query_str);
+    Arc::new(CompiledAstQuery {
+        query,
+        deferred,
+        literals,
+        nodes,
+        subqueries,
+        ignore_comments,
+        // Includes #any-match?, #not-match?, and #any-not-match?.
+        // Text or comments containing "match?" can only cause an
+        // unnecessary clone.
+        has_match_predicates: query_str.contains("match?"),
+        root_kinds,
+        anchors,
+        multi_wildcard: count_unbounded_any_wildcards(query_str) >= 2,
+        anchor_checks: std::sync::atomic::AtomicU32::new(0),
+    })
+}
+
+/// A compiled AST query produced during validation, ready to publish into
+/// `QUERY_CACHE` so fixture analysis reuses the exact compilation instead of
+/// compiling every query a second time.
+#[cfg(feature = "lint")]
+pub(crate) struct PrecompiledAstQuery(tree_sitter::Language, Box<str>, Arc<CompiledAstQuery>);
+
+/// Compile `query_str` against `language` and prepare it for `QUERY_CACHE`.
+#[cfg(feature = "lint")]
+pub(crate) fn compile_source_query_for_cache(
+    language: &str,
+    query_str: &str,
+) -> Result<PrecompiledAstQuery, String> {
+    let (lang, query) =
+        filefacts::compile_source_query(language, query_str).map_err(|e| e.to_string())?;
+    let compiled = build_compiled_ast_query(&lang, query, query_str);
+    Ok(PrecompiledAstQuery(lang, query_str.into(), compiled))
+}
+
+/// Publish precompiled AST queries into the process-wide `QUERY_CACHE`.
+#[cfg(feature = "lint")]
+pub(crate) fn insert_precompiled_queries(entries: impl IntoIterator<Item = PrecompiledAstQuery>) {
+    let mut cache = QUERY_CACHE.write();
+    for PrecompiledAstQuery(lang, query_str, compiled) in entries {
+        cache
+            .entry(lang)
+            .or_default()
+            .entry(query_str)
+            .or_insert(Some(compiled));
+    }
+}
+
+pub(super) fn cached_ast_query_for_source(
+    lang: &tree_sitter::Language,
+    file_type: FileType,
+    query_str: &str,
+    source: Option<&[u8]>,
+) -> Option<Arc<CompiledAstQuery>> {
+    let lookup = || QUERY_CACHE.read().get(lang)?.get(query_str).cloned();
+    if let Some(entry) = lookup() {
+        return entry;
+    }
+    if let Some(source) = source
+        && remembered_literals_may_match(query_str, source) == Some(false)
+    {
+        return None;
+    }
+    let diagnostic = tracing::enabled!(tracing::Level::DEBUG);
+    let wait_started = diagnostic.then(Instant::now);
+    let _compiler = query_compiler(lang, query_str).lock();
+    if let Some(started) = wait_started
+        && started.elapsed().as_millis() >= 10
+    {
+        tracing::debug!(wait_ms = started.elapsed().as_millis(), file_type = ?file_type, grammar = ?lang.name(),
+            "waited for AST query compiler");
+    }
+    if let Some(entry) = lookup() {
+        return entry;
+    }
+    let compile_started = diagnostic.then(Instant::now);
+    let compiled = compile_query(lang, query_str)
+        .map(|query| build_compiled_ast_query(lang, query, query_str));
+    if let Some(started) = compile_started {
+        tracing::debug!(compile_us = started.elapsed().as_micros(), file_type = ?file_type, grammar = ?lang.name(),
+            success = compiled.is_some(), query = ?query_str, "compiled individual AST query");
+    }
+    QUERY_CACHE
+        .write()
+        .entry(lang.clone())
+        .or_default()
+        .insert(query_str.into(), compiled.clone());
+    compiled
+}
+
+/// Whether `source` holds the literals some pattern of `query_str` requires,
+/// by the requirements an earlier process recorded. `None` when there is no
+/// record. Mirrors [`RequiredLiterals::may_match`].
+pub(super) fn remembered_literals_may_match(query_str: &str, source: &[u8]) -> Option<bool> {
+    crate::capabilities::derivation_memo::with_ast_literals(query_str, |patterns| {
+        patterns.is_empty()
+            || patterns.iter().any(|requirements| {
+                requirements.iter().all(|any| {
+                    any.iter().any(|(literal, ci)| {
+                        super::super::ast_gate::source_contains(source, literal, *ci)
+                    })
+                })
+            })
+    })
+}

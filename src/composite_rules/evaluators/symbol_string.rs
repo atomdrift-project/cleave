@@ -1058,6 +1058,9 @@ pub(crate) fn eval_text<'a, 'b>(
         ) {
             return raw;
         }
+        if raw.matched && !match_count_needed() && !match_locations_needed() {
+            return raw;
+        }
         // The raw-content gate swept the decoded values for atoms: when this
         // very `if:` pattern's atoms are absent there, the per-string pass
         // cannot match and is skipped (`decoded_skip` is keyed on the pattern
@@ -1069,6 +1072,7 @@ pub(crate) fn eval_text<'a, 'b>(
                 .regex
                 .map(String::as_str)
                 .or(params.word.map(String::as_str))
+                .or(params.substr.map(String::as_str))
                 == Some(indexed)
         {
             super::raw_window_stats::bump(&super::raw_window_stats::DECODED_SKIPPED);
@@ -1361,6 +1365,9 @@ fn eval_text_encoded<'a, 'b>(
 
     let mut evidence = Vec::new();
     let mut match_count = 0usize;
+    let needs_count = match_count_needed();
+    let needs_locations = match_locations_needed();
+    let count_bound = match_count_bound();
 
     matcher.with_batch(ctx.encoded_strings().len(), |matcher| {
         for &idx in ctx.encoded_strings() {
@@ -1421,6 +1428,9 @@ fn eval_text_encoded<'a, 'b>(
                     ..Default::default()
                 });
             }
+            if !needs_locations && (!needs_count || match_count >= count_bound) {
+                break;
+            }
         }
     });
 
@@ -1479,7 +1489,17 @@ pub(crate) fn eval_string_literal_with_options<'a, 'b>(
     ctx: &EvaluationContext<'b>,
     exclude_docstrings: bool,
 ) -> ConditionResult {
-    let literals = ctx.literal_strings();
+    let primary_pattern = params
+        .exact
+        .or(params.substr)
+        .or(params.word)
+        .or(params.regex)
+        .map(String::as_str);
+    let literals = ctx
+        .current_trait_idx
+        .and_then(|idx| ctx.literal_candidate_strings?.get(&idx))
+        .filter(|&&(expected, _)| primary_pattern == Some(expected))
+        .map_or_else(|| ctx.literal_strings(), |&(_, list)| list);
     if literals.is_empty() {
         return ConditionResult {
             precision: string_match_precision(params),

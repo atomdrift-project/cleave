@@ -57,7 +57,18 @@ struct QueryCosts {
     names: rustc_hash::FxHashSet<Arc<str>>,
 }
 
-static QUERY_COSTS: LazyLock<Mutex<QueryCosts>> = LazyLock::new(Mutex::default);
+const QUERY_COST_SHARDS: usize = 64;
+
+static QUERY_COSTS: LazyLock<[Mutex<QueryCosts>; QUERY_COST_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(QueryCosts::default())));
+
+fn query_cost_shard(path: &str, sha256: &str) -> &'static Mutex<QueryCosts> {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    path.hash(&mut h);
+    sha256.hash(&mut h);
+    &QUERY_COSTS[(h.finish() as usize) & (QUERY_COST_SHARDS - 1)]
+}
 
 fn intern(names: &mut rustc_hash::FxHashSet<Arc<str>>, text: &str) -> Arc<str> {
     if let Some(name) = names.get(text) {
@@ -109,7 +120,7 @@ pub(crate) fn ast_execution_started() -> Option<ExecutionTimer> {
         }
         ExecutionTimer {
             cpu: thread_cpu_time(),
-            wall: Instant::now(),
+            wall: crate::composite_rules::trait_timing::EvalTimer::start(),
         }
     })
 }
@@ -124,7 +135,7 @@ pub(crate) fn note_unanchored_run() {
 
 pub(crate) struct ExecutionTimer {
     cpu: Duration,
-    wall: Instant,
+    wall: crate::composite_rules::trait_timing::EvalTimer,
 }
 impl Drop for ExecutionTimer {
     fn drop(&mut self) {
@@ -213,7 +224,13 @@ impl Drop for QueryTimer<'_> {
             full_count: self.full_count,
             anchored: self.unanchored_runs == UNANCHORED_RUNS.with(Cell::get),
         };
-        record_cost(&mut QUERY_COSTS.lock(), key, self.id, self.query, elapsed);
+        record_cost(
+            &mut query_cost_shard(&key.path, &key.sha256).lock(),
+            key,
+            self.id,
+            self.query,
+            elapsed,
+        );
     }
 }
 
@@ -277,41 +294,44 @@ pub(crate) fn confirm_outliers(
             anchored,
         })
         .collect();
+    let shard = query_cost_shard(path, sha256);
     for _ in 0..CONFIRMATION_ROUNDS {
         // Snapshot the candidates: the lock is not held while queries run.
-        let candidates: Vec<Candidate> = groups
-            .iter()
-            .flat_map(|key| {
-                let state = QUERY_COSTS.lock();
-                let costs = &state.groups;
-                let over_fence: Option<Vec<_>> = costs.get(key).and_then(|rules| {
-                    if !rules
-                        .values()
-                        .any(|cost| cost.cost > AST_OUTLIER_NOISE_ALLOWANCE)
-                    {
-                        return None;
-                    }
-                    let (median, fence) = group_fence(costs, key)?;
-                    let reference = median_query(rules)?;
-                    Some(
-                        rules
-                            .iter()
-                            .filter(|(_, c)| c.cost > fence && !c.confirmed)
-                            .map(|(id, c)| Candidate {
-                                key: key.clone(),
-                                id: id.clone(),
-                                query: c.query.clone(),
-                                cost: c.cost,
-                                reference: reference.clone(),
-                                median,
-                            })
-                            .collect(),
-                    )
-                });
-                drop(state);
-                over_fence.unwrap_or_default()
-            })
-            .collect();
+        let candidates: Vec<Candidate> = {
+            let state = shard.lock();
+            let result = groups
+                .iter()
+                .flat_map(|key| {
+                    let over_fence: Option<Vec<_>> = state.groups.get(key).and_then(|rules| {
+                        if !rules
+                            .values()
+                            .any(|cost| cost.cost > AST_OUTLIER_NOISE_ALLOWANCE)
+                        {
+                            return None;
+                        }
+                        let (median, fence) = group_fence(&state.groups, key)?;
+                        let reference = median_query(rules)?;
+                        Some(
+                            rules
+                                .iter()
+                                .filter(|(_, c)| c.cost > fence && !c.confirmed)
+                                .map(|(id, c)| Candidate {
+                                    key: key.clone(),
+                                    id: id.clone(),
+                                    query: c.query.clone(),
+                                    cost: c.cost,
+                                    reference: reference.clone(),
+                                    median,
+                                })
+                                .collect(),
+                        )
+                    });
+                    over_fence.unwrap_or_default()
+                })
+                .collect();
+            drop(state);
+            result
+        };
         if candidates.is_empty() {
             return;
         }
@@ -330,7 +350,7 @@ pub(crate) fn confirm_outliers(
                     _ => cost,
                 });
             }
-            let mut costs = QUERY_COSTS.lock();
+            let mut costs = shard.lock();
             if let Some(cost) = costs
                 .groups
                 .get_mut(&c.key)
@@ -447,7 +467,9 @@ impl Session {
     pub(crate) fn begin() -> Self {
         FIXTURE_SESSION.store(true, Ordering::Relaxed);
         ISSUES.lock().clear();
-        *QUERY_COSTS.lock() = QueryCosts::default();
+        for shard in QUERY_COSTS.iter() {
+            *shard.lock() = QueryCosts::default();
+        }
         ACTIVE.0.store(
             !validation_controls::is_validator_disabled(VALIDATOR),
             Ordering::Relaxed,
@@ -458,9 +480,11 @@ impl Session {
     #[cfg(feature = "lint")]
     pub(crate) fn issues(&self) -> Vec<ValidationIssue> {
         let mut issues = ISSUES.lock().clone();
-        let outliers = outlier_issues(&QUERY_COSTS.lock().groups);
-        for (key, problem) in outliers {
-            issues.entry(key).or_insert(problem);
+        for shard in QUERY_COSTS.iter() {
+            let shard_issues = outlier_issues(&shard.lock().groups);
+            for (key, problem) in shard_issues {
+                issues.entry(key).or_insert(problem);
+            }
         }
         issues.into_values().collect()
     }
@@ -507,7 +531,9 @@ impl Drop for Session {
         FIXTURE_SESSION.store(false, Ordering::Relaxed);
         ACTIVE.0.store(false, Ordering::Relaxed);
         ISSUES.lock().clear();
-        *QUERY_COSTS.lock() = QueryCosts::default();
+        for shard in QUERY_COSTS.iter() {
+            *shard.lock() = QueryCosts::default();
+        }
     }
 }
 
@@ -553,7 +579,8 @@ const CPU_READING_AGE: Duration = Duration::from_millis(1);
 
 thread_local! {
     /// This thread's CPU time and when it was read: see [`RuleTimer::start`].
-    static CPU_READING: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+    static CPU_READING: Cell<Option<(crate::composite_rules::trait_timing::EvalTimer, Duration)>> =
+        const { Cell::new(None) };
 }
 
 /// Covers positive, unless, downgrade, and early-return paths. CPU time avoids
@@ -567,7 +594,7 @@ pub(crate) struct RuleTimer<'a> {
     /// The thread's CPU time `stale` before `wall`.
     cpu: Duration,
     stale: Duration,
-    wall: Instant,
+    wall: crate::composite_rules::trait_timing::EvalTimer,
 }
 impl<'a> RuleTimer<'a> {
     /// Reading the thread's CPU clock is a kernel call, and a file starts
@@ -581,13 +608,22 @@ impl<'a> RuleTimer<'a> {
         ctx: &'a EvaluationContext<'_>,
     ) -> Option<Self> {
         active().then(|| {
-            let wall = Instant::now();
-            let (read, cpu) = CPU_READING.with(|reading| match reading.get() {
-                Some(last) if wall.duration_since(last.0) < CPU_READING_AGE => last,
-                _ => {
-                    let fresh = (wall, thread_cpu_time());
-                    reading.set(Some(fresh));
-                    fresh
+            let wall = crate::composite_rules::trait_timing::EvalTimer::start();
+            let (stale, cpu) = CPU_READING.with(|reading| match reading.get() {
+                Some((last_wall, last_cpu)) => {
+                    let age = last_wall.elapsed();
+                    if age < CPU_READING_AGE {
+                        (age, last_cpu)
+                    } else {
+                        let fresh = thread_cpu_time();
+                        reading.set(Some((wall, fresh)));
+                        (Duration::ZERO, fresh)
+                    }
+                }
+                None => {
+                    let fresh = thread_cpu_time();
+                    reading.set(Some((wall, fresh)));
+                    (Duration::ZERO, fresh)
                 }
             });
             Self {
@@ -597,7 +633,7 @@ impl<'a> RuleTimer<'a> {
                 threshold: Duration::from_millis(ctx.slow_rule_ms),
                 probe_cpu: PROBE_CPU.with(Cell::get),
                 cpu,
-                stale: wall.duration_since(read),
+                stale,
                 wall,
             }
         })
@@ -784,7 +820,8 @@ mod tests {
             full_count: false,
             anchored: true,
         };
-        QUERY_COSTS.lock().groups.insert(key.clone(), rules);
+        let shard = query_cost_shard(path, "sha");
+        shard.lock().groups.insert(key.clone(), rules);
         confirm_outliers(path, "sha", |query, full_count| {
             (!full_count).then(|| {
                 Duration::from_micros(if query == "candidate" {
@@ -794,7 +831,7 @@ mod tests {
                 })
             })
         });
-        QUERY_COSTS.lock().groups.remove(&key).unwrap()["8"].cost
+        shard.lock().groups.remove(&key).unwrap()["8"].cost
     }
 
     #[test]
@@ -983,11 +1020,12 @@ mod tests {
         let anchored: Vec<_> = (0..9).map(|i| (format!("a{i}"), 30)).collect();
         let mut walks: Vec<_> = (0..8).map(|i| (format!("w{i}"), 2000)).collect();
         walks.push(("candidate".to_owned(), 90_000));
-        QUERY_COSTS
+        let shard = query_cost_shard(path, "sha");
+        shard
             .lock()
             .groups
             .insert(group(path, true), costs(&anchored));
-        QUERY_COSTS
+        shard
             .lock()
             .groups
             .insert(group(path, false), costs(&walks));
@@ -1003,16 +1041,8 @@ mod tests {
             references.push(query.to_owned());
             Some(Duration::from_micros(4000))
         });
-        let anchored = QUERY_COSTS
-            .lock()
-            .groups
-            .remove(&group(path, true))
-            .unwrap();
-        let walks = QUERY_COSTS
-            .lock()
-            .groups
-            .remove(&group(path, false))
-            .unwrap();
+        let anchored = shard.lock().groups.remove(&group(path, true)).unwrap();
+        let walks = shard.lock().groups.remove(&group(path, false)).unwrap();
         assert!(!references.is_empty());
         assert!(
             references.iter().all(|q| q.starts_with("q-w")),

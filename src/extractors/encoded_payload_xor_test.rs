@@ -156,3 +156,64 @@ fn nested_depth_limit_and_invalid_control_text_are_preserved() {
         (encoded.into_bytes(), chain)
     );
 }
+
+/// A one-section PE with the usual DOS stub text, XORed with `key`.
+fn xored_pe(key: u8) -> Vec<u8> {
+    let mut b = vec![0u8; 1024];
+    b[..4].copy_from_slice(b"MZ\x90\0");
+    b[0x3c..0x40].copy_from_slice(&128u32.to_le_bytes());
+    b[0x4e..0x4e + 39].copy_from_slice(b"This program cannot be run in DOS mode.");
+    b[128..132].copy_from_slice(b"PE\0\0");
+    b[132..134].copy_from_slice(&0x14cu16.to_le_bytes());
+    b[134..136].copy_from_slice(&1u16.to_le_bytes());
+    b[148..150].copy_from_slice(&224u16.to_le_bytes());
+    b[152..154].copy_from_slice(&0x10bu16.to_le_bytes());
+    b.iter().map(|byte| byte ^ key).collect()
+}
+
+fn stub_at(offset: u64) -> ExtractedString {
+    ExtractedString::new(
+        "This program cannot be run in DOS mode.",
+        offset,
+        StringMethod::XorDecode,
+    )
+}
+
+#[test]
+fn embedded_xor_pe_is_decoded_from_its_stub() {
+    let mut carrier = b"\x7fELF".to_vec();
+    carrier.resize(0x200, 0);
+    carrier.extend(xored_pe(0x02));
+    let out = xor_embedded_pes(&carrier, &[stub_at(0x24e)]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].original_offset, 0x200);
+    assert_eq!(out[0].detected_type, FileType::Pe);
+    assert!(out[0].data.starts_with(b"MZ\x90\0"));
+    // A second stub string inside the same image adds nothing.
+    assert_eq!(
+        xor_embedded_pes(&carrier, &[stub_at(0x24e), stub_at(0x24e)]).len(),
+        1
+    );
+}
+
+#[test]
+fn embedded_xor_pe_needs_a_decoded_stub() {
+    let mut carrier = b"\x7fELF".to_vec();
+    carrier.resize(0x200, 0);
+    carrier.extend(xored_pe(0x02));
+    assert!(xor_embedded_pes(&carrier, &[]).is_empty());
+    let plain = ExtractedString::new(
+        "This program cannot be run in DOS mode.",
+        0x24e,
+        StringMethod::RawScan,
+    );
+    assert!(xor_embedded_pes(&carrier, &[plain]).is_empty());
+    // A stub that no XORed header precedes yields nothing.
+    assert!(xor_embedded_pes(&carrier, &[stub_at(0x10)]).is_empty());
+}
+
+#[test]
+fn whole_file_xor_pe_is_left_to_the_file_key() {
+    let whole = xored_pe(0x02);
+    assert!(xor_embedded_pes(&whole, &[stub_at(0x4e)]).is_empty());
+}

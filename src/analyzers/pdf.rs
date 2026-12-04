@@ -107,16 +107,19 @@ impl PdfAnalyzer {
         // Matches the office analyzer's pattern.
         let nested_findings: Vec<_> = report.findings[findings_before_subfiles..].to_vec();
         if !nested_findings.is_empty() {
-            let container_findings = self.engine.rules().evaluate_container_composites(
-                &report,
-                data,
-                &nested_findings,
-                &report.target.file_type,
-                // PDF subfile findings are not origin-stamped yet; see
-                // SCOPE_PLAN.md ("Open"). `None` keeps every leg reachable here
-                // rather than silently dropping them.
-                None,
-            );
+            let container_findings = self
+                .engine
+                .rules()
+                .evaluate_container_composites_after_own_traits(
+                    &report,
+                    data,
+                    &nested_findings,
+                    &report.target.file_type,
+                    // PDF subfile findings are not origin-stamped yet; see
+                    // SCOPE_PLAN.md ("Open"). `None` keeps every leg reachable here
+                    // rather than silently dropping them.
+                    None,
+                );
             report.findings.extend(container_findings);
         }
 

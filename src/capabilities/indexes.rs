@@ -19,6 +19,14 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
+mod hex_index;
+#[allow(clippy::wildcard_imports)]
+pub(crate) use hex_index::*;
+
+mod literal_index;
+#[allow(clippy::wildcard_imports)]
+pub(crate) use literal_index::*;
+
 mod raw_index;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use raw_index::*;
@@ -35,8 +43,10 @@ pub(crate) use symbol_index::*;
 ///
 /// A trait an index gates is evaluated only when the prefilter hits, so an
 /// automaton that fails to build silently disables every trait behind it; a
-/// failure is logged as an error instead of being dropped. aho-corasick picks
-/// the automaton kind (a contiguous DFA at these pattern counts).
+/// failure is logged as an error instead of being dropped. Uses a byte-class
+/// compressed DFA within a bounded pattern-byte budget so overlapping sweeps
+/// run at O(1)/byte instead of falling back to `ContiguousNFA` past 100
+/// patterns.
 fn build_index_automaton<P: AsRef<[u8]>>(
     patterns: &[P],
     ascii_case_insensitive: bool,
@@ -45,10 +55,12 @@ fn build_index_automaton<P: AsRef<[u8]>>(
         return None;
     }
     let started = std::time::Instant::now();
+    let total_bytes: usize = patterns.iter().map(|p| p.as_ref().len()).sum();
     let mut builder = AhoCorasick::builder();
-    // For small file-type indexes, only the root needs a dense transition table.
-    if patterns.len() <= 4096 {
-        builder.dense_depth(1);
+    if total_bytes <= 100_000 {
+        builder.kind(Some(aho_corasick::AhoCorasickKind::DFA));
+    } else {
+        builder.dense_depth(2);
     }
     match builder
         .ascii_case_insensitive(ascii_case_insensitive)
@@ -57,7 +69,8 @@ fn build_index_automaton<P: AsRef<[u8]>>(
         Ok(automaton) => {
             tracing::debug!(
                 patterns = patterns.len(),
-                bytes = patterns.iter().map(|p| p.as_ref().len()).sum::<usize>(),
+                bytes = total_bytes,
+                memory_kb = automaton.memory_usage() / 1024,
                 ascii_case_insensitive,
                 kind = ?automaton.kind(),
                 elapsed_ms = started.elapsed().as_millis() as u64,

@@ -17,10 +17,8 @@ pub(super) fn check_anchoring(
     query_str: &str,
     ctx: &EvaluationContext<'_>,
     cpu_budget: std::time::Duration,
+    prior_anchored: &ConditionResult,
 ) {
-    let _count = super::super::symbol_string::MatchCountGuard::set(true);
-    let anchored = run_ast_query(query_str, ctx, cpu_budget, true, &mut false);
-    let whole = run_ast_query(query_str, ctx, cpu_budget, false, &mut false);
     let bounded = |result: &ConditionResult| {
         result.warnings.iter().any(|warning| {
             matches!(
@@ -30,7 +28,41 @@ pub(super) fn check_anchoring(
             )
         })
     };
-    if bounded(&anchored) || bounded(&whole) || ctx.is_cancelled() {
+    if bounded(prior_anchored) || ctx.is_cancelled() {
+        return;
+    }
+    // Fast path: when the anchored pass found zero matches, a count-all re-run
+    // is identical (0 matches either way), and the whole-tree walk only needs to
+    // prove whether *any* match exists (stopping at the first hit).
+    if prior_anchored.match_count == 0 {
+        let _count = super::super::symbol_string::MatchCountGuard::set(false);
+        let whole = run_ast_query(query_str, ctx, cpu_budget, false, &mut false);
+        if bounded(&whole) || ctx.is_cancelled() {
+            return;
+        }
+        if whole.match_count > 0 {
+            crate::validation_performance::anchoring_diverged(
+                query_str,
+                &ctx.report.target.path,
+                &format!(
+                    "0 anchored matches, {} whole-tree matches",
+                    whole.match_count
+                ),
+            );
+        }
+        return;
+    }
+    let already_counted = super::super::symbol_string::match_count_needed();
+    let _count = super::super::symbol_string::MatchCountGuard::set(true);
+    let owned_anchored;
+    let anchored = if already_counted {
+        prior_anchored
+    } else {
+        owned_anchored = run_ast_query(query_str, ctx, cpu_budget, true, &mut false);
+        &owned_anchored
+    };
+    let whole = run_ast_query(query_str, ctx, cpu_budget, false, &mut false);
+    if bounded(anchored) || bounded(&whole) || ctx.is_cancelled() {
         return;
     }
     // Evidence is capped; past the cap, which matches are kept depends on
@@ -47,7 +79,7 @@ pub(super) fn check_anchoring(
     let comparable = anchored.evidence.len() < MAX_EVIDENCE_PER_TRAIT
         && whole.evidence.len() < MAX_EVIDENCE_PER_TRAIT;
     if anchored.match_count != whole.match_count
-        || (comparable && evidence(&anchored) != evidence(&whole))
+        || (comparable && evidence(anchored) != evidence(&whole))
     {
         crate::validation_performance::anchoring_diverged(
             query_str,

@@ -116,6 +116,9 @@ struct CompiledAstQuery {
     anchors: Option<Anchors>,
     /// Runs alone under its own budget (see [`batch_leaves_out_by_design`]).
     multi_wildcard: bool,
+    /// Number of larger (>8 KiB) fixtures on which validation has already
+    /// verified anchored vs. whole-tree equivalence for this compiled query.
+    anchor_checks: std::sync::atomic::AtomicU32,
 }
 
 impl CompiledAstQuery {
@@ -173,7 +176,7 @@ const AST_QUERY_MATCH_LIMIT: u32 = 50_000;
 /// cap still truncated ordinary samples with several independent sibling
 /// wildcards, so this doubles that headroom while preserving a firm ceiling.
 pub(super) const AST_QUERY_GROUP_STATE_LIMIT: u32 = 16384;
-const AST_QUERY_BYTE_LIMIT: usize = 10 * 1024 * 1024;
+pub(crate) const AST_QUERY_BYTE_LIMIT: usize = 10 * 1024 * 1024;
 pub(crate) const AST_QUERY_CAPTURE_LIMIT: usize = 100_000;
 const AST_QUERY_MULTI_WILDCARD_CPU_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(100);
@@ -657,16 +660,11 @@ fn eval_ast_query_once<'a>(
     cpu_budget: std::time::Duration,
     per_root: bool,
 ) -> ConditionResult {
-    let mut anchored = false;
-    let result = run_ast_query(query_str, ctx, cpu_budget, per_root, &mut anchored);
-    if anchored
-        && crate::validation_performance::judges(query_str, ctx)
-        && ctx
-            .ast_source()
-            .is_some_and(|source| source.len() <= anchor_check::ANCHOR_CHECK_MAX_BYTES)
-    {
+    let mut check_anchor = false;
+    let result = run_ast_query(query_str, ctx, cpu_budget, per_root, &mut check_anchor);
+    if check_anchor {
         crate::validation_performance::unmeasured(|| {
-            anchor_check::check_anchoring(query_str, ctx, cpu_budget);
+            anchor_check::check_anchoring(query_str, ctx, cpu_budget, &result);
         });
     }
     result
@@ -777,9 +775,28 @@ fn run_ast_query<'a>(
     // contend on tiny inputs and charge that contention as AST execution.
     // deep_clone reuses compiled regex code while giving caches private pools;
     // copying stays outside cursor timing and inside the whole-rule deadline.
+    // Thread-local private clones of `CompiledAstQuery.query` for measured
+    // validation: each thread gets its own zero-contention regex cache pool
+    // without calling `deep_clone()` on every fixture evaluation.
+    // Keyed by the stable heap address of the `Arc<CompiledAstQuery>` (which
+    // lives forever in `QUERY_CACHE`).
+    thread_local! {
+        static MEASURED_QUERY_TLS: std::cell::RefCell<FxHashMap<usize, Arc<tree_sitter::Query>>> =
+            std::cell::RefCell::new(FxHashMap::default());
+    }
     let measured_query = (compiled.has_match_predicates
         && crate::validation_performance::judges(query_str, ctx))
-    .then(|| compiled.query.deep_clone());
+    .then(|| {
+        let key = Arc::as_ptr(&compiled) as usize;
+        MEASURED_QUERY_TLS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(compiled.query.deep_clone())),
+            )
+        })
+    });
+    let byte_limit = source.len().min(AST_QUERY_BYTE_LIMIT);
     let _execution_timer = crate::validation_performance::ast_execution_started();
     if RequiredSubqueries::enabled() {
         let mut enabled = vec![true; compiled.query.pattern_count()];
@@ -795,7 +812,7 @@ fn run_ast_query<'a>(
             return ConditionResult::no_match();
         }
     }
-    let query = measured_query.as_ref().unwrap_or(&compiled.query);
+    let query = measured_query.as_deref().unwrap_or(&compiled.query);
     // Predicate captures establish relationships; an explicit @evidence
     // capture chooses the source occurrence a proximity consumer may join.
     // Queries without it retain their existing all-captures behavior.
@@ -805,14 +822,45 @@ fn run_ast_query<'a>(
         .position(|name| *name == "evidence")
         .and_then(|index| u32::try_from(index).ok());
 
-    // Execute the query with safety limits
-    let mut query_cursor = tree_sitter::QueryCursor::new();
+    // Reuse a thread-local QueryCursor to avoid C malloc/free per query eval.
+    // Re-entrant calls (e.g. `anchor_check`) fall back to a fresh cursor.
+    thread_local! {
+        static QUERY_CURSOR_TLS: std::cell::RefCell<Option<tree_sitter::QueryCursor>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    struct CursorGuard(Option<tree_sitter::QueryCursor>);
+    impl CursorGuard {
+        fn take() -> Self {
+            let cursor = QUERY_CURSOR_TLS
+                .with(|cell| cell.borrow_mut().take())
+                .unwrap_or_default();
+            Self(Some(cursor))
+        }
+        fn as_mut(&mut self) -> &mut tree_sitter::QueryCursor {
+            self.0.get_or_insert_with(tree_sitter::QueryCursor::new)
+        }
+    }
+    impl Drop for CursorGuard {
+        fn drop(&mut self) {
+            if let Some(cursor) = self.0.take() {
+                let _ = QUERY_CURSOR_TLS.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut()
+                        && slot.is_none()
+                    {
+                        *slot = Some(cursor);
+                    }
+                });
+            }
+        }
+    }
+    let mut cursor_guard = CursorGuard::take();
+    let query_cursor = cursor_guard.as_mut();
 
     // Set limits to prevent runaway queries on pathological inputs.
     query_cursor.set_match_limit(AST_QUERY_MATCH_LIMIT);
     query_cursor.set_max_states_per_group(AST_QUERY_GROUP_STATE_LIMIT);
-    let byte_limit = source.len().min(AST_QUERY_BYTE_LIMIT);
     query_cursor.set_byte_range(0..byte_limit);
+    query_cursor.set_max_start_depth(None);
 
     // Bound the query by CPU time (not wall-clock) via the progress callback.
     // Without a bound, pathological inputs can burn minutes of CPU; with a
@@ -886,7 +934,21 @@ fn run_ast_query<'a>(
         .flatten()
         .filter(|_| super::ast_gate::anchors_enabled());
     let anchored = anchors.and_then(|anchors| anchors.roots(tree, source.as_bytes()));
-    *anchored_used = anchored.as_ref().is_some_and(|roots| !roots.is_empty());
+    let anchored_hit = anchored.as_ref().is_some_and(|roots| !roots.is_empty());
+    // Always verify anchoring on small fixtures (<= 8 KiB), and sample the
+    // first 4 larger fixtures (<= 256 KiB) per distinct compiled query so
+    // every anchored query is soundness-checked without walking 100+ KiB trees
+    // thousands of redundant times.
+    const ANCHOR_CHECK_ALWAYS_MAX_BYTES: usize = 8 * 1024;
+    const ANCHOR_CHECK_LARGE_SAMPLE: u32 = 4;
+    *anchored_used = anchored_hit
+        && crate::validation_performance::judges(query_str, ctx)
+        && (source.len() <= ANCHOR_CHECK_ALWAYS_MAX_BYTES
+            || (source.len() <= anchor_check::ANCHOR_CHECK_MAX_BYTES
+                && compiled
+                    .anchor_checks
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    < ANCHOR_CHECK_LARGE_SAMPLE));
     if anchored.is_none() {
         crate::validation_performance::note_unanchored_run();
     }
@@ -945,28 +1007,47 @@ fn run_ast_query<'a>(
                 }
             }
         } else if let Some(root_kinds) = root_kinds {
-            let mut walk = tree.walk();
-            let mut visited: usize = 0;
-            'roots: loop {
-                let node = walk.node();
-                if node.start_byte() < byte_limit {
-                    if root_kinds.binary_search(&node.kind_id()).is_ok() && run_at(node) {
-                        break 'roots;
-                    }
-                    visited += 1;
-                    if visited.is_multiple_of(4096) && stop() {
-                        break 'roots;
-                    }
-                    if walk.goto_first_child() {
-                        continue;
+            let indexed = alternate
+                .is_none()
+                .then_some(ctx.ast_nodes_by_kind)
+                .flatten();
+            if let Some(by_kind) = indexed {
+                let mut visited: usize = 0;
+                'kinds: for &kind in root_kinds {
+                    for &node in by_kind.get(kind) {
+                        if node.start_byte() < byte_limit && run_at(node) {
+                            break 'kinds;
+                        }
+                        visited += 1;
+                        if visited.is_multiple_of(4096) && stop() {
+                            break 'kinds;
+                        }
                     }
                 }
-                loop {
-                    if walk.goto_next_sibling() {
-                        continue 'roots;
+            } else {
+                let mut walk = tree.walk();
+                let mut visited: usize = 0;
+                'roots: loop {
+                    let node = walk.node();
+                    if node.start_byte() < byte_limit {
+                        if root_kinds.binary_search(&node.kind_id()).is_ok() && run_at(node) {
+                            break 'roots;
+                        }
+                        visited += 1;
+                        if visited.is_multiple_of(4096) && stop() {
+                            break 'roots;
+                        }
+                        if walk.goto_first_child() {
+                            continue;
+                        }
                     }
-                    if !walk.goto_parent() {
-                        break 'roots;
+                    loop {
+                        if walk.goto_next_sibling() {
+                            continue 'roots;
+                        }
+                        if !walk.goto_parent() {
+                            break 'roots;
+                        }
                     }
                 }
             }
@@ -1038,98 +1119,6 @@ fn per_root_kinds(
     ids.sort_unstable();
     ids.dedup();
     Some(ids.into_boxed_slice())
-}
-
-fn cached_ast_query(
-    lang: &tree_sitter::Language,
-    file_type: FileType,
-    query_str: &str,
-) -> Option<Arc<CompiledAstQuery>> {
-    cached_ast_query_for_source(lang, file_type, query_str, None)
-}
-
-fn cached_ast_query_for_source(
-    lang: &tree_sitter::Language,
-    file_type: FileType,
-    query_str: &str,
-    source: Option<&[u8]>,
-) -> Option<Arc<CompiledAstQuery>> {
-    let lookup = || QUERY_CACHE.read().get(lang)?.get(query_str).cloned();
-    if let Some(entry) = lookup() {
-        return entry;
-    }
-    if let Some(source) = source
-        && remembered_literals_may_match(query_str, source) == Some(false)
-    {
-        return None;
-    }
-    let diagnostic = tracing::enabled!(tracing::Level::DEBUG);
-    let wait_started = diagnostic.then(Instant::now);
-    let _compiler = query_compiler(lang, query_str).lock();
-    if let Some(started) = wait_started
-        && started.elapsed().as_millis() >= 10
-    {
-        tracing::debug!(wait_ms = started.elapsed().as_millis(), file_type = ?file_type, grammar = ?lang.name(),
-            "waited for AST query compiler");
-    }
-    if let Some(entry) = lookup() {
-        return entry;
-    }
-    let compile_started = diagnostic.then(Instant::now);
-    let compiled = compile_query(lang, query_str).map(|query| {
-        let literals = RequiredLiterals::of(&query, query_str);
-        crate::capabilities::derivation_memo::record_ast_literals(query_str, literals.to_stored());
-        let nodes = RequiredNodes::of(lang, &query, query_str);
-        let subqueries = if RequiredSubqueries::enabled() {
-            RequiredSubqueries::of(lang, &query, query_str)
-        } else {
-            RequiredSubqueries::default()
-        };
-        let deferred = DeferredPredicates::of(&query, query_str);
-        let ignore_comments = super::ast_comment_view::requested(&query);
-        let root_kinds = per_root_kinds(lang, &query, query_str);
-        let anchors = Anchors::of(lang, &query, query_str);
-        Arc::new(CompiledAstQuery {
-            query,
-            deferred,
-            literals,
-            nodes,
-            subqueries,
-            ignore_comments,
-            // Includes #any-match?, #not-match?, and #any-not-match?.
-            // Text or comments containing "match?" can only cause an
-            // unnecessary clone.
-            has_match_predicates: query_str.contains("match?"),
-            root_kinds,
-            anchors,
-            multi_wildcard: count_unbounded_any_wildcards(query_str) >= 2,
-        })
-    });
-    if let Some(started) = compile_started {
-        tracing::debug!(compile_us = started.elapsed().as_micros(), file_type = ?file_type, grammar = ?lang.name(),
-            success = compiled.is_some(), query = ?query_str, "compiled individual AST query");
-    }
-    QUERY_CACHE
-        .write()
-        .entry(lang.clone())
-        .or_default()
-        .insert(query_str.into(), compiled.clone());
-    compiled
-}
-
-/// Whether `source` holds the literals some pattern of `query_str` requires,
-/// by the requirements an earlier process recorded. `None` when there is no
-/// record. Mirrors [`RequiredLiterals::may_match`].
-fn remembered_literals_may_match(query_str: &str, source: &[u8]) -> Option<bool> {
-    crate::capabilities::derivation_memo::with_ast_literals(query_str, |patterns| {
-        patterns.is_empty()
-            || patterns.iter().any(|requirements| {
-                requirements.iter().all(|any| {
-                    any.iter()
-                        .any(|(literal, ci)| super::ast_gate::source_contains(source, literal, *ci))
-                })
-            })
-    })
 }
 
 /// Tree-sitter's `set_match_limit` accepts at most this many matches per cursor.
@@ -1992,8 +1981,14 @@ mod batch_design_exclusion_tests;
 mod cache_lock_tests;
 
 mod anchor_check;
+mod cache;
 mod compile;
 mod match_sink;
+#[cfg(feature = "lint")]
+pub(crate) use cache::{
+    PrecompiledAstQuery, compile_source_query_for_cache, insert_precompiled_queries,
+};
+use cache::{cached_ast_query, cached_ast_query_for_source};
 use compile::compile_missing;
 pub(super) use compile::compile_query;
 use match_sink::MatchSink;

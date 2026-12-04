@@ -335,6 +335,87 @@ fn any_branch(branches: impl Iterator<Item = Vec<Clause>>) -> Vec<Clause> {
     }
 }
 
+/// Extract a sound clause of UTF-8 lead/2-byte grams for a Unicode character
+/// class. Each UTF-8 byte sequence accepted by `class` starts with one of the
+/// emitted grams (1-byte lead or 2-byte `[lead, second]`), so any UTF-8 text
+/// matching `class` must contain at least one gram in the clause.
+///
+/// Lead bytes with few distinct second bytes (e.g. `0xE2` in `\p{Cyrillic}` or
+/// `\p{Han}`, which only covers narrow blocks and not ASCII-adjacent smart
+/// punctuation `0xE2 0x80`) stay as 2-byte pairs; denser leads collapse to
+/// their 1-byte lead. Returns empty when the class contains ASCII bytes (too
+/// broad to refine) or exceeds `MAX_GRAMS` even after collapsing.
+fn unicode_class_clause(class: &regex_syntax::hir::ClassUnicode) -> Vec<Clause> {
+    if class.ranges().is_empty() || class.ranges().iter().any(|r| r.start() < '\u{80}') {
+        return Vec::new();
+    }
+    // Map each UTF-8 lead byte (>= 0xC2) to the set of possible second bytes.
+    let mut by_lead: Vec<(u8, Vec<u8>)> = Vec::new();
+    for range in class.ranges() {
+        for seq in regex_syntax::utf8::Utf8Sequences::new(range.start(), range.end()) {
+            let slice = seq.as_slice();
+            let Some(lead_range) = slice.first() else {
+                continue;
+            };
+            let second_range = slice.get(1);
+            for lead in lead_range.start..=lead_range.end {
+                let entry = match by_lead.iter_mut().find(|(l, _)| *l == lead) {
+                    Some((_, seconds)) => seconds,
+                    None => {
+                        let idx = by_lead.len();
+                        by_lead.push((lead, Vec::new()));
+                        &mut by_lead[idx].1
+                    }
+                };
+                if let Some(sr) = second_range {
+                    // Cap tracking per lead at 8: beyond that we collapse to 1-byte lead.
+                    if entry.len() <= 8 {
+                        for b2 in sr.start..=sr.end {
+                            if !entry.contains(&b2) {
+                                entry.push(b2);
+                                if entry.len() > 8 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    entry.resize(9, 0);
+                }
+            }
+        }
+    }
+    if by_lead.is_empty() || by_lead.len() > MAX_GRAMS {
+        return Vec::new();
+    }
+    // Start with 1-byte leads, then refine sparse leads into 2-byte pairs
+    // while total grams remain within `MAX_GRAMS` (prioritizing `0xE2`, `0xC2`,
+    // `0xC3`, `0xE3`, `0xE0` which overlap common Western punctuation/accents).
+    by_lead.sort_unstable_by_key(|(lead, seconds)| {
+        let common_lead = matches!(*lead, 0xE2 | 0xC2 | 0xC3 | 0xE0 | 0xE3);
+        (!common_lead, seconds.len(), *lead)
+    });
+    let mut budget = MAX_GRAMS - by_lead.len();
+    let mut clause: Clause = Vec::with_capacity(MAX_GRAMS);
+    for (lead, seconds) in &by_lead {
+        if !seconds.is_empty() && seconds.len() <= 6 && seconds.len() - 1 <= budget {
+            budget -= seconds.len() - 1;
+            for &b2 in seconds {
+                clause.push(vec![*lead, b2]);
+            }
+        } else {
+            clause.push(vec![*lead]);
+        }
+    }
+    clause.sort_unstable();
+    clause.dedup();
+    if clause.is_empty() || clause.len() > MAX_GRAMS {
+        Vec::new()
+    } else {
+        vec![clause]
+    }
+}
+
 impl Shape {
     fn into_clauses(self) -> Vec<Clause> {
         match self {
@@ -366,7 +447,29 @@ impl Shape {
                 bytes.dedup();
                 Shape::Exact(bytes)
             }
-            HirKind::Class(regex_syntax::hir::Class::Unicode(_)) => Shape::Loose(Vec::new()),
+            HirKind::Class(regex_syntax::hir::Class::Unicode(class)) => {
+                let size: usize = class
+                    .ranges()
+                    .iter()
+                    .map(regex_syntax::hir::ClassUnicodeRange::len)
+                    .sum();
+                if size > 0 && size <= MAX_EXACT {
+                    let mut seqs: Vec<Vec<u8>> = class
+                        .ranges()
+                        .iter()
+                        .flat_map(|r| r.start()..=r.end())
+                        .map(|c| {
+                            let mut buf = [0u8; 4];
+                            c.encode_utf8(&mut buf).as_bytes().to_ascii_lowercase()
+                        })
+                        .collect();
+                    seqs.sort_unstable();
+                    seqs.dedup();
+                    Shape::Exact(seqs)
+                } else {
+                    Shape::Loose(unicode_class_clause(class))
+                }
+            }
             HirKind::Capture(cap) => Shape::of(&cap.sub),
             HirKind::Repetition(rep) => match (rep.min, rep.max, Shape::of(&rep.sub)) {
                 (0, Some(1), Shape::Exact(mut strings)) => {
@@ -592,12 +695,29 @@ impl RequiredGrams {
             return Self::default();
         }
         if let Some(pattern) = regex {
-            if !pattern.is_ascii() {
-                return Self::default();
+            if !unicode_engine(pattern) {
+                let Ok(hir) = regex_syntax::ParserBuilder::new()
+                    .unicode(false)
+                    .utf8(false)
+                    .case_insensitive(ci)
+                    .build()
+                    .parse(pattern)
+                else {
+                    return Self::default();
+                };
+                return Self {
+                    unicode_folding: false,
+                    line_min: line_min(&hir),
+                    ..Self::of(Shape::of(&hir).into_clauses())
+                };
             }
+            // Unicode-engine regex (contains non-ASCII or `\u`/`\p`/`\P`):
+            // parse in full Unicode mode so case-folding and Unicode scripts
+            // are already expanded into exact UTF-8 byte classes, making the
+            // resulting grams sound on arbitrary UTF-8 without `unicode_folding`.
             let Ok(hir) = regex_syntax::ParserBuilder::new()
-                .unicode(false)
-                .utf8(false)
+                .unicode(true)
+                .utf8(true)
                 .case_insensitive(ci)
                 .build()
                 .parse(pattern)
@@ -605,7 +725,7 @@ impl RequiredGrams {
                 return Self::default();
             };
             return Self {
-                unicode_folding: unicode_engine(pattern),
+                unicode_folding: false,
                 line_min: line_min(&hir),
                 ..Self::of(Shape::of(&hir).into_clauses())
             };

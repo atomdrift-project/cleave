@@ -24,6 +24,14 @@ pub(crate) struct AstKindPlan {
     pub(crate) call_types: FxHashSet<&'static str>,
 }
 
+/// Per-file 1/2/3-gram bitsets cached across independent and dependent trait
+/// evaluation passes so a file is not rescanned for every pass.
+pub(crate) struct FileSignatures {
+    pub(super) source: Option<super::content_signature::Signature>,
+    pub(super) path: Option<super::content_signature::Signature>,
+    pub(super) literals: Option<super::content_signature::Signature>,
+}
+
 /// Pre-computed caches passed to trait evaluation to avoid redundant work.
 pub(crate) struct TraitEvalCache<'a> {
     pub raw_regex_matches: Option<&'a FxHashSet<usize>>,
@@ -38,6 +46,14 @@ pub(crate) struct TraitEvalCache<'a> {
     pub regex_candidates: &'a FxHashSet<usize>,
     /// Per regex trait, which `report.strings` hold its prefix literal.
     pub regex_candidate_strings: Option<&'a super::RegexCandidateStrings>,
+    /// Per indexed `Condition::Literal` trait, which `report.strings` literal
+    /// entries matched its needle/atoms.
+    pub literal_candidates: Option<&'a FxHashMap<usize, Vec<u32>>>,
+    /// Indexed `Condition::Hex` traits with at least one mandatory byte atom
+    /// present in `binary_data`.
+    pub hex_matched_traits: Option<&'a FxHashSet<usize>>,
+    /// Lazily-built per-file gram signatures shared across Pass 1 and Pass 2+.
+    pub file_signatures: &'a OnceLock<FileSignatures>,
     pub arch_ranges: Option<&'a [(Arch, std::ops::Range<usize>)]>,
     pub ast_node_text: Option<&'a crate::composite_rules::evaluators::NodeTextIndex<'a>>,
     pub ast_kind_cache: Option<&'a AstKindCache>,
@@ -48,6 +64,8 @@ pub(crate) struct TraitEvalCache<'a> {
     /// Batched `query:` results for this file. Missing → per-trait QueryCursor.
     pub ast_query_cache:
         Option<&'a FxHashMap<String, crate::composite_rules::context::ConditionResult>>,
+    /// Pre-indexed named AST nodes by `kind_id` for per-query unanchored walks.
+    pub ast_nodes_by_kind: Option<&'a crate::composite_rules::context::AstNodesByKind<'a>>,
     /// The file holds no byte >= 0x80, so a trait whose regex
     /// `requires_non_ascii` cannot match it. `false` when unknown (never skips).
     pub content_is_ascii: bool,
@@ -536,6 +554,26 @@ impl super::CapabilityMapper {
             return None;
         }
 
+        // `type: literal` atom gate: sound in both passes (an absent needle or
+        // mandatory atom cannot match regardless of other findings).
+        if tf & super::flags::IDX_LITERAL != 0
+            && cache
+                .literal_candidates
+                .is_some_and(|cands| !cands.contains_key(&idx))
+        {
+            return None;
+        }
+
+        // `type: hex` byte-atom gate: sound in both passes (an absent mandatory
+        // byte sequence cannot match regardless of offset/section/other findings).
+        if tf & super::flags::IDX_HEX != 0
+            && cache
+                .hex_matched_traits
+                .is_some_and(|hits| !hits.contains(&idx))
+        {
+            return None;
+        }
+
         // Raw-content atom gate: `type: raw` always; `type: text` only on
         // raw-text files. Sound on every file type and in the dependent
         // pass (an absent mandatory atom can't match regardless of other
@@ -716,6 +754,18 @@ impl super::CapabilityMapper {
         let ast_kind_cache = self.build_ast_kind_cache(cached_ast, binary_data, file_type);
         let ast_query_cache =
             self.build_ast_query_batch(cached_ast, binary_data, file_type, None, None);
+        let ast_nodes_by_kind = if ast_query_cache.is_none() {
+            cached_ast.map(|tree| {
+                EvaluationContext::index_ast_nodes_by_kind(
+                    tree,
+                    binary_data
+                        .len()
+                        .min(crate::composite_rules::evaluators::AST_QUERY_BYTE_LIMIT),
+                )
+            })
+        } else {
+            None
+        };
 
         // Pre-filter using batched Aho-Corasick string matching WITH evidence
         // caching. Source files scan the raw bytes; PE still uses extracted
@@ -763,6 +813,13 @@ impl super::CapabilityMapper {
                 &file_type,
                 file_type.uses_raw_text_search_in(report),
             );
+        let literal_candidates = text.literal_match_index.find_candidates(report);
+        let hex_matched_traits = if text.hex_match_index.is_empty() {
+            None
+        } else {
+            Some(text.hex_match_index.find_matches(binary_data))
+        };
+        let file_signatures = OnceLock::new();
 
         let cache = TraitEvalCache {
             raw_regex_matches: Some(&raw_regex_hits.traits),
@@ -774,10 +831,14 @@ impl super::CapabilityMapper {
             cached_evidence: &cached_evidence,
             regex_candidates: &regex_candidates,
             regex_candidate_strings: Some(&regex_candidate_strings),
+            literal_candidates: Some(&literal_candidates),
+            hex_matched_traits: hex_matched_traits.as_ref(),
+            file_signatures: &file_signatures,
             arch_ranges: None,
             ast_kind_cache: ast_kind_cache.as_ref(),
             source_text_prefiltered,
             ast_query_cache: ast_query_cache.as_ref(),
+            ast_nodes_by_kind: ast_nodes_by_kind.as_ref(),
             ast_node_text: None,
             // Decoded layers (`\uXXXX` escapes, base64, xor) can carry non-ASCII
             // text that the raw bytes do not: a `\u30xx`-escaped JS bundle is
@@ -933,6 +994,14 @@ impl super::CapabilityMapper {
             }
         }
 
+        let literal_candidates = text.literal_match_index.find_candidates(report);
+        let hex_matched_traits = if text.hex_match_index.is_empty() {
+            None
+        } else {
+            Some(text.hex_match_index.find_matches(binary_data))
+        };
+        let file_signatures = OnceLock::new();
+
         self.evaluate_traits_filtered_with_cache(
             report,
             binary_data,
@@ -955,10 +1024,14 @@ impl super::CapabilityMapper {
                 cached_evidence: &cached_evidence,
                 regex_candidates: &regex_candidates,
                 regex_candidate_strings: Some(&regex_candidate_strings),
+                literal_candidates: Some(&literal_candidates),
+                hex_matched_traits: hex_matched_traits.as_ref(),
+                file_signatures: &file_signatures,
                 arch_ranges: None,
                 ast_kind_cache: None,
                 source_text_prefiltered,
                 ast_query_cache: None,
+                ast_nodes_by_kind: None,
                 ast_node_text: None,
                 content_is_ascii: false,
             },
@@ -1019,6 +1092,9 @@ impl super::CapabilityMapper {
                 .with_ast_query_cache(qcache)
                 .with_measured_ast_queries(self.measured_ast_queries.as_deref());
         }
+        if let Some(by_kind) = cache.ast_nodes_by_kind {
+            ctx = ctx.with_ast_nodes_by_kind(Some(by_kind));
+        }
 
         if let Some(results) = inline_yara {
             ctx = ctx.with_inline_yara(results);
@@ -1050,14 +1126,17 @@ impl super::CapabilityMapper {
                 .iter()
                 .any(|r| changed.iter().any(|f| finding_could_affect_ref(r, f)))
         };
-        let filtered_indices: Vec<usize> = if changed_ids.is_some() {
-            self.trait_worklist(file_type, dependent_only)
+        let worklist = self.trait_worklist(file_type, dependent_only);
+        let rescan_vec: Vec<usize>;
+        let filtered_indices: &[usize] = if changed_ids.is_some() {
+            rescan_vec = worklist
                 .iter()
                 .copied()
                 .filter(|&idx| rescan_keep(idx))
-                .collect()
+                .collect();
+            &rescan_vec
         } else {
-            self.trait_worklist(file_type, dependent_only).to_vec()
+            &worklist
         };
 
         if filtered_indices.is_empty() {
@@ -1122,23 +1201,35 @@ impl super::CapabilityMapper {
 
         let doomed_index = self.doomed_skip_index();
         let indexes = self.match_indexes();
-        let signature = if file_type.uses_raw_text_search_in(report) {
-            super::content_signature::Signature::source(binary_data, report)
-        } else {
-            None
-        };
-        // Every spelling matched by a path condition is a slice of the target path.
-        let path = super::content_signature::Signature::ascii(report.target.path.as_bytes());
-        let literals = super::content_signature::Signature::literals(&ctx);
-        let (doomed_indices, rest_indices): (Vec<usize>, Vec<usize>) = filtered_indices
-            .into_iter()
-            .filter(|&idx| {
-                self.signature(idx)
-                    .accepts(signature.as_ref(), path.as_ref(), literals.as_ref())
-            })
-            .partition(|&idx| {
-                doomed_index.should_skip(idx, &self.rules, &self.platforms, &ctx, indexes, cache)
+        let file_sigs = cache.file_signatures.get_or_init(|| FileSignatures {
+            source: if file_type.uses_raw_text_search_in(report) {
+                super::content_signature::Signature::source(binary_data, report)
+            } else {
+                None
+            },
+            // Every spelling matched by a path condition is a slice of the target path.
+            path: super::content_signature::Signature::ascii(report.target.path.as_bytes()),
+            literals: super::content_signature::Signature::literals(&ctx),
+        });
+        let source_sig = file_sigs.source.as_ref();
+        let path_sig = file_sigs.path.as_ref();
+        let literals_sig = file_sigs.literals.as_ref();
+        let trait_sigs = &indexes.signatures;
+        let mut doomed_indices: Vec<usize> = Vec::new();
+        let mut rest_indices: Vec<usize> = Vec::with_capacity(filtered_indices.len() / 4);
+        for &idx in filtered_indices {
+            let req = trait_sigs[idx].get_or_init(|| {
+                super::content_signature::Requirement::of(self.rules.trait_def(idx))
             });
+            if !req.accepts(source_sig, path_sig, literals_sig) {
+                continue;
+            }
+            if doomed_index.should_skip(idx, &self.rules, &self.platforms, &ctx, indexes, cache) {
+                doomed_indices.push(idx);
+            } else {
+                rest_indices.push(idx);
+            }
+        }
 
         // Static per-trait classification comes from the precomputed flag
         // vector (`trait_eval_flags`) — one indexed load replaces the deep
@@ -1181,6 +1272,9 @@ impl super::CapabilityMapper {
                             Some((idx, r.as_str()))
                         }
                         Condition::Text(TextQuery { word: Some(w), .. }) => Some((idx, w.as_str())),
+                        Condition::Text(TextQuery {
+                            substr: Some(s), ..
+                        }) => Some((idx, s.as_str())),
                         _ => None,
                     })
                     .collect();
@@ -1233,6 +1327,47 @@ impl super::CapabilityMapper {
             };
         if let Some(map) = regex_candidate_strings.as_ref() {
             ctx = ctx.with_regex_candidate_strings(Some(map));
+        }
+
+        // Candidate literal string lists for `eval_string_literal_with_options`:
+        // keyed by trait index with the `if:` primary pattern text so an
+        // `unless:` literal condition sharing the trait index still sweeps all
+        // literals.
+        let literal_candidate_strings: Option<FxHashMap<usize, (&str, &[u32])>> =
+            cache.literal_candidates.and_then(|cands| {
+                if cands.is_empty() {
+                    return None;
+                }
+                use crate::composite_rules::{Condition, LiteralQuery};
+                let map: FxHashMap<usize, (&str, &[u32])> = cands
+                    .iter()
+                    .filter_map(|(&idx, list)| match &self.rules.trait_def(idx).r#if {
+                        Condition::Literal(LiteralQuery { exact: Some(p), .. })
+                        | Condition::Literal(LiteralQuery {
+                            substr: Some(p),
+                            exact: None,
+                            ..
+                        })
+                        | Condition::Literal(LiteralQuery {
+                            word: Some(p),
+                            exact: None,
+                            substr: None,
+                            ..
+                        })
+                        | Condition::Literal(LiteralQuery {
+                            regex: Some(p),
+                            exact: None,
+                            substr: None,
+                            word: None,
+                            ..
+                        }) => Some((idx, (p.as_str(), list.as_slice()))),
+                        _ => None,
+                    })
+                    .collect();
+                Some(map)
+            });
+        if let Some(map) = literal_candidate_strings.as_ref() {
+            ctx = ctx.with_literal_candidate_strings(Some(map));
         }
 
         // Queries the shared batch walk abandoned (state-limited by the

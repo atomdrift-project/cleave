@@ -1063,6 +1063,20 @@ pub(crate) const VALIDATOR_SPECS: &[ValidatorSpec] = &[
               (see policy/ft-cap), so every one of them must compile.",
     },
     ValidatorSpec {
+        id: "long-query",
+        category: ValidatorCategory::Quality,
+        display_id: "long-query",
+        description: "Tree-sitter `query:` or YARA `source:` is over its character or word \
+                      cap: one opaque body that no other rule can reuse and no reviewer can \
+                      hold in their head.",
+        fix: "Split it into small native traits (values and other keys with `type: kv`, sizes \
+              and counts with `type: metrics`, calls with `symbol`, constants with `literal` or \
+              `hex`) and combine them in a composite (`all:`/`any:`, with `near_lines:` where \
+              position matters). The rewrite need not match exactly what the query did, only \
+              enough to keep out false positives. Keep a short query only for the one \
+              structural relationship no native trait expresses.",
+    },
+    ValidatorSpec {
         id: "ast-text-call-performance",
         category: ValidatorCategory::Policy,
         display_id: "ast-call",

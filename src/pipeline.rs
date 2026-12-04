@@ -692,6 +692,7 @@ fn cached_report(
         options,
         engine.settings(),
         &path_string,
+        Some(engine.rules().as_ref()),
     ) {
         report.analysis_timestamp = Some(chrono::Utc::now());
         report.cache_hit = true;
@@ -850,9 +851,15 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             break Some(flight);
         }
         if let Some(mut report) = flight.wait() {
-            // The same bytes, analysed at once under another path: one
-            // analysis serves both (see `shared_resources::rename_report`).
-            shared_resources::rename_report(&mut report, &path.display().to_string());
+            // A content match cannot carry filename findings to a path with
+            // different rule inputs. Analyze independently when it cannot be adopted.
+            if !shared_resources::adopt_report_under(
+                &mut report,
+                &path.display().to_string(),
+                engine.rules().as_ref(),
+            ) {
+                break None;
+            }
             report.analysis_timestamp = Some(chrono::Utc::now());
             restamp_path_derived_values(&mut report, path);
             tracing::debug!(sha256 = %sha256_hex, "Analysis single-flight hit");

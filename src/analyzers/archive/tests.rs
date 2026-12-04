@@ -1435,6 +1435,43 @@ fn test_nested_archive_zip_containing_tar_gz() {
 }
 
 #[test]
+fn nested_rar_uses_bundled_password_without_cross_archive_cache_leakage() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/rar-password/test_read_format_rar_encryption_header.rar"),
+    )
+    .unwrap();
+    let make_zip = |name: &str, password: &str| {
+        let path = dir.path().join(name);
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::FileOptions::<()>::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        // The password follows the nested archive; entry order must not matter.
+        zip.start_file("inner.rar", options).unwrap();
+        std::io::Write::write_all(&mut zip, &fixture).unwrap();
+        zip.start_file("pass.txt", options).unwrap();
+        std::io::Write::write_all(&mut zip, password.as_bytes()).unwrap();
+        zip.finish().unwrap();
+        path
+    };
+    let wrong = make_zip("wrong.zip", "incorrect");
+    let correct = make_zip("correct.zip", "12345678");
+    let contains_nested_file = |path: &Path| {
+        ArchiveAnalyzer::new()
+            .with_analysis_options(Arc::new(crate::AnalysisOptions::default()))
+            .analyze(path)
+            .unwrap()
+            .archive_contents
+            .iter()
+            .any(|entry| entry.path == "inner.rar!foo.txt")
+    };
+    assert!(!contains_nested_file(&wrong));
+    assert!(contains_nested_file(&correct));
+    assert!(!contains_nested_file(&wrong));
+}
+
+#[test]
 fn test_archive_member_metadata_captured() {
     use flate2::Compression;
     use flate2::write::GzEncoder;

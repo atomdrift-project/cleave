@@ -8,6 +8,7 @@ mod guards;
 mod guards_test;
 mod iso;
 mod member_data;
+mod passwords;
 mod read_ahead;
 mod rpa;
 mod source_context;
@@ -225,7 +226,7 @@ pub(crate) struct ArchiveAnalyzer {
     archive_path_prefix: Option<String>,
     engine: crate::Engine,
     yara_engine: Option<Arc<YaraEngine>>,
-    /// Passwords to try for encrypted zip files
+    /// Passwords to try for encrypted archives.
     zip_passwords: Arc<[String]>,
     /// Maximum file size to keep in memory during extraction.
     /// Files larger than this are written to temp files.
@@ -487,6 +488,30 @@ impl ArchiveAnalyzer {
             budget: self.budget.clone(),
             archive_type: self.archive_type.clone(),
         }
+    }
+
+    /// Carry bounded archive-local hints into nested scans and their cache key.
+    fn with_local_password_hints(&self, hints: Vec<String>) -> Option<Self> {
+        let mut passwords = self.zip_passwords.to_vec();
+        let original_len = passwords.len();
+        for hint in hints {
+            if !passwords.contains(&hint) {
+                passwords.push(hint);
+            }
+        }
+        if passwords.len() == original_len {
+            return None;
+        }
+        let mut analyzer = self.clone_for_member_analysis();
+        analyzer.lane_thread.store(
+            self.lane_thread.load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        analyzer.zip_passwords = Arc::from(passwords.clone());
+        let mut options = (*self.options_or_default()).clone();
+        options.zip_passwords = passwords;
+        analyzer.analysis_options = Some(Arc::new(options));
+        Some(analyzer)
     }
 
     /// Format a relative path with nesting prefix (for ArchiveEntry.path)
@@ -846,24 +871,33 @@ impl ArchiveAnalyzer {
                 let payload = crx_archive_offset
                     .and_then(|offset| data.get(offset..))
                     .context("CRX header does not locate its archive")?;
-                self.analyze_zip_archive_in_memory(
-                    payload,
+                let hinted = self.with_local_password_hints(passwords::from_zip(payload));
+                hinted
+                    .as_ref()
+                    .unwrap_or(self)
+                    .analyze_zip_archive_in_memory(
+                        payload,
+                        archive_path,
+                        &mut report,
+                        start,
+                        &guard,
+                        &[],
+                        false,
+                    )?;
+            } else if let Err(e) = self
+                .with_local_password_hints(passwords::from_zip(data))
+                .as_ref()
+                .unwrap_or(self)
+                .analyze_zip_archive_in_memory(
+                    data,
                     archive_path,
                     &mut report,
                     start,
                     &guard,
-                    &[],
-                    false,
-                )?;
-            } else if let Err(e) = self.analyze_zip_archive_in_memory(
-                data,
-                archive_path,
-                &mut report,
-                start,
-                &guard,
-                &filefacts_archive_entries,
-                file_type == FileType::Jar,
-            ) {
+                    &filefacts_archive_entries,
+                    file_type == FileType::Jar,
+                )
+            {
                 // A ZIP no library will open is often built that way on
                 // purpose: concatenated archives or a damaged EOCD that
                 // Explorer tolerates but scanners reject. Failing the whole
@@ -1061,10 +1095,12 @@ impl ArchiveAnalyzer {
             anyhow::bail!("Analysis cancelled after archive extraction");
         }
 
+        let hinted = self.with_local_password_hints(passwords::from_directory(temp_dir.path()));
+        let member_analyzer = hinted.as_ref().unwrap_or(self);
         if is_zip_container(file_type) && contains_java_members(temp_dir.path()) {
-            self.analyze_jar_archive(temp_dir.path(), &mut report, start);
+            member_analyzer.analyze_jar_archive(temp_dir.path(), &mut report, start);
         } else {
-            self.analyze_generic_archive(temp_dir.path(), &mut report, start);
+            member_analyzer.analyze_generic_archive(temp_dir.path(), &mut report, start);
         }
 
         // All member readers and their mappings have finished. Container
@@ -1445,7 +1481,7 @@ impl ArchiveAnalyzer {
         if matches!(file_type, FileType::Rar) {
             let temp = tempfile::Builder::new().suffix(".rar").tempfile()?;
             std::fs::write(temp.path(), data)?;
-            return system_packages::extract_rar(temp.path(), dest_dir, guard);
+            return system_packages::extract_rar(temp.path(), dest_dir, guard, &self.zip_passwords);
         }
 
         match file_type {

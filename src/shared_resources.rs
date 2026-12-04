@@ -118,19 +118,13 @@ pub(crate) fn adopt_report_under(
     true
 }
 
-/// Give `report`, the analysis of a file named for analysis, to the same
-/// bytes at `new_path`.
-///
-/// Such a file's analysis belongs to its content: the same bytes under
-/// another name or in another directory share it, so a download saved twice
-/// (`installer.dmg`, `installer(1).dmg`) is analysed once. Rules that read
-/// the name of the file they are given are rare and discouraged, and what
-/// one of them found under the first name is kept. An archive member is
-/// bound to its path instead; see [`adopt_report_under`].
+/// Rebase a report's path and nested paths without evaluating filename rules.
+/// Production cache reuse must use [`adopt_report_under`] instead.
 ///
 /// The report's own path moves, and with it the decoded children and nested
 /// members whose paths hang off it (`<path>##base64`, `<path>!!member`). An
 /// archive's members are spelled from its root and stay as they are.
+#[cfg(test)]
 pub(crate) fn rename_report(report: &mut crate::types::core::AnalysisReport, new_path: &str) {
     use crate::types::file_analysis::{ARCHIVE_DELIMITER, ENCODING_DELIMITER};
 

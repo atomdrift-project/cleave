@@ -102,9 +102,8 @@ impl AsRef<[u8]> for FileData {
 /// dropper that carried twenty-two findings carries two.
 ///
 /// Real UTF-16 is not mistaken for this. ASCII encoded as UTF-16 has a NUL
-/// beside every character, while the malformed form is valid UTF-8 with no
-/// embedded NULs. A trailing NUL is tolerated as a terminator. Same test
-/// filefacts applies to the same problem.
+/// beside every character. The malformed form can be UTF-8 or a legacy
+/// single-byte codepage; a trailing NUL is tolerated as a terminator.
 fn mislabelled_bom_payload(data: &[u8]) -> Option<&[u8]> {
     let payload = data
         .strip_prefix(&[0xFF, 0xFE])
@@ -121,14 +120,51 @@ fn mislabelled_bom_payload(data: &[u8]) -> Option<&[u8]> {
     // all remaining UTF-8 segments rather than decoding the whole ASCII body
     // as UTF-16 because one extra marker is not itself valid UTF-8.
     let mut rest = text;
+    let mut valid_utf8 = true;
     while let Some(at) = rest
         .windows(2)
         .position(|w| w == [0xff, 0xfe] || w == [0xfe, 0xff])
     {
-        std::str::from_utf8(&rest[..at]).ok()?;
+        valid_utf8 &= std::str::from_utf8(&rest[..at]).is_ok();
         rest = &rest[at + 2..];
     }
-    std::str::from_utf8(rest).ok()?;
+    valid_utf8 &= std::str::from_utf8(rest).is_ok();
+    // UTF-16 code units can coincidentally be entirely ASCII bytes. When such
+    // a sequence has no text whitespace, prefer a valid BOM-marked UTF-16
+    // interpretation over treating it as a single-byte document.
+    if valid_utf8 && !text.iter().any(|b| b.is_ascii_whitespace()) {
+        let encoding = if data.starts_with(&[0xff, 0xfe]) {
+            UTF_16LE
+        } else {
+            UTF_16BE
+        };
+        if !encoding.decode(text).2 {
+            return None;
+        }
+    }
+    if !valid_utf8 {
+        // Some Windows batch files use a legacy codepage for variable names.
+        // Do not misdecode a valid all-non-ASCII UTF-16 document: require an
+        // invalid UTF-16 sequence, no NULs, and a strongly ASCII-text-like body.
+        let encoding = if data.starts_with(&[0xff, 0xfe]) {
+            UTF_16LE
+        } else {
+            UTF_16BE
+        };
+        let (_, _, utf16_errors) = encoding.decode(text);
+        let sample = &text[..text.len().min(8192)];
+        let printable = sample
+            .iter()
+            .filter(|&&b| b == b'\t' || b == b'\r' || b == b'\n' || (0x20..=0x7e).contains(&b))
+            .count();
+        if !utf16_errors
+            || sample.len() < 64
+            || printable * 100 < sample.len() * 88
+            || !sample.contains(&b'\n')
+        {
+            return None;
+        }
+    }
     Some(payload)
 }
 
@@ -207,7 +243,8 @@ pub fn normalize_text_encoding(data: &[u8]) -> Cow<'_, [u8]> {
     // A BOM in front of single-byte text is a claim, not an encoding. Strip it
     // and keep the bytes rather than decoding them into nonsense.
     if let Some(payload) = mislabelled_bom_payload(data) {
-        return Cow::Borrowed(payload);
+        // The caller may otherwise reuse the original slice, including its BOM.
+        return Cow::Owned(payload.to_vec());
     }
 
     // Check for UTF-16 LE BOM (FF FE)
@@ -601,6 +638,30 @@ mod tests {
     fn repeated_fake_bom_keeps_single_byte_commands() {
         let data = b"\xff\xfe&cls\r\n\xff\xfe\n@echo off\r\npowershell -Command test\r\n";
         assert_eq!(normalize_text_encoding(data).as_ref(), &data[2..]);
+    }
+
+    #[test]
+    fn false_utf16_bom_preserves_legacy_codepage_script() {
+        let mut payload = b"@echo off\r\nset \"a\xbb=xyz\"\r\n".to_vec();
+        payload
+            .extend_from_slice(b"echo %a\xbb:~0,1% and other ordinary single byte script text\r\n");
+        let mut data = vec![0xff, 0xfe];
+        data.extend_from_slice(&payload);
+        if payload.len().is_multiple_of(2) {
+            data.push(b'!');
+            payload.push(b'!');
+        }
+        assert_eq!(normalize_text_encoding(&data).as_ref(), payload);
+    }
+
+    #[test]
+    fn valid_utf16_without_nuls_remains_utf16() {
+        let original = "䅁䉂䍃䑄䕅䙆".repeat(20);
+        let mut data = vec![0xff, 0xfe];
+        for unit in original.encode_utf16() {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(normalize_text_encoding(&data).as_ref(), original.as_bytes());
     }
 
     #[test]

@@ -1325,37 +1325,17 @@ pub(crate) fn report_cache_lookup(
 /// Look up the cached report of a file named for analysis, for the same
 /// bytes at `path`.
 ///
-/// Such a report is keyed by its bytes and their detected type, and serves
-/// them under any name and in any directory
-/// (see [`crate::shared_resources::rename_report`]).
-///
-/// This is intentional. Path-derived values are restamped, but findings from
-/// basename, dirname and path rules keep the decision made under the stored
-/// name: re-evaluating every rule for a direct copy would forfeit the cache
-/// for nearly every rename, since common PE rules read `file.basename`. The
-/// same binary is rarely scanned under two names in contexts that call for
-/// different detections, and filename rules are reserved for cases where the
-/// name itself is the signal. Archive members, whose paths carry more
-/// context, are checked against the rules instead (see [`cached_report_under`]).
+/// A content match can be reused under a different name only if the rules
+/// read equivalent path inputs. Without rules, accept only the original path.
 pub(crate) fn named_file_report_lookup(
     sha256: &str,
     file_type: &str,
     options: &AnalysisOptions,
     settings: &Settings,
     path: &str,
+    rules: Option<&CapabilityMapper>,
 ) -> Option<AnalysisReport> {
-    let mut report = stored_report(sha256, file_type, options, settings)?;
-    // As for a member: a report that does not say what it was evaluated
-    // under is not served.
-    if report.target.path.is_empty() {
-        return None;
-    }
-    if report.target.path != path {
-        tracing::debug!(sha256, cached_path = %report.target.path, path, "report of the same bytes under another path");
-        crate::shared_resources::rename_report(&mut report, path);
-    }
-    crate::restamp_path_derived_values(&mut report, Path::new(path));
-    Some(report)
+    cached_report_under(stored_report(sha256, file_type, options, settings)?, path, rules)
 }
 
 /// The report stored for these bytes, type and options, as it was stored.

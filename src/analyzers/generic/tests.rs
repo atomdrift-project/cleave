@@ -1,6 +1,33 @@
 use super::*;
 use std::path::PathBuf;
 
+#[test]
+fn text_whole_file_base64_binary_is_analyzed_without_promoting_examples() {
+    use base64::Engine as _;
+
+    let mut bytes = vec![0x1f, 0x8b, 0x08, 0x00];
+    bytes.resize(256, 0);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let wrapped = format!("{}\n{}\n", &encoded[..80], &encoded[80..]);
+    let text = GenericAnalyzer::new(FileType::Text);
+    let report = text.analyze_source(&PathBuf::from("payload.txt"), &wrapped);
+    assert!(report.files.iter().any(|file| {
+        file.findings
+            .iter()
+            .any(|finding| finding.id == "metadata/file/encoding::base64-decoded-gz")
+    }));
+
+    let prose = format!("Example payload:\n{encoded}\n");
+    let report = text.analyze_source(&PathBuf::from("notes.txt"), &prose);
+    assert!(report.files.is_empty());
+    let invalid = format!("{encoded}!");
+    let report = text.analyze_source(&PathBuf::from("invalid.txt"), &invalid);
+    assert!(report.files.is_empty());
+    let markdown = GenericAnalyzer::new(FileType::Markdown);
+    let report = markdown.analyze_source(&PathBuf::from("readme.md"), &encoded);
+    assert!(report.files.is_empty());
+}
+
 /// Decoders add an encoding step; methods that only locate a string do not.
 #[test]
 fn stng_location_methods_add_no_encoding_step() {

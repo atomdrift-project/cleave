@@ -306,7 +306,8 @@ impl GenericAnalyzer {
                         Some(&self.file_type),
                         None,
                         false,
-                        (self.file_type == FileType::Batch).then_some(content),
+                        matches!(self.file_type, FileType::Batch | FileType::Text)
+                            .then_some(content),
                     );
                 report.files.extend(layers);
                 // HTML script islands can carry a complete literal-table program;

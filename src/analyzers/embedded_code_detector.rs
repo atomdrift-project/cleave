@@ -1103,16 +1103,36 @@ pub(crate) fn process_all_strings_with_host(
         return Vec::new();
     }
 
+    // A text file consisting entirely of an encoded binary is a carrier,
+    // rather than prose containing a quoted example. Decode only that whole
+    // file and do not promote other strings from text documents.
+    if host_file_type == Some(&FileType::Text) {
+        if let Some(value) = host_plain.filter(|value| {
+            value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || byte.is_ascii_whitespace()
+                    || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
+            }) && head_decodes_to_known_magic_text(value)
+        }) {
+            let info = StringInfo {
+                value: value.to_string().into(),
+                offset: Some(0),
+                string_type: None,
+                encoding: "utf-8".to_string(),
+                section: None,
+                encoding_chain: Vec::new(),
+                fragments: None,
+            };
+            return detect_base64_binary(parent_path, &info, current_depth as u32, engine);
+        }
+        return Vec::new();
+    }
+
     // Documentation embeds examples; YARA strings are matching predicates.
     // Neither executes the program text inside those strings. Preserve the
     // strings for host-language rules without synthesizing executable layers.
-    if let Some(
-        host @ (FileType::Markdown
-        | FileType::PkgInfo
-        | FileType::Rtf
-        | FileType::Text
-        | FileType::Yara),
-    ) = host_file_type
+    if let Some(host @ (FileType::Markdown | FileType::PkgInfo | FileType::Rtf | FileType::Yara)) =
+        host_file_type
     {
         tracing::debug!(
             "embedded_code_detector: Skipping embedded sublayers for declarative/document type {:?} in {}",

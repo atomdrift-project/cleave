@@ -487,18 +487,15 @@ fn a_renamed_report_moves_what_hangs_off_its_path() {
     }
 }
 
-/// The same bytes named for analysis share one report whatever they are
-/// called and wherever they lie: stored once under their type, it is found
-/// for a renamed copy and for a copy in another directory, moved to the
-/// path asked for with the name's own values rewritten. Another type's
-/// lookup, other bytes, and a report that names no origin find nothing.
+/// Without rules, named-file cache hits must keep the original path: a
+/// renamed copy may match a different filename rule.
 #[test]
-fn a_named_file_shares_its_report_with_its_copies() {
+fn a_named_file_without_rules_requires_its_original_path() {
     let sha = "7a1c0e0e22222222222222222222222222222222222222222222222222222222";
     let opts = AnalysisOptions::default();
     let settings = settings_of(&opts);
     let lookup = |sha: &str, file_type: &str, path: &str| {
-        named_file_report_lookup(sha, file_type, &opts, &settings, path)
+        named_file_report_lookup(sha, file_type, &opts, &settings, path, None)
     };
     let first = "/t/installer.dmg";
     assert!(lookup(sha, "dmg", first).is_none(), "nothing stored yet");
@@ -518,11 +515,7 @@ fn a_named_file_shares_its_report_with_its_copies() {
         ambient_traits_revision(),
     );
 
-    for path in [
-        first,
-        "/t/installer(1).dmg",
-        "/elsewhere/vendor/renamed.dmg",
-    ] {
+    for path in [first] {
         let found = lookup(sha, "dmg", path);
         assert!(found.is_some(), "found for {path}");
         let found = found.expect("just asserted");
@@ -538,6 +531,8 @@ fn a_named_file_shares_its_report_with_its_copies() {
         assert_eq!(values["file"]["stem"].as_str(), stem);
         assert_eq!(values["dmg"]["format"], "UDIF");
     }
+    assert!(lookup(sha, "dmg", "/t/installer(1).dmg").is_none());
+    assert!(lookup(sha, "dmg", "/elsewhere/vendor/renamed.dmg").is_none());
     assert!(lookup(sha, "zip", first).is_none());
     let other = "7a1c0e0e33333333333333333333333333333333333333333333333333333333";
     assert!(lookup(other, "dmg", first).is_none());
@@ -553,6 +548,32 @@ fn a_named_file_shares_its_report_with_its_copies() {
         ambient_traits_revision(),
     );
     assert!(lookup(other, "dmg", first).is_none());
+}
+
+#[test]
+fn a_named_file_cache_checks_filename_rules_before_reuse() {
+    let sha = "7a1c0e0e44444444444444444444444444444444444444444444444444444444";
+    let opts = AnalysisOptions::default();
+    let settings = settings_of(&opts);
+    let rules = rules_reading(&[
+        "  - type: value\n    path: file.basename\n    exact: invoice.pdf.js\n",
+    ]);
+    let path = "/mail/invoice.pdf.js";
+    let mut report = report_with(sha, path, &[path]);
+    report_cache_store(
+        sha,
+        "javascript",
+        &opts,
+        &settings,
+        &mut report,
+        ambient_traits_revision(),
+    );
+    let lookup = |name| {
+        named_file_report_lookup(sha, "javascript", &opts, &settings, name, Some(&rules))
+    };
+    assert!(lookup(path).is_some());
+    assert!(lookup("/mail/invoice.js").is_none());
+    assert!(lookup("/other/invoice.pdf.js").is_some());
 }
 
 /// An archive member's report stays bound to its path: a rule that reads

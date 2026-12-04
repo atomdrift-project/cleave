@@ -1806,6 +1806,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.1.1"
+source = "git+https://github.com/atomdrift-project/filefacts.git#eac457ac7a63893a58c8947699dc55533296abf5"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -3693,9 +3694,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.270"
+version = "2.1.271"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7433e777e7ffa2872492c7dcbab0d002c3221da7b561087e22771bafc57a4e03"
+checksum = "25275108ac5be41cf3447b3abd2b6235f105947785db0fef91d7bea08cce80b6"
 dependencies = [
  "psl-types",
 ]
@@ -4742,7 +4743,7 @@ dependencies = [
 [[package]]
 name = "stng"
 version = "3.0.2"
-source = "git+https://github.com/atomdrift-project/stng.git#750ade2ef6bc99e2bd7f3a61140461b8164039a9"
+source = "git+https://github.com/atomdrift-project/stng.git#1e0bff57525871f172050824b7a1d5d253c9372b"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -5304,6 +5305,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
+source = "git+https://github.com/atomdrift-project/filefacts.git#eac457ac7a63893a58c8947699dc55533296abf5"
 dependencies = [
  "cc",
  "tree-sitter-language",

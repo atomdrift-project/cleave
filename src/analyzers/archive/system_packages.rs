@@ -1041,8 +1041,14 @@ pub(crate) fn extract_rar(
     archive_path: &Path,
     dest_dir: &Path,
     guard: &ExtractionGuard,
+    passwords: &[String],
 ) -> Result<()> {
-    let mut archive = unrar::Archive::new(archive_path)
+    let password = select_rar_password(archive_path, passwords, guard);
+    let archive = match password {
+        Some(password) => unrar::Archive::with_password(archive_path, password),
+        None => unrar::Archive::new(archive_path),
+    };
+    let mut archive = archive
         .open_for_processing()
         .context("Failed to open RAR archive")?;
 
@@ -1096,7 +1102,7 @@ pub(crate) fn extract_rar(
 
                     // One encrypted member does not make the rest unreadable.
                     // Names, sizes and times still come from the filefacts header walk.
-                    if header.is_encrypted() {
+                    if header.is_encrypted() && password.is_none() {
                         guard.add_extraction_note(format!("{filename}: encrypted, skipped"));
                         archive = file_archive
                             .skip()
@@ -1162,6 +1168,98 @@ pub(crate) fn extract_rar(
     }
 
     Ok(())
+}
+
+/// Find a working password without writing output or consuming the extraction
+/// budget. Bound the number of KDF attempts and the size of the probe member;
+/// prefer caller-provided candidates, which follow the built-in passwords.
+fn select_rar_password<'a>(
+    archive_path: &Path,
+    passwords: &'a [String],
+    guard: &ExtractionGuard,
+) -> Option<&'a str> {
+    // Leave room for all built-ins and the bounded archive-local hints.
+    const MAX_ATTEMPTS: usize = 16;
+    const MAX_PROBE_BYTES: u64 = 64 * 1024 * 1024;
+
+    if passwords.is_empty() || guard.is_cancelled() {
+        return None;
+    }
+    let (encrypted, headers_locked) = rar_encryption_state(archive_path, guard);
+    if !encrypted {
+        return None;
+    }
+    for password in passwords.iter().rev().take(MAX_ATTEMPTS) {
+        if guard.is_cancelled() {
+            return None;
+        }
+        let Ok(mut archive) =
+            unrar::Archive::with_password(archive_path, password).open_for_processing()
+        else {
+            continue;
+        };
+        loop {
+            let Ok(Some(entry)) = archive.read_header() else {
+                break;
+            };
+            // Encrypted RAR headers have their own integrity check. Once a
+            // candidate opens one, do not decompress a potentially huge file
+            // just to verify the same password a second time.
+            if headers_locked {
+                return Some(password.as_str());
+            }
+            let header = entry.entry();
+            if header.is_file() && header.is_encrypted() {
+                // Empty members cannot reliably verify a password, and large
+                // ones should not be decompressed speculatively. A later
+                // encrypted member may still provide a bounded verification.
+                if header.unpacked_size == 0 || header.unpacked_size > MAX_PROBE_BYTES {
+                    match entry.skip() {
+                        Ok(next) => archive = next,
+                        Err(_) => break,
+                    }
+                    continue;
+                }
+                if entry.test().is_ok() {
+                    return Some(password.as_str());
+                }
+                break;
+            }
+            match entry.skip() {
+                Ok(next) => archive = next,
+                Err(_) => break,
+            }
+        }
+    }
+    None
+}
+
+/// Return (possibly encrypted, headers locked). An unreadable first header
+/// may itself be encrypted; successful candidate parsing verifies it later.
+fn rar_encryption_state(archive_path: &Path, guard: &ExtractionGuard) -> (bool, bool) {
+    let Ok(mut archive) = unrar::Archive::new(archive_path).open_for_processing() else {
+        return (true, true);
+    };
+    let mut seen_header = false;
+    loop {
+        if guard.is_cancelled() {
+            return (false, false);
+        }
+        match archive.read_header() {
+            Ok(Some(entry)) => {
+                seen_header = true;
+                if entry.entry().is_encrypted() {
+                    return (true, false);
+                }
+                match entry.skip() {
+                    Ok(next) => archive = next,
+                    Err(_) => return (true, false),
+                }
+            }
+            Ok(None) => return (false, false),
+            Err(_) => return (true, !seen_header),
+        }
+    }
 }
 
 /// Move the one regular file UnRAR staged under `staging` to `out_path`,

@@ -111,7 +111,7 @@ pub struct Args {
     #[arg(long)]
     pub all_files: bool,
 
-    /// Additional passwords to try for encrypted ZIP/7z archives.
+    /// Additional passwords to try for encrypted ZIP/7z/RAR archives.
     /// Repeat the option to provide more than one password; built-in common
     /// sample passwords are always tried as well.
     #[arg(long = "zip-password", value_name = "PASSWORD", global = true)]

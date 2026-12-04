@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn rar_passwords_open_encrypted_data_and_headers() {
+    for fixture in [
+        "test_read_format_rar_encryption_data.rar",
+        "test_read_format_rar_encryption_header.rar",
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/rar-password")
+            .join(fixture);
+        let dest = tempfile::tempdir().unwrap();
+        let guard = ExtractionGuard::new();
+        let passwords = vec!["12345678".to_string(), "incorrect".to_string()];
+        extract_rar(&path, dest.path(), &guard, &passwords).unwrap();
+        assert_eq!(
+            fs::read(dest.path().join("foo.txt")).unwrap(),
+            b"data of foo.txt\n"
+        );
+        assert_eq!(
+            fs::read(dest.path().join("bar.txt")).unwrap(),
+            b"data of bar.txt\n"
+        );
+    }
+}
+
+#[test]
+fn rar_wrong_password_never_extracts_encrypted_data() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/rar-password/test_read_format_rar_encryption_data.rar");
+    let dest = tempfile::tempdir().unwrap();
+    let guard = ExtractionGuard::new();
+    extract_rar(&path, dest.path(), &guard, &["incorrect".to_string()]).unwrap();
+    assert!(!dest.path().join("foo.txt").exists());
+    assert!(!dest.path().join("bar.txt").exists());
+}
+
+#[test]
+fn rar_extra_hints_do_not_displace_early_password_candidates() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/rar-password/test_read_format_rar_encryption_header.rar");
+    let dest = tempfile::tempdir().unwrap();
+    let guard = ExtractionGuard::new();
+    let mut passwords = vec!["12345678".to_string()];
+    passwords.extend((0..9).map(|i| format!("incorrect-{i}")));
+    extract_rar(&path, dest.path(), &guard, &passwords).unwrap();
+    assert_eq!(
+        fs::read(dest.path().join("foo.txt")).unwrap(),
+        b"data of foo.txt\n"
+    );
+}
+
+#[test]
 fn seven_zip_technical_listing_keeps_names_intact() {
     let out = "Listing archive: t.7z\n\n--\nPath = t.7z\nType = 7z\n\n----------\n\
             Path = d\nSize = 0\nPacked Size = 0\nAttributes = D drwxr-xr-x\n\n\

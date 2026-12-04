@@ -413,7 +413,7 @@ pub fn create_analysis_report(
 pub struct AnalysisOptions {
     /// Load the third-party YARA rules alongside the built-in ones.
     pub third_party_yara: bool,
-    /// Passwords to try for encrypted ZIP files
+    /// Passwords to try for encrypted archives.
     pub zip_passwords: Vec<String>,
     /// Scan with YARA.
     pub yara: bool,
@@ -944,6 +944,7 @@ impl EngineFor<'_> {
                 options,
                 engine.settings(),
                 label,
+                Some(engine.rules().as_ref()),
             ),
             Self::Options => analysis_cache::named_file_report_lookup(
                 sha256,
@@ -951,6 +952,7 @@ impl EngineFor<'_> {
                 options,
                 &shared_resources::settings_for_options(options),
                 label,
+                None,
             ),
         }?;
         report.analysis_timestamp = Some(chrono::Utc::now());

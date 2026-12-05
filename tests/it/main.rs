@@ -60,6 +60,7 @@ mod sample_encoding_test;
 mod scan_mode_parity_test;
 mod security_hold_outcomes;
 mod shell_ast_predicates;
+mod shell_payload_test;
 mod source_compound_flow;
 mod string_vs_content_test;
 mod subfile_pipeline_test;

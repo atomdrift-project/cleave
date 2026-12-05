@@ -1,8 +1,10 @@
-//! Archives appended to a program as its overlay.
+//! Archives appended to a program or script.
 //!
 //! Many self-extracting archives work by appending a ZIP/7z/RAR archive to a
-//! PE/ELF/Mach-O stub. filefacts names the archive an overlay starts with
-//! (`binary.overlay_archive`); this module unpacks and analyzes it.
+//! PE/ELF/Mach-O stub, or a tar.gz to a shell script (Makeself). filefacts
+//! names the archive an overlay starts with (`binary.overlay_archive`) or a
+//! script carries past its text (`shell.payload_archive`); this module
+//! unpacks and analyzes it.
 
 use crate::analyzers::Analyzer;
 use crate::analyzers::archive::{ArchiveAnalyzer, ArchiveAnalyzerConfig};
@@ -119,4 +121,70 @@ pub(crate) struct OverlayAnalysis {
     pub extraction_failure: Option<Finding>,
     /// Full analysis report from the embedded archive
     pub archive_report: AnalysisReport,
+}
+
+/// The host's file name, which members it carries are filed under.
+fn host_file_name(report: &AnalysisReport) -> String {
+    std::path::Path::new(&report.target.path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("host")
+        .to_string()
+}
+
+/// File an inner archive's member inventory under the host file, which is the
+/// members' immediate provenance parent. The complete inventory is kept,
+/// including data files not promoted to separate analyses.
+pub(crate) fn adopt_member_inventory(
+    report: &mut AnalysisReport,
+    entries: Vec<crate::types::ArchiveEntry>,
+) {
+    use crate::types::file_analysis::{ARCHIVE_DELIMITER, encode_archive_path};
+    let host = host_file_name(report);
+    for mut entry in entries {
+        if !entry.path.contains(ARCHIVE_DELIMITER) {
+            entry.path = encode_archive_path(&host, &entry.path);
+        }
+        report.archive_contents.push(entry);
+    }
+}
+
+pub(crate) fn adopt_tools(tools_used: &mut Vec<String>, tools: Vec<String>) {
+    for tool in tools {
+        if !tools_used.contains(&tool) {
+            tools_used.push(tool);
+        }
+    }
+}
+
+/// Merge the analysis of an archive appended to a host (an SFX overlay, a
+/// self-extracting script's payload) into the host report, its evidence
+/// locations rewritten to name the host.
+pub(crate) fn adopt_overlay(
+    report: &mut AnalysisReport,
+    tools_used: &mut Vec<String>,
+    overlay: OverlayAnalysis,
+) {
+    use crate::types::file_analysis::ARCHIVE_DELIMITER;
+    let host = host_file_name(report);
+    report.findings.extend(overlay.extraction_failure);
+    let archive = overlay.archive_report;
+    for mut finding in archive.findings {
+        for evidence in &mut finding.evidence {
+            if let Some(loc) = &evidence.location {
+                let member = loc.strip_prefix("archive:");
+                if member.is_some() || !loc.contains(ARCHIVE_DELIMITER) {
+                    evidence.location = Some(format!(
+                        "archive:{host}{ARCHIVE_DELIMITER}{}",
+                        member.unwrap_or(loc)
+                    ));
+                }
+            }
+        }
+        report.findings.push(finding);
+    }
+    adopt_member_inventory(report, archive.archive_contents);
+    report.files.extend(archive.files);
+    report.strings.extend(archive.strings);
+    adopt_tools(tools_used, archive.metadata.tools_used);
 }

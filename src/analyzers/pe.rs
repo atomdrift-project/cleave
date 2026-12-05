@@ -8,6 +8,7 @@
 // checked, so a forged header is a parse error rather than a panic.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+use crate::analyzers::overlay::{adopt_member_inventory, adopt_overlay, adopt_tools};
 use crate::analyzers::{AnalysisInput, Analyzer};
 use crate::strings::StringExtractor;
 use crate::types::{
@@ -40,68 +41,6 @@ pub struct PEAnalyzer {
     skip_embedded_scan: bool,
     /// Per-request cancellation flag.
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-}
-
-/// The host's file name, which members it carries are filed under.
-fn host_file_name(report: &AnalysisReport) -> String {
-    std::path::Path::new(&report.target.path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("binary.exe")
-        .to_string()
-}
-
-/// File an inner archive's member inventory under the host PE, which is the
-/// members' immediate provenance parent. The complete inventory is kept,
-/// including data files not promoted to separate analyses.
-fn adopt_member_inventory(report: &mut AnalysisReport, entries: Vec<crate::types::ArchiveEntry>) {
-    use crate::types::file_analysis::{ARCHIVE_DELIMITER, encode_archive_path};
-    let host = host_file_name(report);
-    for mut entry in entries {
-        if !entry.path.contains(ARCHIVE_DELIMITER) {
-            entry.path = encode_archive_path(&host, &entry.path);
-        }
-        report.archive_contents.push(entry);
-    }
-}
-
-fn adopt_tools(tools_used: &mut Vec<String>, tools: Vec<String>) {
-    for tool in tools {
-        if !tools_used.contains(&tool) {
-            tools_used.push(tool);
-        }
-    }
-}
-
-/// Merge the analysis of an archive appended to the PE (an SFX overlay) into
-/// the host report, its evidence locations rewritten to name the host.
-fn adopt_overlay(
-    report: &mut AnalysisReport,
-    tools_used: &mut Vec<String>,
-    overlay: crate::analyzers::overlay::OverlayAnalysis,
-) {
-    use crate::types::file_analysis::ARCHIVE_DELIMITER;
-    let host = host_file_name(report);
-    report.findings.extend(overlay.extraction_failure);
-    let archive = overlay.archive_report;
-    for mut finding in archive.findings {
-        for evidence in &mut finding.evidence {
-            if let Some(loc) = &evidence.location {
-                let member = loc.strip_prefix("archive:");
-                if member.is_some() || !loc.contains(ARCHIVE_DELIMITER) {
-                    evidence.location = Some(format!(
-                        "archive:{host}{ARCHIVE_DELIMITER}{}",
-                        member.unwrap_or(loc)
-                    ));
-                }
-            }
-        }
-        report.findings.push(finding);
-    }
-    adopt_member_inventory(report, archive.archive_contents);
-    report.files.extend(archive.files);
-    report.strings.extend(archive.strings);
-    adopt_tools(tools_used, archive.metadata.tools_used);
 }
 
 impl PEAnalyzer {

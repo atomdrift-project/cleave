@@ -342,6 +342,83 @@ impl UnifiedSourceAnalyzer {
         self
     }
 
+    /// Analyze `content` (decoded from `bytes`) with the filefacts context
+    /// opened on `bytes`, then adopt a self-extracting script's payload.
+    fn analyze_with_ctx(
+        &self,
+        input: &AnalysisInput<'_>,
+        content: &str,
+        bytes: &[u8],
+        ctx: &crate::analysis_context::AnalysisContext<'_>,
+    ) -> AnalysisReport {
+        let mut report = self.analyze_source_impl(
+            input.path,
+            content,
+            input.strings,
+            input.sha256.clone(),
+            self.engine.compact_members(),
+            Some(ctx),
+            Some(input.data),
+        );
+        if self.file_type == FileType::Shell && !self.skip_embedded_detection {
+            self.adopt_shell_payload(&mut report, ctx, bytes, input.depth);
+        }
+        report
+    }
+
+    /// Unpack and analyze the archive a self-extracting script carries past
+    /// its text (a Makeself installer's tar.gz, say), where filefacts located
+    /// it (`shell.payload_*`). Its members become leaves of the script, at
+    /// the script's own depth so nested installers stay within the archive
+    /// depth limit.
+    fn adopt_shell_payload(
+        &self,
+        report: &mut AnalysisReport,
+        ctx: &crate::analysis_context::AnalysisContext<'_>,
+        bytes: &[u8],
+        depth: u32,
+    ) {
+        let values = ctx.parsed.values();
+        let Some(kind) = values
+            .get("shell.payload_archive")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        let extent = |key| {
+            values
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        let Some(payload) = extent("shell.payload_offset")
+            .zip(extent("shell.payload_size"))
+            .and_then(|(offset, size)| bytes.get(offset..offset.checked_add(size)?))
+        else {
+            return;
+        };
+        let config = crate::analyzers::archive::ArchiveAnalyzerConfig::default()
+            .with_depth(depth as usize)
+            .with_cancellation(self.cancellation.clone());
+        match crate::analyzers::overlay::analyze_overlay(
+            payload,
+            kind,
+            &report.target.path,
+            &self.engine,
+            None,
+            Some(&config),
+        ) {
+            Ok(overlay) => {
+                let mut tools = std::mem::take(&mut report.metadata.tools_used);
+                crate::analyzers::overlay::adopt_overlay(report, &mut tools, overlay);
+                report.metadata.tools_used = tools;
+            }
+            Err(error) => {
+                tracing::warn!(%error, kind, path = %report.target.path, "script payload not analyzed");
+            }
+        }
+    }
+
     /// Disable embedded payload detection (base64 binary, PowerShell -EncodedCommand).
     /// Used for inner analysis to prevent recursive calling.
     pub(crate) fn without_embedded_detection(mut self) -> Self {
@@ -1452,29 +1529,10 @@ impl Analyzer for UnifiedSourceAnalyzer {
         // so each branch makes its own call rather than merging into one option.
         let reuse = bytes.as_ref() == input.data;
         match input.parsed_ctx {
-            Some(ctx) if reuse => Ok(this.analyze_source_impl(
-                input.path,
-                &content,
-                input.strings,
-                input.sha256.clone(),
-                this.engine.compact_members(),
-                Some(ctx),
-                Some(input.data),
-            )),
+            Some(ctx) if reuse => Ok(this.analyze_with_ctx(input, &content, &bytes, ctx)),
             _ => {
-                let owned_ctx = Some(crate::analysis_context::AnalysisContext::open(
-                    input.path,
-                    bytes.as_ref(),
-                ));
-                Ok(this.analyze_source_impl(
-                    input.path,
-                    &content,
-                    input.strings,
-                    input.sha256.clone(),
-                    this.engine.compact_members(),
-                    owned_ctx.as_ref(),
-                    Some(input.data),
-                ))
+                let owned_ctx = crate::analysis_context::AnalysisContext::open(input.path, &bytes);
+                Ok(this.analyze_with_ctx(input, &content, &bytes, &owned_ctx))
             }
         }
     }

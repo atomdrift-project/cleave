@@ -176,8 +176,13 @@ fn cache_preserves_archive_and_memory_api_context() {
         // (`build.rs`) or a directory one excludes (`/tests/`).
         let engine = cleave::Engine::for_options(&options).unwrap();
         let warm = path_of("warm/lib.rs");
-        let report = engine.analyze_bytes(SOURCE.to_vec(), &warm, &options).unwrap();
-        assert!(!report.cache_hit, "other/build.rs does not answer for lib.rs");
+        let report = engine
+            .analyze_bytes(SOURCE.to_vec(), &warm, &options)
+            .unwrap();
+        assert!(
+            !report.cache_hit,
+            "other/build.rs does not answer for lib.rs"
+        );
         assert_context(&warm, report.findings.iter().map(|f| f.id.as_str()));
         let equivalent = path_of("equivalent/lib.rs");
         let report = engine

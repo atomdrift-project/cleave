@@ -11,7 +11,7 @@ cleave is the closest thing a security-engineer has to X-Ray Vision: a static an
 
 Designed originally for supply-chain attack detection, cleave is suitable for interactive use, differential analysis, and as part of a machine-learning pipeline. See [Atomdrift Scan](https://github.com/atomdrift-project/scan) for ML-based malware detection based on cleave.
 
-Oh, and cleave is hella fast too - analyzing most programs in under 2 seconds. Here's the default view of /bin/ls:
+Oh, and cleave is hella fast too - analyzing most programs in under 2 seconds:
 
 <p align="center">
   <img src="media/toc.png" alt="cleave analyzing a sample (toc)" width="760">
@@ -50,8 +50,8 @@ make install
 
 ## Similar Tools
 
-* [malcontent](https://github.com/chainguard-dev/malcontent) - our previous attempt at creating a multi-platform static analyzer; but the pure-YARA strategy didn't scale.
-* [capa (Mandiant)](https://github.com/mandiant/capa/) - the original inspiration for malcontent and this project: slow and limited to PE/ELF/.NET binaries
+* [malcontent](https://github.com/chainguard-dev/malcontent) - our previous attempt at creating a multi-platform static analyzer
+* [capa (Mandiant)](https://github.com/mandiant/capa/) - the original inspiration for malcontent and this project (slow and limited)
 * [OSSGadget (Microsoft)](https://github.com/microsoft/OSSGadget) - quite similar; but for only source languages.
 * [maratus](https://github.com/0x4D31/maratus) - new! a static analyzer focused on macOS artifacts.
 ## License

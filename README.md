@@ -1,5 +1,3 @@
-<p align="center"><img src="media/logo.svg" alt="" width="96"></p>
-
 # cleave
 
 [![Latest release](https://img.shields.io/github/v/release/atomdrift-project/cleave)](https://github.com/atomdrift-project/cleave/releases/latest)

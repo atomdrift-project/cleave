@@ -252,6 +252,8 @@ pub fn run(
         FileType::Tex => composite_rules::FileType::Tex,
         FileType::Yara => composite_rules::FileType::Yara,
         FileType::PostScript => composite_rules::FileType::PostScript,
+        FileType::Ics => composite_rules::FileType::Ics,
+        FileType::Vcf => composite_rules::FileType::Vcf,
         FileType::DosCom => composite_rules::FileType::DosCom,
         FileType::Shellcode => composite_rules::FileType::Shellcode,
         FileType::Mirc => composite_rules::FileType::Mirc,

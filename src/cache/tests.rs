@@ -623,3 +623,33 @@ fn the_holder_of_the_mapper_build_lock_does_not_wait_for_itself() {
     assert!(!again, "a build inside the holder's runs unlocked");
     assert!(after, "released with the first");
 }
+
+/// Workers of a dedicated private rule-loader pool must still acquire the
+/// cross-process mapper build lock (so overlapped CLI and test loads serialize
+/// cold builds instead of compiling N copies in parallel), while workers on a
+/// shared rayon pool still skip the lock to avoid starving the holder.
+#[test]
+fn mapper_build_lock_acquired_on_private_loader_pool_and_skipped_on_shared_pool() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let private_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .start_handler(|_| mark_private_loader_thread())
+        .build()
+        .expect("build private pool");
+    let acquired_on_private = private_pool.install(|| mapper_build_lock(dir.path()).is_some());
+    assert!(
+        acquired_on_private,
+        "a private rule-loader pool worker must take the cross-process build lock"
+    );
+
+    let shared_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .expect("build shared pool");
+    let acquired_on_shared = shared_pool.install(|| mapper_build_lock(dir.path()).is_some());
+    assert!(
+        !acquired_on_shared,
+        "an unmarked rayon pool worker must skip the build lock to avoid pool starvation"
+    );
+}

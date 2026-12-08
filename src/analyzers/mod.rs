@@ -189,6 +189,8 @@ pub(crate) fn analyzer_for_file_type_arc(
         | FileType::Tex
         | FileType::Yara
         | FileType::PostScript
+        | FileType::Ics
+        | FileType::Vcf
         | FileType::Mirc
         | FileType::IrcII
         | FileType::Markdown
@@ -459,6 +461,7 @@ impl FileTypeExt for FileType {
             | FileType::Lzma
             | FileType::Zst
             | FileType::Deflate
+            | FileType::Zlib
             | FileType::PkgMacos
             | FileType::Cab => {
                 vec!["archive"]
@@ -534,6 +537,8 @@ impl FileTypeExt for FileType {
             FileType::Tex => vec!["tex", "sty", "ltx", "dtx"],
             FileType::Yara => vec!["yar", "yara"],
             FileType::PostScript => vec!["ps", "eps", "postscript"],
+            FileType::Ics => vec!["ics", "vcs"],
+            FileType::Vcf => vec!["vcf", "vcard"],
             FileType::DosCom => vec!["com", "dos"],
             FileType::Mirc => vec!["mrc", "mirc"],
             FileType::IrcII => vec!["ircii"],

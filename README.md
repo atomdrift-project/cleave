@@ -5,7 +5,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16850/badge)](https://www.bestpractices.dev/projects/16850)
 [![Rust Report Card](https://rust-reportcard.xuri.me/badge/github.com/richbl/rust-lumina)](https://rust-reportcard.xuri.me/report/github.com/atomdrift-project/cleave)
 
-cleave is the closest thing a security-engineer has to X-Ray Vision: a static analyzer that reports the security-sensitive capabilities of a program. With over [170,000+ heuristic rules](https://github.com/atomdrift-project/traits) covering [100+ file formats](FILE_FORMATS.md), cleave handles anything from AppleScript to ELF binaries to VSIX extensions.
+cleave is the closest thing a security-engineer has to X-Ray Vision: a static analyzer that reports the security-sensitive capabilities of a program. With over [170,000+ heuristic rules](https://github.com/atomdrift-project/traits) covering [170+ file formats](FILE_FORMATS.md), cleave handles anything from AppleScript to ELF binaries to VSIX extensions.
 
 Designed originally for supply-chain attack detection, cleave is suitable for interactive use, differential analysis, and as part of a machine-learning pipeline. See [Atomdrift Scan](https://github.com/atomdrift-project/scan) for ML-based malware detection based on cleave.
 

@@ -629,8 +629,41 @@ pub(crate) fn encoded_payloads(
         ));
     }
     payloads.extend(file_ctx.and_then(|ctx| {
-        extractors::encoded_payload::xor_encoded_pe(ctx.parsed.fileid(), file_data)
+        extractors::encoded_payload::xor_encoded_payload(ctx.parsed.fileid(), file_data)
     }));
+    if matches!(
+        file_type,
+        FileType::Unknown | FileType::Text | FileType::Data
+    ) && let Some(whole_enc) = extractors::encoded_payload::whole_file_encoded_payload(file_data)
+    {
+        payloads.retain(|p| {
+            !(p.original_offset == 0
+                && p.detected_type == FileType::Unknown
+                && matches!(
+                    p.encoding_chain.first().map(String::as_str),
+                    Some("base64" | "hex")
+                ))
+        });
+        payloads.push(whole_enc);
+    }
+    if matches!(file_type, FileType::Ics | FileType::Vcf) {
+        payloads.extend(extractors::encoded_payload::rfc5545_unfolded(
+            file_type, file_data,
+        ));
+    }
+    if file_type == FileType::Xml {
+        payloads.extend(extractors::encoded_payload::pkg_distribution_scripts(
+            file_data,
+        ));
+    }
+    if matches!(file_type, FileType::MachO | FileType::Elf | FileType::Pe)
+        && let Some(ctx) = file_ctx
+    {
+        payloads.extend(extractors::encoded_payload::binary_overlay_encoded_payload(
+            &ctx.parsed,
+            file_data,
+        ));
+    }
     payloads.extend(extractors::encoded_payload::xor_encoded_machos(
         file_data,
         stng_strings,

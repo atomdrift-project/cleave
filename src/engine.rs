@@ -29,8 +29,13 @@ struct Inner {
     settings: Settings,
 }
 
-/// What a thread loading trait rules hands back.
-pub(crate) type RulesLoad = std::thread::JoinHandle<anyhow::Result<Arc<CapabilityMapper>>>;
+/// What a thread or shared single-flight load of trait rules hands back.
+pub(crate) enum RulesLoad {
+    /// A one-shot loader thread owned exclusively by this engine.
+    Thread(std::thread::JoinHandle<anyhow::Result<Arc<CapabilityMapper>>>),
+    /// A shared in-flight load of the process-wide default mapper.
+    Shared(Arc<crate::shared_resources::SharedMapperLoad>),
+}
 
 /// An engine's trait rules: ready, or still loading on another thread while
 /// the analysis does the work that needs none (reading, parsing, extracting
@@ -66,21 +71,26 @@ impl Rules {
     fn get(&self) -> &Arc<CapabilityMapper> {
         self.ready.get_or_init(|| {
             let started = std::time::Instant::now();
-            let joined = self
-                .loading
-                .lock()
-                .take()
-                .map(std::thread::JoinHandle::join);
-            let rules = match joined {
-                Some(Ok(Ok(rules))) => rules,
-                Some(Ok(Err(error))) => {
-                    let _ = self.failed.set(format!("{error:#}"));
-                    Arc::new(CapabilityMapper::empty())
-                }
-                Some(Err(_)) => {
-                    let _ = self.failed.set("the rule loading thread panicked".into());
-                    Arc::new(CapabilityMapper::empty())
-                }
+            let load = self.loading.lock().take();
+            let rules = match load {
+                Some(RulesLoad::Thread(handle)) => match handle.join() {
+                    Ok(Ok(rules)) => rules,
+                    Ok(Err(error)) => {
+                        let _ = self.failed.set(format!("{error:#}"));
+                        Arc::new(CapabilityMapper::empty())
+                    }
+                    Err(_) => {
+                        let _ = self.failed.set("the rule loading thread panicked".into());
+                        Arc::new(CapabilityMapper::empty())
+                    }
+                },
+                Some(RulesLoad::Shared(shared)) => match shared.wait() {
+                    Ok(rules) => rules,
+                    Err(error) => {
+                        let _ = self.failed.set(format!("{error:#}"));
+                        Arc::new(CapabilityMapper::empty())
+                    }
+                },
                 None => Arc::new(CapabilityMapper::empty()),
             };
             tracing::debug!(
@@ -474,7 +484,7 @@ mod tests {
             wait.recv().ok();
             Ok(Arc::new(CapabilityMapper::empty()))
         });
-        let engine = Engine::loading(load, None, Settings::default());
+        let engine = Engine::loading(RulesLoad::Thread(load), None, Settings::default());
         let users: Vec<_> = (0..4)
             .map(|_| {
                 let engine = engine.clone();
@@ -493,7 +503,7 @@ mod tests {
     #[test]
     fn rules_that_failed_to_load_are_reported() {
         let load = std::thread::spawn(|| Err(anyhow::anyhow!("no rules here")));
-        let engine = Engine::loading(load, None, Settings::default());
+        let engine = Engine::loading(RulesLoad::Thread(load), None, Settings::default());
         assert_eq!(engine.rules().trait_definitions_count(), 0);
         assert_eq!(engine.rules_error(), Some("no rules here"));
     }

@@ -100,10 +100,18 @@ const MAX_DECOMPRESSED_SIZE: usize = 50 * 1024 * 1024; // 50 MB
 
 /// Decompress data if it's compressed, returns (decompressed_bytes, compression_type)
 fn decompress_if_compressed(data: &[u8]) -> Option<(Vec<u8>, String)> {
-    use flate2::read::{GzDecoder, ZlibDecoder};
+    use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
     use std::io::Read;
 
-    if matches!(data, [0x78, 0x9c | 0x01 | 0xda, _, ..]) {
+    let is_zlib_header = data.get(..6).is_some_and(|head| {
+        let (cmf, flg) = (head[0], head[1]);
+        (cmf & 0x0f) == 8
+            && (cmf >> 4) <= 7
+            && (flg & 0x20) == 0
+            && (u16::from(cmf) * 256 + u16::from(flg)).is_multiple_of(31)
+    });
+
+    if is_zlib_header {
         let decoder = ZlibDecoder::new(data);
         let mut decompressed = Vec::with_capacity(data.len() * 4);
 
@@ -111,7 +119,7 @@ fn decompress_if_compressed(data: &[u8]) -> Option<(Vec<u8>, String)> {
             .take(MAX_DECOMPRESSED_SIZE as u64)
             .read_to_end(&mut decompressed)
         {
-            Ok(_) if decompressed.len() < MAX_DECOMPRESSED_SIZE => {
+            Ok(_) if !decompressed.is_empty() && decompressed.len() < MAX_DECOMPRESSED_SIZE => {
                 Some((decompressed, "zlib".to_string()))
             }
             _ => None,
@@ -124,8 +132,21 @@ fn decompress_if_compressed(data: &[u8]) -> Option<(Vec<u8>, String)> {
             .take(MAX_DECOMPRESSED_SIZE as u64)
             .read_to_end(&mut decompressed)
         {
-            Ok(_) if decompressed.len() < MAX_DECOMPRESSED_SIZE => {
+            Ok(_) if !decompressed.is_empty() && decompressed.len() < MAX_DECOMPRESSED_SIZE => {
                 Some((decompressed, "gzip".to_string()))
+            }
+            _ => None,
+        }
+    } else if filefacts::FileId::from_bytes(data).file_type() == filefacts::FileType::Deflate {
+        let decoder = DeflateDecoder::new(data);
+        let mut decompressed = Vec::with_capacity(data.len() * 4);
+
+        match decoder
+            .take(MAX_DECOMPRESSED_SIZE as u64)
+            .read_to_end(&mut decompressed)
+        {
+            Ok(_) if !decompressed.is_empty() && decompressed.len() < MAX_DECOMPRESSED_SIZE => {
+                Some((decompressed, "deflate".to_string()))
             }
             _ => None,
         }
@@ -198,7 +219,12 @@ fn supports_nested_encoding(data: &[u8]) -> bool {
     }) {
         return true;
     }
-    filefacts::fileid::detect_content(&data[..data.len().min(4096)]).is_some()
+    if filefacts::fileid::detect_content(&data[..data.len().min(4096)]).is_some() {
+        return true;
+    }
+    data.len() >= 32
+        && data.len() <= 16 * 1024 * 1024
+        && filefacts::detect_encoded_payload(data).is_some()
 }
 
 /// Recursively decompress and check for nested encodings
@@ -243,6 +269,19 @@ pub(crate) fn decompress_and_nest(
             && supports_nested_encoding(&decoded)
         {
             chain.push("hex".to_string());
+            return decompress_and_nest(&decoded, chain, depth + 1);
+        }
+    }
+
+    // Check for repeating-XOR or single-byte ADD/SUB obfuscation inside a
+    // decoded base64/hex/decompressed payload (fast entropy/autocorr gated).
+    if data.len() >= 32
+        && data.len() <= 16 * 1024 * 1024
+        && let Some(payload) = filefacts::detect_encoded_payload(data)
+    {
+        let decoded = payload.decode(data);
+        if !decoded.is_empty() {
+            chain.push(payload.transform().label().to_string());
             return decompress_and_nest(&decoded, chain, depth + 1);
         }
     }
@@ -432,6 +471,7 @@ pub(crate) fn xor_embedded_pes(
 /// file, so this only decodes, and the image joins the other decoded payloads.
 /// The image is binary, so the text nesting in [`decompress_and_nest`] has
 /// nothing to add.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn xor_encoded_pe(fileid: &filefacts::FileId, data: &[u8]) -> Option<ExtractedPayload> {
     let key = fileid.xor_pe_key()?;
@@ -443,6 +483,261 @@ pub(crate) fn xor_encoded_pe(fileid: &filefacts::FileId, data: &[u8]) -> Option<
         encoding_chain: vec!["xor".to_string()],
         detected_type: FileType::Pe,
         original_offset: image_offset,
+    })
+}
+
+/// A whole file (or short-prefixed blob) that decodes under a repeating XOR
+/// or single-byte ADD/SUB key to any recognized executable, archive, or script
+/// format. `filefacts` recovered the key and target [`FileType`] during
+/// identification, so this decodes the payload once and hands it to leaf
+/// analysis.
+#[must_use]
+pub(crate) fn xor_encoded_payload(
+    fileid: &filefacts::FileId,
+    data: &[u8],
+) -> Option<ExtractedPayload> {
+    let payload = fileid.xor_payload()?;
+    let decoded = payload.decode(data);
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(ExtractedPayload {
+        preview: generate_preview(&decoded),
+        data: decoded,
+        encoding_chain: vec![payload.transform().label().to_string()],
+        detected_type: payload.file_type(),
+        original_offset: payload.offset(),
+    })
+}
+
+/// Try decoding `cleaned` bytes as standard or URL-safe Base64 (with or without
+/// padding), then decompress/nest and check whether the result identifies as a
+/// concrete non-generic [`FileType`].
+fn decode_whole_base64_typed(
+    cleaned: &[u8],
+    saw_url: bool,
+    pad_count: usize,
+    initial_chain: Vec<String>,
+) -> Option<ExtractedPayload> {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+    };
+
+    let decoded = match (saw_url, pad_count > 0) {
+        (false, true) => STANDARD.decode(cleaned).ok()?,
+        (false, false) => STANDARD_NO_PAD.decode(cleaned).ok()?,
+        (true, true) => URL_SAFE.decode(cleaned).ok()?,
+        (true, false) => URL_SAFE_NO_PAD.decode(cleaned).ok()?,
+    };
+    if decoded.len() < MIN_PAYLOAD_LENGTH {
+        return None;
+    }
+
+    let (final_bytes, final_chain) = decompress_and_nest(&decoded, initial_chain, 0);
+    let detected_type =
+        filefacts::FileId::from_path_and_bytes(std::path::Path::new(""), &final_bytes).file_type();
+    if matches!(
+        detected_type,
+        FileType::Unknown | FileType::Text | FileType::Data
+    ) {
+        return None;
+    }
+
+    Some(ExtractedPayload {
+        preview: generate_preview(&final_bytes),
+        data: final_bytes,
+        encoding_chain: final_chain,
+        detected_type,
+        original_offset: 0,
+    })
+}
+
+/// A whole file whose entire non-whitespace body is valid hex, standard/URL-safe
+/// Base64, or reversed Base64 decoding (optionally after decompression/nesting)
+/// into a recognized executable, archive, or script format.
+///
+/// Standalone encoded blobs without a carrier extension type as `Unknown` or
+/// `Text`, so the source analyzers' `embedded_code_detector` never runs on them
+/// and `stng`'s untyped string decodes are skipped by `process_encoded_payloads`.
+/// Recovering and typing the decoded payload here hands it to leaf analysis just
+/// like [`xor_encoded_payload`].
+#[must_use]
+pub(crate) fn whole_file_encoded_payload(data: &[u8]) -> Option<ExtractedPayload> {
+    const MAX_WHOLE_FILE_ENCODED_BYTES: usize = 16 * 1024 * 1024;
+    if data.len() < MIN_PAYLOAD_LENGTH || data.len() > MAX_WHOLE_FILE_ENCODED_BYTES {
+        return None;
+    }
+
+    let mut cleaned = Vec::with_capacity(data.len());
+    let mut all_hex = true;
+    let mut saw_std = false;
+    let mut saw_url = false;
+    let mut pad_count = 0usize;
+    let mut leading_pad_count = 0usize;
+    let mut seen_non_pad = false;
+    let mut pad_in_middle = false;
+    for &b in data {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if !b.is_ascii_hexdigit() {
+            all_hex = false;
+        }
+        if b == b'=' {
+            if !seen_non_pad {
+                leading_pad_count += 1;
+            } else {
+                pad_count += 1;
+            }
+            cleaned.push(b);
+            continue;
+        }
+        if pad_count > 0 {
+            pad_in_middle = true;
+        }
+        seen_non_pad = true;
+        if b.is_ascii_alphanumeric() {
+            cleaned.push(b);
+        } else if matches!(b, b'+' | b'/') {
+            saw_std = true;
+            cleaned.push(b);
+        } else if matches!(b, b'-' | b'_') {
+            saw_url = true;
+            cleaned.push(b);
+        } else {
+            return None;
+        }
+    }
+
+    // 1. Whole-file hex (subset of Base64 alphabet, so test hex first and keep
+    //    only if the decoded bytes identify as a concrete recognized format).
+    if all_hex
+        && cleaned.len() >= MIN_PAYLOAD_LENGTH * 2
+        && cleaned.len().is_multiple_of(2)
+        && let Ok(hex_str) = std::str::from_utf8(&cleaned)
+        && let Some(decoded) = decode_hex_string(hex_str)
+    {
+        let (final_bytes, final_chain) = decompress_and_nest(&decoded, vec!["hex".to_string()], 0);
+        let detected_type =
+            filefacts::FileId::from_path_and_bytes(std::path::Path::new(""), &final_bytes)
+                .file_type();
+        if !matches!(
+            detected_type,
+            FileType::Unknown | FileType::Text | FileType::Data
+        ) {
+            return Some(ExtractedPayload {
+                preview: generate_preview(&final_bytes),
+                data: final_bytes,
+                encoding_chain: final_chain,
+                detected_type,
+                original_offset: 0,
+            });
+        }
+    }
+
+    if (saw_std && saw_url)
+        || pad_in_middle
+        || cleaned.len() < MIN_PAYLOAD_LENGTH
+        || cleaned.len() % 4 == 1
+    {
+        return None;
+    }
+
+    // 2. Normal standard or URL-safe Base64 (padding only at the end).
+    if leading_pad_count == 0
+        && pad_count <= 2
+        && let Some(payload) =
+            decode_whole_base64_typed(&cleaned, saw_url, pad_count, vec!["base64".to_string()])
+    {
+        return Some(payload);
+    }
+
+    // 3. Reversed Base64 (`rev | base64 -d`, padding only at the start).
+    if pad_count == 0 && leading_pad_count <= 2 {
+        let reversed: Vec<u8> = cleaned.iter().rev().copied().collect();
+        if let Some(payload) = decode_whole_base64_typed(
+            &reversed,
+            saw_url,
+            leading_pad_count,
+            vec!["reversed".to_string(), "base64".to_string()],
+        ) {
+            return Some(payload);
+        }
+    }
+
+    None
+}
+
+/// Unfold RFC 5545 (iCalendar) / RFC 6350 (vCard) continuation lines via
+/// `unpack::rfc5545` when the document actually contains line folds.
+#[must_use]
+pub(crate) fn rfc5545_unfolded(file_type: FileType, data: &[u8]) -> Option<ExtractedPayload> {
+    let unfolded = unpack::rfc5545::unfold(data)?;
+    Some(ExtractedPayload {
+        preview: generate_preview(&unfolded.data),
+        data: unfolded.data,
+        encoding_chain: vec!["rfc5545-unfold".to_string()],
+        detected_type: file_type,
+        original_offset: 0,
+    })
+}
+
+/// Extract inline `<script>` JavaScript blocks from macOS `.pkg` `Distribution`
+/// XML documents via `unpack::pkg_distribution`.
+#[must_use]
+pub(crate) fn pkg_distribution_scripts(data: &[u8]) -> Vec<ExtractedPayload> {
+    unpack::pkg_distribution::extract(data)
+        .into_iter()
+        .map(|block| ExtractedPayload {
+            preview: generate_preview(&block.data),
+            data: block.data,
+            encoding_chain: vec!["pkg-distribution-script".to_string()],
+            detected_type: FileType::JavaScript,
+            original_offset: block.offset,
+        })
+        .collect()
+}
+
+/// Maximum trailing binary overlay size inspected for XOR/ADD payload recovery.
+const MAX_OVERLAY_DECODE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Inspect a PE/ELF/Mach-O binary's trailing overlay (reported by `filefacts`)
+/// for a repeating-XOR or single-byte ADD/SUB concealed executable, archive, or
+/// script. Runs in 0 ns when no overlay is present.
+#[must_use]
+pub(crate) fn binary_overlay_encoded_payload(
+    parsed: &filefacts::ParsedFile<'_>,
+    data: &[u8],
+) -> Option<ExtractedPayload> {
+    let metrics = parsed.metrics();
+    let (start, size) = if let (Some(off), Some(sz)) = (
+        metrics.get("pe.overlay_offset"),
+        metrics.get("pe.overlay_size"),
+    ) {
+        (off as usize, sz as usize)
+    } else {
+        let sz = metrics.get("binary.overlay_size")? as usize;
+        (data.len().checked_sub(sz)?, sz)
+    };
+    if !(64..=MAX_OVERLAY_DECODE_BYTES).contains(&size) {
+        return None;
+    }
+    let overlay = data.get(start..start.checked_add(size)?)?;
+    let payload = filefacts::detect_encoded_payload(overlay)?;
+    let decoded = payload.decode(overlay);
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(ExtractedPayload {
+        preview: generate_preview(&decoded),
+        data: decoded,
+        encoding_chain: vec![
+            "overlay".to_string(),
+            payload.transform().label().to_string(),
+        ],
+        detected_type: payload.file_type(),
+        original_offset: start.saturating_add(payload.offset()),
     })
 }
 

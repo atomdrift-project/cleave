@@ -667,6 +667,8 @@ pub(crate) fn parse_file_types(types: &[String], warnings: &mut Vec<String>) -> 
                 "tex" => vec![RuleFileType::Tex],
                 "yara" | "yar" => vec![RuleFileType::Yara],
                 "postscript" | "ps" | "eps" => vec![RuleFileType::PostScript],
+                "ics" | "vcs" | "vcal" | "ical" => vec![RuleFileType::Ics],
+                "vcf" | "vcard" => vec![RuleFileType::Vcf],
                 "dos_com" | "dos-com" | "doscom" => vec![RuleFileType::DosCom],
                 // Headerless x86 / x86-64 code. Standalone, not in `binaries`:
                 // those rules assume a parsed container (imports, sections,
@@ -983,6 +985,8 @@ pub(crate) fn resolve_platform_filetype_conflicts(
                 | RuleFileType::Cmake
                 | RuleFileType::Dockerfile
                 | RuleFileType::PostScript
+                | RuleFileType::Ics
+                | RuleFileType::Vcf
                 | RuleFileType::Tex
                 | RuleFileType::Ooxml
                 | RuleFileType::OleDoc
@@ -1064,6 +1068,8 @@ pub(crate) fn resolve_platform_filetype_conflicts(
                 | RuleFileType::Cmake
                 | RuleFileType::Dockerfile
                 | RuleFileType::PostScript
+                | RuleFileType::Ics
+                | RuleFileType::Vcf
                 | RuleFileType::Tex
                 | RuleFileType::Ooxml
                 | RuleFileType::OleDoc

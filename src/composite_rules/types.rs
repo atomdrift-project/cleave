@@ -523,6 +523,10 @@ pub(crate) enum FileType {
     Yara,
     /// PostScript or EPS
     PostScript,
+    /// iCalendar / vCalendar document (.ics, .vcs)
+    Ics,
+    /// vCard contact card (.vcf, .vcard)
+    Vcf,
     /// DOS COM executable
     #[serde(rename = "dos_com")]
     DosCom,
@@ -705,8 +709,10 @@ pub(crate) enum FileType {
     Xz,
     /// LZMA-alone compressed single file (.lzma)
     Lzma,
-    /// Raw (headerless) deflate stream holding a program
+    /// Raw (headerless) deflate stream holding a program or script
     Deflate,
+    /// Zlib-wrapped (RFC 1950) deflate stream holding a program or script
+    Zlib,
     /// GGUF model file; rules see its header, not its weights
     Gguf,
     /// npm package (.tgz)
@@ -968,6 +974,8 @@ impl From<filefacts::FileType> for FileType {
             Ff::Tex => Self::Tex,
             Ff::Yara => Self::Yara,
             Ff::PostScript => Self::PostScript,
+            Ff::Ics => Self::Ics,
+            Ff::Vcf => Self::Vcf,
             Ff::DosCom => Self::DosCom,
             Ff::Shellcode => Self::Shellcode,
             Ff::Mirc => Self::Mirc,
@@ -994,6 +1002,7 @@ impl From<filefacts::FileType> for FileType {
             Ff::Xz => Self::Xz,
             Ff::Lzma => Self::Lzma,
             Ff::Deflate => Self::Deflate,
+            Ff::Zlib => Self::Zlib,
             Ff::Zst => Self::Zst,
             Ff::SevenZ => Self::SevenZ,
             Ff::Rar => Self::Rar,
@@ -1324,6 +1333,8 @@ impl FileType {
             Self::Tex => "tex",
             Self::Yara => "yara",
             Self::PostScript => "postscript",
+            Self::Ics => "ics",
+            Self::Vcf => "vcf",
             Self::DosCom => "dos_com",
             Self::Shellcode => "shellcode",
             Self::Mirc => "mirc",
@@ -1400,6 +1411,7 @@ impl FileType {
             Self::Xz => "xz",
             Self::Lzma => "lzma",
             Self::Deflate => "deflate",
+            Self::Zlib => "zlib",
             Self::Gguf => "gguf",
             Self::Npm => "npm",
             Self::Nupkg => "nupkg",
@@ -1491,6 +1503,8 @@ impl FileType {
             "tex" => FileType::Tex,
             "yara" | "yar" => FileType::Yara,
             "postscript" | "ps" | "eps" => FileType::PostScript,
+            "ics" | "vcs" | "vcal" | "ical" => FileType::Ics,
+            "vcf" | "vcard" => FileType::Vcf,
             "dos_com" | "dos-com" | "doscom" => FileType::DosCom,
             "shellcode" => FileType::Shellcode,
             "mirc" | "mrc" => FileType::Mirc,

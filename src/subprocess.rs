@@ -428,11 +428,16 @@ mod tests {
 
     #[test]
     fn an_extractor_that_keeps_writing_is_not_stalled() {
-        let script = "for i in 1 2 3 4 5 6; do echo $i >> a; : > f$i; sleep 0.3; done";
-        let (output, _) = extract(script, Duration::from_millis(1000), None);
+        // Total runtime (~3.0s) exceeds the 2.0s stall window, so this still
+        // fails if writing stops resetting the stall timer, while each 0.25s
+        // step leaves an 8x margin against VM scheduling jitter under parallel
+        // test load (e.g. FreeBSD CI runners).
+        let script =
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $i >> a; : > f$i; sleep 0.25; done";
+        let (output, elapsed) = extract(script, Duration::from_millis(2000), None);
         assert!(
             output.is_some_and(|o| o.status.success()),
-            "a progressing extractor ran to completion"
+            "a progressing extractor ran to completion (elapsed {elapsed:?})"
         );
     }
 

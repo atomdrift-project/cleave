@@ -2,6 +2,42 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.3.0 (2026-12-08)
+
+### Features
+
+- Breaking: quoted code and decoded payloads are separate `##` entries with hex offsets, not parent findings.
+- Breaking: embedded-language and quoted-source markers are gone; rules naming them must use `parent.type` instead.
+- Rules can now read a file's encoding, archive membership and `file.sha256`.
+- Add `--leaves-dir` to save every decoded or carved payload, named by its SHA-256.
+- Decode whole files, overlays and embedded PEs hidden by base64, hex, XOR or byte arithmetic.
+- Deobfuscate js-confuser output, padded-hex XOR loops and base64 string tables XORed with a keystream.
+- Unpack Makeself installers, AppImages, static libraries and zlib streams instead of leaving their contents unread.
+- Try passwords on encrypted RAR, and read password files shipped beside nested archives.
+- Text rules now see PDF page text and Office body text, compressed or not.
+- Scan iCalendar and vCard files with folded lines joined, and scripts inside macOS pkg `Distribution` files.
+
+### Fixes
+
+- Cached reports no longer carry filename findings to the same bytes under another name.
+- Encrypted ZIPs are recognized even when the first encrypted member comes after the tenth entry.
+- Non-ASCII text resembling base64 could panic the analyzer; it no longer does.
+- Stalled installer extractors are killed after a minute, and the report says contents are missing.
+- Vendored dependencies no longer crowd an archive's own code out of the member sample.
+- Damaged or truncated ZIPs yield what can be read instead of losing members or the archive.
+- Stop deadlocking when loading rules requires updating them first.
+- An archive member's finding no longer satisfies `for:` as though the archive itself matched.
+- Legacy-codepage scripts behind a false UTF-16 byte order mark are no longer decoded into garbage.
+- `test-rules` now takes its verdict from a real scan, not a separate trace.
+
+### Optimizations
+
+- Prefilter literal and hex rules in one pass, skipping those whose bytes are absent.
+- Skip text rules with absent needles, even those carrying `unless:` or location constraints.
+- Automatic rule installs no longer compile every YARA set up front.
+- Analyze decoded payloads in memory instead of writing temporary files.
+- `validate` analyzes fixtures in memory and puts every thread to work.
+
 ## 3.3.0-rc.1 (2026-11-30)
 
 ### Security

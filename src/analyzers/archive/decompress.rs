@@ -227,6 +227,7 @@ pub(super) fn dispatch_decompressed_file(
         | FileType::Lzma
         | FileType::Zst
         | FileType::Deflate
+        | FileType::Zlib
             if decompression_depth >= MAX_RECURSIVE_DECOMPRESSION_LAYERS =>
         {
             persist_decoded_leaf(tmp, dest_dir, stem)
@@ -265,6 +266,14 @@ pub(super) fn dispatch_decompressed_file(
         ),
         FileType::Deflate => decompress_to_file_at_depth(
             flate2::read::DeflateDecoder::new(reopen_decoded(&tmp, stem)?),
+            logical_path,
+            dest_dir,
+            decoded_len,
+            guard,
+            decompression_depth + 1,
+        ),
+        FileType::Zlib => decompress_to_file_at_depth(
+            flate2::read::ZlibDecoder::new(reopen_decoded(&tmp, stem)?),
             logical_path,
             dest_dir,
             decoded_len,

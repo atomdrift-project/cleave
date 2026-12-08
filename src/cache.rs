@@ -1267,6 +1267,17 @@ pub(crate) fn mapper_cache_path_for(traits_dir: &Path) -> Result<PathBuf> {
 thread_local! {
     /// Whether this thread holds a [`MapperBuildLock`].
     static HOLDS_BUILD_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread belongs to a dedicated private rule-loader rayon
+    /// pool (`shared_resources::spawn_loader`), which is never shared with
+    /// analysis workers and therefore cannot starve them by waiting on the
+    /// cross-process build lock.
+    static PRIVATE_LOADER_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark the current thread as a worker of a dedicated private rule-loader pool
+/// so [`mapper_build_lock`] still serializes cold builds across processes.
+pub(crate) fn mark_private_loader_thread() {
+    PRIVATE_LOADER_POOL.set(true);
 }
 
 /// The lock on cold builds of a traits tree's mapper, held until dropped.
@@ -1291,16 +1302,19 @@ impl Drop for MapperBuildLock {
 ///
 /// Lock files are a fixed set of slots, so temporary traits directories cannot
 /// leave one each behind; two trees that share a slot only wait on each other.
-/// A rayon worker never waits: the holder's build may need that worker's pool,
-/// and a worker blocked here could be the one it needs. Nor does a thread that
-/// holds the lock already: a load whose rules must first be updated compiles
-/// them with a load of its own, and that one, opening the lock file again,
-/// waited for the first forever, with every other load of the process behind
-/// it. `None` means build unlocked (no cache directory, a filesystem without
-/// locks, a worker, or a build inside the holder's).
+/// A worker on a shared rayon pool never waits: the holder's build may need
+/// that worker's pool, and a worker blocked here could be the one it needs.
+/// Workers of a dedicated private rule-loader pool (`PRIVATE_LOADER_POOL`) do
+/// wait, since nothing else shares their pool. Nor does a thread that holds
+/// the lock already: a load whose rules must first be updated compiles them
+/// with a load of its own, and that one, opening the lock file again, waited
+/// for the first forever, with every other load of the process behind it.
+/// `None` means build unlocked (no cache directory, a filesystem without locks,
+/// a shared-pool worker, or a build inside the holder's).
 pub(crate) fn mapper_build_lock(traits_dir: &Path) -> Option<MapperBuildLock> {
     const SLOTS: u64 = 64;
-    if rayon::current_thread_index().is_some() || HOLDS_BUILD_LOCK.get() {
+    let on_shared_rayon = rayon::current_thread_index().is_some() && !PRIVATE_LOADER_POOL.get();
+    if on_shared_rayon || HOLDS_BUILD_LOCK.get() {
         return None;
     }
     let slot = digest_bytes(traits_dir_tag(traits_dir).as_bytes()) % SLOTS;

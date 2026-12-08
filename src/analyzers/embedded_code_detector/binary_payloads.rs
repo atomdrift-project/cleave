@@ -110,14 +110,23 @@ pub(super) fn detect_base64_binary(
         }
     };
 
-    let Some(inner_type) = filefacts::payload_magic(&decoded) else {
+    let inner_type = filefacts::payload_magic(&decoded).or_else(|| {
+        match filefacts::FileId::from_bytes(&decoded).file_type() {
+            filefacts::FileType::Zlib => Some("zlib"),
+            filefacts::FileType::Deflate => Some("deflate"),
+            _ => None,
+        }
+    });
+    let Some(inner_type) = inner_type else {
         return Vec::new();
     };
     if matches!(inner_type, "elf" | "pe") && decoded.len() < MIN_BASE64_EXECUTABLE_SIZE {
         return Vec::new();
     }
-    if matches!(inner_type, "gz" | "zip" | "xz" | "lzma" | "bz2")
-        && decoded.len() < MIN_BASE64_COMPRESSED_SIZE
+    if matches!(
+        inner_type,
+        "gz" | "zip" | "xz" | "lzma" | "bz2" | "zlib" | "deflate"
+    ) && decoded.len() < MIN_BASE64_COMPRESSED_SIZE
     {
         return Vec::new();
     }
@@ -235,6 +244,8 @@ pub(super) fn inner_type_to_file_type(
     // recursion at all for unusual file headers.
     match inner_type {
         "gz" => Some(crate::analyzers::FileType::Gz),
+        "zlib" => Some(crate::analyzers::FileType::Zlib),
+        "deflate" => Some(crate::analyzers::FileType::Deflate),
         "zip" => Some(crate::analyzers::FileType::Zip),
         "xz" => Some(crate::analyzers::FileType::Xz),
         "lzma" => Some(crate::analyzers::FileType::Lzma),

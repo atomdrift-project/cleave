@@ -1584,6 +1584,13 @@ impl ArchiveAnalyzer {
                 data.len() as u64,
                 guard,
             ),
+            FileType::Zlib => decompress_to_file(
+                flate2::read::ZlibDecoder::new(Cursor::new(data)),
+                archive_path,
+                dest_dir,
+                data.len() as u64,
+                guard,
+            ),
             FileType::Zst => decompress_to_file(
                 zstd::stream::read::Decoder::new(Cursor::new(data))
                     .context("Failed to create zstd decoder")?,

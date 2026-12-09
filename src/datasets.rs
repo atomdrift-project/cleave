@@ -17,6 +17,10 @@ use std::sync::OnceLock;
 const SOURCES: &[(&str, &str)] = &[
     ("abused-tlds", include_str!("datasets/abused-tlds.yaml")),
     (
+        "request-collector-hosts",
+        include_str!("datasets/request-collector-hosts.yaml"),
+    ),
+    (
         "top-npm-packages",
         include_str!("datasets/top-npm-packages.yaml"),
     ),

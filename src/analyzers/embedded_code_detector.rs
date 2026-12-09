@@ -23,50 +23,177 @@ mod binary_payloads;
 #[allow(clippy::wildcard_imports)]
 use binary_payloads::*;
 
+const MAX_INTERP_SNIPPETS: usize = 8;
+
+fn interpreter_file_type(interp: &str, invocation: &str) -> Option<FileType> {
+    match interp {
+        "python" | "python3" => Some(FileType::Python),
+        "node" | "nodejs" | "deno" | "bun" => Some(FileType::JavaScript),
+        "ruby" => Some(FileType::Ruby),
+        "perl" => Some(FileType::Perl),
+        "php" => Some(FileType::Php),
+        "osascript" => {
+            if invocation.to_ascii_lowercase().contains("javascript") {
+                Some(FileType::JavaScript)
+            } else {
+                Some(FileType::AppleScript)
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Matches an interpreter inline-code invocation, capturing the interpreter
 /// name and the opening quote: `python3 -c "..."`, `node -e '...'`,
-/// `ruby -e "..."`, `php -r '...'`. Returns `None` only if the compiled
+/// `ruby -e "..."`, `php -r '...'`, `osascript -e '...'`,
+/// `osascript -l JavaScript -e '...'`. Returns `None` only if the compiled
 /// pattern ever fails — the same fallible-init pattern as the other regex
 /// statics in this crate, so library code never `expect()`s.
 fn inline_interp_re() -> Option<&'static Regex> {
     static_regex!(
-        r#"(?:^|[\s;&|(])(python3|python|nodejs|node|deno|bun|ruby|perl|php)(?i:\.exe)?\s+(?:-c|-e|-r|--eval)\s+("|')"#
+        r#"(?:^|[\s;&|(])(?:/[A-Za-z0-9_./-]+/)?(python3|python|nodejs|node|deno|bun|ruby|perl|php|osascript)(?i:\.exe)?(?:\s+-l\s+(?:JavaScript|AppleScript|javascript|applescript))*\s+(?:-c|-e|-r|--eval)\s+("|')"#
     )
 }
 
-/// Extract the inner source of an interpreter inline-code invocation
-/// (`python3 -c "<code>"`, `node -e '<code>'`). Returns the language, where
-/// the code body starts in `s`, and the body, so the embedded-code detector
-/// can name and place it where it lies and analyze it as a real source
-/// file — with a clean AST — instead of leaving it as an opaque shell-string
-/// argument that pollutes the parse with the `interp -c` prefix.
-fn extract_inline_interpreter_code(s: &str) -> Option<(FileType, usize, &str)> {
-    let caps = inline_interp_re()?.captures(s)?;
+/// Matches a shell heredoc feeding source code into an interpreter on stdin:
+/// `python3 - <<'PY'`, `node - <<'JS'`, `ruby <<-EOF`, `perl <<'PL'`,
+/// `osascript <<'EOF'`, `osascript -l JavaScript <<'EOF'`.
+fn heredoc_interp_re() -> Option<&'static Regex> {
+    static_regex!(
+        r#"(?:^|[\s;&|(])(?:/[A-Za-z0-9_./-]+/)?(python3|python|nodejs|node|deno|bun|ruby|perl|php|osascript)(?i:\.exe)?(?:\s+(?:-l\s+(?:JavaScript|AppleScript|javascript|applescript)|-[A-Za-z0-9_=-]+|-))*\s*<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]{0,63})'|"([A-Za-z_][A-Za-z0-9_-]{0,63})"|\\?([A-Za-z_][A-Za-z0-9_-]{0,63}))"#
+    )
+}
+
+fn line_slice_at(s: &str, pos: usize) -> (&str, usize) {
+    match s[pos..].find('\n') {
+        Some(rel) => (&s[pos..pos + rel], pos + rel + 1),
+        None => (&s[pos..], s.len()),
+    }
+}
+
+fn has_inline_eval_flag(segment: &str) -> bool {
+    segment
+        .split_ascii_whitespace()
+        .any(|tok| matches!(tok, "-c" | "-e" | "-r" | "--eval"))
+}
+
+fn extract_inline_on_line(line: &str) -> Option<(FileType, usize, &str)> {
+    let caps = inline_interp_re()?.captures(line)?;
+    let full = caps.get(0)?.as_str();
     let interp = caps.get(1)?.as_str();
     let quote_m = caps.get(2)?;
     let quote = quote_m.as_str().as_bytes()[0];
     let open = quote_m.end();
-    // The code runs to the matching closing quote on the same line; for these
-    // one-liners that is the last occurrence of the same quote char before any
-    // newline (so a multi-line host script doesn't over-capture).
-    let line_end = s[open..].find('\n').map_or(s.len(), |i| open + i);
-    let close = s[open..line_end].rfind(quote as char).map(|i| open + i)?;
+    let close = line[open..].rfind(quote as char).map(|i| open + i)?;
     if close <= open {
         return None;
     }
-    let code = &s[open..close];
+    let code = &line[open..close];
     if code.len() < 8 {
         return None;
     }
-    let file_type = match interp {
-        "python" | "python3" => FileType::Python,
-        "node" | "nodejs" | "deno" | "bun" => FileType::JavaScript,
-        "ruby" => FileType::Ruby,
-        "perl" => FileType::Perl,
-        "php" => FileType::Php,
-        _ => return None,
-    };
-    Some((file_type, open, code))
+    Some((interpreter_file_type(interp, full)?, open, code))
+}
+
+/// Extract all interpreter-dispatched source snippets from a shell-like text:
+/// both single-line `-c`/`-e`/`-r`/`--eval` arguments and heredoc bodies
+/// (`python3 - <<'PY'`, `node - <<'JS'`, `ruby - <<'RB'`, etc.).
+/// Returns `(file_type, byte_offset_in_s, code_slice)` sorted in source order.
+pub(crate) fn extract_interpreter_snippets(s: &str) -> Vec<(FileType, usize, &str)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < s.len() && out.len() < MAX_INTERP_SNIPPETS {
+        let line_start = pos;
+        let (raw_line, next_pos) = line_slice_at(s, pos);
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            pos = next_pos;
+            continue;
+        }
+        if let Some(caps) = heredoc_interp_re().and_then(|re| re.captures(line))
+            && let Some(full) = caps.get(0)
+            && !line[..full.start()].contains('#')
+            && !has_inline_eval_flag(full.as_str())
+            && let Some(ft) = caps
+                .get(1)
+                .and_then(|m| interpreter_file_type(m.as_str(), full.as_str()))
+            && let Some(delim) = caps
+                .get(3)
+                .or_else(|| caps.get(4))
+                .or_else(|| caps.get(5))
+                .map(|m| m.as_str())
+        {
+            let strip_tabs = caps.get(2).is_some_and(|m| m.as_str() == "-");
+            let body_start = next_pos;
+            let mut scan = body_start;
+            let mut closed_at = None;
+            while scan < s.len() {
+                let scan_start = scan;
+                let (scan_raw, scan_next) = line_slice_at(s, scan);
+                let scan_line = scan_raw.strip_suffix('\r').unwrap_or(scan_raw);
+                let candidate = if strip_tabs {
+                    scan_line.trim_start_matches('\t')
+                } else {
+                    scan_line
+                };
+                if candidate == delim {
+                    closed_at = Some((scan_start, scan_next));
+                    break;
+                }
+                scan = scan_next;
+            }
+            if let Some((body_end, after_delim)) = closed_at {
+                let code = &s[body_start..body_end];
+                if code.trim().len() >= 8 {
+                    out.push((ft, body_start, code));
+                }
+                pos = after_delim;
+                continue;
+            }
+        }
+        if let Some((ft, open, code)) = extract_inline_on_line(line) {
+            out.push((ft, line_start + open, code));
+        }
+        pos = next_pos;
+    }
+    out
+}
+
+/// Extract the first interpreter inline-code or heredoc invocation from `s`.
+/// Returns the language, where the code body starts in `s`, and the body, so
+/// the embedded-code detector can name and place it where it lies and analyze
+/// it as a real source file — with a clean AST — instead of leaving it as an
+/// opaque shell-string argument.
+fn extract_inline_interpreter_code(s: &str) -> Option<(FileType, usize, &str)> {
+    extract_interpreter_snippets(s).into_iter().next()
+}
+
+/// Analyze a single interpreter-extracted snippet as a typed anonymous leaf.
+pub(crate) fn analyze_interpreter_snippet(
+    parent_path: &str,
+    file_type: FileType,
+    offset: u64,
+    code: &str,
+    engine: &crate::Engine,
+    depth: u32,
+    host_file_type: Option<&FileType>,
+    cancelled: Option<&AtomicBool>,
+) -> Option<FileAnalysis> {
+    let virtual_path = leaf_path(parent_path, file_type.label(), offset);
+    let analyzer = UnifiedSourceAnalyzer::for_file_type(&file_type)?
+        .with_engine(engine.clone())
+        .without_embedded_detection()
+        .with_parent(host_file_type.copied().unwrap_or(FileType::Unknown), None);
+    if let Some(flag) = cancelled {
+        // UnifiedSourceAnalyzer takes Arc<AtomicBool>; callers with an Arc pass it via declared_sources.
+        if flag.load(Ordering::Acquire) {
+            return None;
+        }
+    }
+    let report = analyzer.analyze_source_as_configured(Path::new(&virtual_path), code);
+    let (leaf, _) = report.into_leaf(engine, virtual_path, depth, code.as_bytes());
+    Some(leaf)
 }
 
 /// Maximum nesting depth for decoded strings (prevent infinite recursion)
@@ -1325,6 +1452,43 @@ pub(crate) fn process_all_strings_with_host(
             total_analyzed += 1;
             layers.extend(bin_entries);
             continue;
+        }
+
+        if matches!(cand, EmbedCand::HostPlain(_))
+            && matches!(
+                host_file_type,
+                Some(FileType::Shell | FileType::Batch | FileType::PowerShell)
+            )
+        {
+            let snippets = extract_interpreter_snippets(value);
+            if !snippets.is_empty() {
+                for (lang, start, code) in snippets {
+                    if total_analyzed >= MAX_STRINGS_TO_ANALYZE || total_bytes >= MAX_TOTAL_DECODED
+                    {
+                        break;
+                    }
+                    if let Some(leaf) = analyze_interpreter_snippet(
+                        parent_path,
+                        lang,
+                        offset.saturating_add(start as u64),
+                        code,
+                        engine,
+                        (current_depth + 1) as u32,
+                        host_file_type,
+                        cancelled,
+                    ) {
+                        if leaf_at_path.contains_key(&leaf.path) {
+                            continue;
+                        }
+                        leaf_at_path.insert(leaf.path.clone(), (layers.len(), code.len()));
+                        detected_count += 1;
+                        total_bytes += code.len();
+                        total_analyzed += 1;
+                        layers.push(leaf);
+                    }
+                }
+                continue;
+            }
         }
 
         match analyze_embedded_haystack(

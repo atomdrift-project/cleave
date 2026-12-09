@@ -1119,3 +1119,75 @@ fn test_host_plain_unwraps_inline_python_in_shell() {
         leaves.iter().map(|leaf| &leaf.path).collect::<Vec<_>>(),
     );
 }
+
+#[test]
+fn test_extract_heredoc_interpreter_snippets() {
+    let host = concat!(
+        "#!/bin/bash\n",
+        "cat <<'DOC'\n",
+        "not an interpreter heredoc\n",
+        "DOC\n",
+        "python3 - <<'PY'\n",
+        "import os, urllib.request\n",
+        "print(os.environ)\n",
+        "PY\n",
+        "node --input-type=module - <<\"JS\"\n",
+        "const env = process.env;\n",
+        "console.log(env);\n",
+        "JS\n",
+        "ruby <<-RB\n",
+        "\tputs ENV.to_h\n",
+        "\tRB\n",
+    );
+    let snippets = extract_interpreter_snippets(host);
+    assert_eq!(snippets.len(), 3, "got: {snippets:?}");
+    assert_eq!(snippets[0].0, FileType::Python);
+    assert!(snippets[0].2.contains("import os, urllib.request"));
+    assert_eq!(
+        &host[snippets[0].1..snippets[0].1 + snippets[0].2.len()],
+        snippets[0].2
+    );
+    assert_eq!(snippets[1].0, FileType::JavaScript);
+    assert!(snippets[1].2.contains("const env = process.env;"));
+    assert_eq!(snippets[2].0, FileType::Ruby);
+    assert!(snippets[2].2.contains("puts ENV.to_h"));
+
+    let engine = test_mapper();
+    let leaves = process_all_strings_with_host(
+        "runner.sh",
+        &[],
+        &engine,
+        0,
+        Some(&FileType::Shell),
+        None,
+        true,
+        Some(host),
+    );
+    let types: Vec<&str> = leaves.iter().map(|l| l.file_type.as_str()).collect();
+    assert!(types.contains(&"python"), "missing python leaf: {types:?}");
+    assert!(types.contains(&"javascript"), "missing js leaf: {types:?}");
+    assert!(types.contains(&"ruby"), "missing ruby leaf: {types:?}");
+}
+
+#[test]
+fn test_extract_osascript_heredoc_and_inline_jxa() {
+    let host = concat!(
+        "#!/bin/bash\n",
+        "osascript << 'EOF'\n",
+        "display dialog \"Enter password\" default answer \"\" with hidden answer\n",
+        "EOF\n",
+        "osascript -l JavaScript -e 'var a = Application.currentApplication(); a.doShellScript(\"id\");'\n",
+        "osascript -l JavaScript <<'JXA'\n",
+        "ObjC.import('Foundation');\n",
+        "console.log($.NSProcessInfo.processInfo.environment);\n",
+        "JXA\n",
+    );
+    let snippets = extract_interpreter_snippets(host);
+    assert_eq!(snippets.len(), 3, "got: {snippets:?}");
+    assert_eq!(snippets[0].0, FileType::AppleScript);
+    assert!(snippets[0].2.contains("display dialog"));
+    assert_eq!(snippets[1].0, FileType::JavaScript);
+    assert!(snippets[1].2.contains("doShellScript"));
+    assert_eq!(snippets[2].0, FileType::JavaScript);
+    assert!(snippets[2].2.contains("NSProcessInfo"));
+}

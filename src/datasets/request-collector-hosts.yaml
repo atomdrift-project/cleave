@@ -1,0 +1,70 @@
+# Public request-collection, OOB/OAST callback, and ephemeral reverse-tunnel
+# domains. Used by `ci_secret_file_flow::is_request_collector` to confirm that
+# the parsed destination host of a bound CI secret-upload chain (not a URL
+# path, userinfo, or unrelated step mention) targets a public collector or
+# ephemeral tunnel.
+#
+# Deliberately excludes general-purpose multi-tenant hosting/SaaS platforms
+# (e.g., workers.dev, pages.dev, vercel.app, netlify.app, herokuapp.com,
+# github.io, amazonaws.com) that legitimate CI workflows routinely call.
+entries:
+  - beeceptor.com
+  - bore.pub
+  - burpcollaborator.net
+  - bxss.me
+  - canarytokens.com
+  - canarytokens.org
+  - ceye.io
+  - devtunnels.ms
+  - dnslog.cn
+  - hookbin.com
+  - httpdump.app
+  - interact.sh
+  - interactsh.com
+  - lhr.life
+  - loca.lt
+  - localhost.run
+  - localtunnel.me
+  - loclx.io
+  - loophole.site
+  - ngrok-free.app
+  - ngrok-free.dev
+  - ngrok.app
+  - ngrok.dev
+  - ngrok.io
+  - oast.fun
+  - oast.live
+  - oast.me
+  - oast.online
+  - oast.pro
+  - oast.site
+  - oastify.com
+  - pagekite.me
+  - pinggy-free.io
+  - pinggy-free.link
+  - pinggy.io
+  - pinggy.link
+  - pipedream.net
+  - postb.in
+  - ptsv2.com
+  - ptsv3.com
+  - putsreq.com
+  - requestbin.com
+  - requestbin.net
+  - requestcatcher.com
+  - requestrepo.com
+  - serveo.net
+  - serveousercontent.com
+  - share.zrok.io
+  - sharedwithexpose.com
+  - smee.io
+  - telebit.cloud
+  - telebit.io
+  - trycloudflare.com
+  - tunnelmole.net
+  - typedwebhook.tools
+  - webhook-test.com
+  - webhook.cool
+  - webhook.site
+  - webhookinbox.com
+  - xss.report

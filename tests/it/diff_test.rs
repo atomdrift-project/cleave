@@ -26,6 +26,33 @@ fn options() -> AnalysisOptions {
 
 #[test]
 fn diff_same_file_has_zero_roc() {
+    // ── benign self-diff hides ordinary unchanged files ──
+    let benign = tempfile::Builder::new()
+        .suffix(".json")
+        .tempfile()
+        .expect("create benign probe file");
+    std::fs::write(benign.path(), br#"{"name":"probe","version":"1.0.0"}"#)
+        .expect("write benign probe file");
+    let benign_report = diff_paths(
+        benign.path(),
+        benign.path(),
+        &options(),
+        ScopeMask::all(),
+        DEFAULT_LIMIT_CHANGES,
+    )
+    .expect("benign self-diff should succeed");
+
+    let benign_diff = benign_report.diff.expect("diff should be present");
+    assert_eq!(benign_diff.summary.files_added, 0);
+    assert_eq!(benign_diff.summary.files_removed, 0);
+    assert_eq!(benign_diff.summary.files_changed, 0);
+    assert_eq!(benign_diff.summary.files_unchanged, 1);
+    assert_eq!(benign_diff.summary.overall_roc, 0.0);
+    // Ordinary unchanged files carry no hostile formula and are filtered out
+    // of the visible files list.
+    assert!(benign_diff.files.is_empty());
+
+    // ── ELF fixture self-diff has zero ROC; hostile fixtures stay visible ──
     if !Path::new(ELF).exists() {
         crate::support::skip_missing(&format!("diff_same_file_has_zero_roc: {ELF}"));
         return;
@@ -45,9 +72,14 @@ fn diff_same_file_has_zero_roc() {
     assert_eq!(diff.summary.files_changed, 0);
     assert!(diff.summary.files_unchanged >= 1);
     assert_eq!(diff.summary.overall_roc, 0.0);
-    // Self-diff should produce no per-file detail (all are unchanged and
-    // therefore filtered out of the visible files list).
-    assert!(diff.files.is_empty());
+    // `test.elf` is a real LD_PRELOAD rootkit; `visible_diff_file` preserves
+    // unchanged files that carry a hostile behavioral formula, so any visible
+    // entry here must be unchanged with identical old/new formulas.
+    for entry in &diff.files {
+        assert_eq!(entry.status, FileStatus::Unchanged);
+        assert!(entry.old_formula.is_some());
+        assert_eq!(entry.old_formula, entry.new_formula);
+    }
 }
 
 /// Combined assertions for ELF-vs-Mach-O diff behavior.

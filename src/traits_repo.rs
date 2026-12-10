@@ -160,30 +160,45 @@ pub fn resolve_and_ensure() -> anyhow::Result<PathBuf> {
 /// with `--feed` fails instead.
 fn ensure_data_dir() -> anyhow::Result<PathBuf> {
     let data_dir = default_traits_dir();
-    if has_traits(&data_dir) {
+    // A pack holding only compiled rules for another build is as good as
+    // missing: reinstalling it asks the rules service again, so a feed the
+    // plan no longer opens falls back below instead of failing at load.
+    let stale =
+        crate::source_pack::is_packed_root(&data_dir) && !crate::rule_update::loadable(&data_dir);
+    if stale {
+        tracing::info!(
+            event = "feed.stale",
+            feed = crate::feed::current().slug(),
+            dir = %data_dir.display(),
+            "installed rules are compiled for another build; reinstalling"
+        );
+    } else if has_traits(&data_dir) {
         tracing::debug!("Using traits from data directory: {}", data_dir.display());
         return Ok(data_dir);
-    }
-    let legacy = legacy_dir(crate::feed::current());
-    // A checkout, or a link to one, where cleaves before packs installed: a
-    // developer's rules, used as they are.
-    if legacy.join(".git").exists() && has_traits(&legacy) {
-        tracing::debug!("Using traits from checkout at {}", legacy.display());
-        return Ok(legacy);
-    }
-    // Rules a cleave from before packs installed are repacked offline, once,
-    // leaving that tree to the older builds that still read it.
-    if crate::rule_update::installed(&legacy).is_some() {
-        match crate::rule_update::repack_legacy(&legacy, &data_dir) {
-            Ok(()) => return Ok(data_dir),
-            Err(error) => tracing::warn!(
-                from = %legacy.display(),
-                %error,
-                "could not repack the previously installed rules; downloading"
-            ),
+    } else {
+        let legacy = legacy_dir(crate::feed::current());
+        // A checkout, or a link to one, where cleaves before packs installed: a
+        // developer's rules, used as they are.
+        if legacy.join(".git").exists() && has_traits(&legacy) {
+            tracing::debug!("Using traits from checkout at {}", legacy.display());
+            return Ok(legacy);
+        }
+        // Rules a cleave from before packs installed are repacked offline, once,
+        // leaving that tree to the older builds that still read it.
+        if crate::rule_update::installed(&legacy).is_some() {
+            match crate::rule_update::repack_legacy(&legacy, &data_dir) {
+                Ok(()) => return Ok(data_dir),
+                Err(error) => tracing::warn!(
+                    from = %legacy.display(),
+                    %error,
+                    "could not repack the previously installed rules; downloading"
+                ),
+            }
         }
     }
-    match crate::rule_update::update_for_run(&data_dir, false, false) {
+    // A stale pack may hold the current revision, which only a forced
+    // install replaces.
+    match crate::rule_update::update_for_run(&data_dir, stale, false) {
         Ok(()) => Ok(data_dir),
         Err(e) if crate::feed::current().needs_token() && !crate::feed::explicit() => {
             match &e {

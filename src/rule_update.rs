@@ -987,7 +987,7 @@ fn holds(dir: &Path, commit: &str) -> bool {
 
 /// Whether this build can load the rules installed in `dir`: from their
 /// sources, or from compiled rules it may use.
-fn loadable(dir: &Path) -> bool {
+pub(crate) fn loadable(dir: &Path) -> bool {
     crate::source_pack::has_source(dir) || crate::compiled_rules::shipped(dir).is_some()
 }
 

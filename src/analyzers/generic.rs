@@ -336,6 +336,18 @@ impl GenericAnalyzer {
                         ),
                     );
                 }
+                if self.file_type == FileType::Lnk
+                    && let Some(ctx) = source_ctx
+                {
+                    report.files.extend(
+                        crate::analyzers::embedded_code_detector::analyze_shortcut_command_layers(
+                            &file_path.display().to_string(),
+                            ctx.parsed.values(),
+                            &self.engine,
+                            cancellation.map(AsRef::as_ref),
+                        ),
+                    );
+                }
                 tracing::debug!(
                     "GenericAnalyzer: Embedded code analysis completed in {:?}",
                     t_embedded.elapsed()

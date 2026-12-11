@@ -461,6 +461,82 @@ pub(crate) fn analyze_script_deobfuscation_layers(
     layers
 }
 
+/// Values a shortcut names its target in, most specific first.
+const SHORTCUT_TARGETS: &[&str] = &[
+    "lnk.environment_target",
+    "lnk.target_path",
+    "lnk.relative_path",
+];
+
+/// Analyze the script a shortcut runs through powershell.exe or cmd.exe as
+/// its own PowerShell or batch layer, then decode what that script decodes
+/// into layers beneath it.
+///
+/// The shell hands a shortcut's arguments to its target, so for an
+/// interpreter target they are a program. Only as a typed layer does that
+/// program meet its language's rules and the script deobfuscator; inside the
+/// binary shortcut it is one UTF-16 string.
+pub(crate) fn analyze_shortcut_command_layers(
+    parent_path: &str,
+    values: &filefacts::Values,
+    engine: &crate::Engine,
+    cancelled: Option<&AtomicBool>,
+) -> Vec<FileAnalysis> {
+    use unpack::shortcut_command::{Interpreter, extract};
+
+    let Some(arguments) = values
+        .get("lnk.arguments")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Vec::new();
+    };
+    let Some(script) = SHORTCUT_TARGETS
+        .iter()
+        .filter_map(|key| values.get(key).and_then(serde_json::Value::as_str))
+        .find_map(|target| extract(target, arguments))
+    else {
+        return Vec::new();
+    };
+    let file_type = match script.interpreter {
+        Interpreter::PowerShell => FileType::PowerShell,
+        Interpreter::Cmd => FileType::Batch,
+        _ => return Vec::new(),
+    };
+    let offset = values
+        .get("lnk.arguments_offset")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let encoding: Vec<String> = script.encoding.split('/').map(str::to_string).collect();
+    let emit_encoded_powershell = encoding.iter().any(|step| step == "base64-utf16le");
+    tracing::debug!(
+        interpreter = ?script.interpreter,
+        encoding = script.encoding,
+        len = script.text.len(),
+        "shortcut runs an inline script"
+    );
+    let Some(layer) = analyze_decoded_script_layer(
+        parent_path,
+        &script.text,
+        offset,
+        file_type,
+        &crate::analyzers::Lineage::new(FileType::Lnk, Some(encoding)),
+        engine,
+        0,
+        emit_encoded_powershell,
+    ) else {
+        return Vec::new();
+    };
+    let nested = analyze_script_deobfuscation_layers(
+        &layer.path,
+        file_type,
+        &script.text,
+        engine,
+        1,
+        cancelled,
+    );
+    std::iter::once(layer).chain(nested).collect()
+}
+
 /// Replay cmd's `set`/`%var%` expansion over a batch script and analyze the
 /// result as its own batch layer.
 ///

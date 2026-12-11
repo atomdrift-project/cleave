@@ -182,8 +182,12 @@ fn mislabelled_bom_payload(data: &[u8]) -> Option<&[u8]> {
 /// between them.
 fn bomless_utf16_encoding(data: &[u8]) -> Option<&'static Encoding> {
     // An sfnt font can have a large, mostly ASCII UTF-16BE name table near
-    // its start. Its leading version is binary, not text to transcode.
-    if data.starts_with(&[0x00, 0x01, 0x00, 0x00]) {
+    // its start, and a Unicode shortcut's StringData (a long or padded
+    // command line) can fill most of its first sample. Both lead with a
+    // binary header, not text to transcode.
+    const SFNT: &[u8] = &[0x00, 0x01, 0x00, 0x00];
+    const SHELL_LINK: &[u8] = &[0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00];
+    if data.starts_with(SFNT) || data.starts_with(SHELL_LINK) {
         return None;
     }
     // Two bytes per character, and short runs are too easy to hit by accident.
@@ -773,6 +777,20 @@ mod bomless_utf16_tests {
         font.extend(utf16be(&"Font name ".repeat(300)));
         let out = normalize_text_encoding(&font);
         assert_eq!(&*out, font.as_slice());
+    }
+
+    /// A Unicode shortcut is mostly UTF-16 once its command line is long;
+    /// transcoding it would erase the header and every LNK fact.
+    #[test]
+    fn leaves_unicode_shortcut_with_long_arguments_alone() {
+        let mut lnk = vec![0x4C, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+        lnk.resize(76, 0);
+        let args = format!("-w hidden -c \"{}\"", "Write-Output 'padding' ;".repeat(80));
+        lnk.extend(u16::try_from(args.len()).unwrap().to_le_bytes());
+        lnk.extend(utf16le(&args));
+        lnk.extend([0u8; 4]);
+        let out = normalize_text_encoding(&lnk);
+        assert_eq!(&*out, lnk.as_slice());
     }
 
     #[test]

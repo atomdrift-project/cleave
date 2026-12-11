@@ -729,9 +729,21 @@ impl YaraEngine {
         // 2. Cache miss — compile just this bucket from source. The rule text is
         //    read + classified once, lazily, and shared across buckets.
         let sources = sources.get_or_init(|| {
-            Self::collect_all_sources(traits_dir, third_party_dir, *enable_third_party)
-                .0
-                .into()
+            // Reading the tree uses rayon, and the workers of the current pool
+            // may all be parked on this cell or a tier cell. Read on the
+            // compile pool, from a plain thread the caller joins.
+            let collect =
+                || Self::collect_all_sources(traits_dir, third_party_dir, *enable_third_party).0;
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| match warm::compile_pool() {
+                        Some(pool) => pool.install(collect),
+                        None => collect(),
+                    })
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            })
+            .into()
         });
         let bucket_sources = sources.by_tier.get(bucket)?.lock();
         if bucket_sources.is_empty() {

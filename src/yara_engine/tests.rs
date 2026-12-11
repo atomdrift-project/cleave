@@ -2549,6 +2549,51 @@ fn test_lazy_tier_compiles_then_loads_from_per_tier_cache() {
     );
 }
 
+/// The first cache miss reads the rule tree while holding a tier cell. Pool
+/// workers may all be parked on that cell, so the read must not need them.
+#[test]
+fn first_source_read_does_not_wait_on_the_analysis_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    // Enough files that the parallel read splits, which is what needs a worker.
+    for i in 0..32 {
+        let rule = format!("rule r{i} {{ condition: true }}");
+        std::fs::write(dir.path().join(format!("rule{i}.yar")), rule).unwrap();
+    }
+
+    let mut engine = YaraEngine::new_for_test();
+    engine.tiers = YaraEngine::tier_cells(["pe"]);
+    engine.source = TierSource::Lazy {
+        cache_dir: None,
+        bucket_tags: Default::default(),
+        traits_dir: dir.path().to_path_buf(),
+        third_party_dir: dir.path().join("third_party"),
+        enable_third_party: false,
+        sources: OnceLock::new(),
+    };
+
+    // Occupy every global pool worker until the lookup has returned.
+    let gate = std::sync::Arc::new(std::sync::RwLock::new(()));
+    let closed = gate.write().unwrap();
+    let (parked, all_parked) = std::sync::mpsc::channel();
+    let workers = std::sync::Arc::clone(&gate);
+    rayon::spawn_broadcast(move |_| {
+        let _ = parked.send(());
+        drop(workers.read());
+    });
+    for _ in 0..rayon::current_num_threads() {
+        all_parked.recv().unwrap();
+    }
+
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        engine.tier_rules("pe");
+        let _ = done.send(());
+    });
+    let result = finished.recv_timeout(std::time::Duration::from_secs(60));
+    drop(closed);
+    result.expect("reading rule sources waited for the busy analysis pool");
+}
+
 #[test]
 fn test_lazy_tier_does_not_cache_empty_rules() {
     let dir = tempfile::tempdir().unwrap();

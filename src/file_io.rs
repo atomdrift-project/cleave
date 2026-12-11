@@ -728,6 +728,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod bomless_utf16_tests {
     use super::*;
 
@@ -783,7 +784,9 @@ mod bomless_utf16_tests {
     /// transcoding it would erase the header and every LNK fact.
     #[test]
     fn leaves_unicode_shortcut_with_long_arguments_alone() {
-        let mut lnk = vec![0x4C, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+        let mut lnk = vec![
+            0x4C, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46,
+        ];
         lnk.resize(76, 0);
         let args = format!("-w hidden -c \"{}\"", "Write-Output 'padding' ;".repeat(80));
         lnk.extend(u16::try_from(args.len()).unwrap().to_le_bytes());

@@ -433,6 +433,25 @@ fn file_with_refs(id: u32, path: &str, refs: Vec<filefacts::Reference>) -> FileA
     f
 }
 
+#[test]
+fn npm_script_only_attributes_the_named_member() {
+    let mut script = local_ref("./setup.mjs");
+    script.source = "package.json:scripts.prebuild".to_owned();
+    let referrer = file_with_refs(0, "repo.zip!!one/package.json", vec![script]);
+    let mut unrelated = file_with_refs(1, "repo.zip!!two/setup.mjs", Vec::new());
+    unrelated.findings = vec![test_finding("objectives/evil::x", Criticality::Hostile)];
+    let mut files = vec![referrer, unrelated];
+    let id = "objectives/execution/trigger/package/lifecycle::npm-script-targets-hostile-file";
+    AnalysisReport::link_flagged_references(&mut files);
+    assert!(!files[0].findings.iter().any(|f| f.id == id));
+
+    let mut target = file_with_refs(2, "repo.zip!!one/setup.mjs", Vec::new());
+    target.findings = vec![test_finding("objectives/evil::x", Criticality::Hostile)];
+    files.push(target);
+    AnalysisReport::link_flagged_references(&mut files);
+    assert_eq!(files[0].composite_sources[id][0].file, 2);
+}
+
 fn named_identity(name: &str) -> filefacts::Identity {
     let mut identity = filefacts::Identity::default();
     identity.name = Some(filefacts::Claim::claimed(name, "test"));

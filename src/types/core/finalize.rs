@@ -507,7 +507,9 @@ impl AnalysisReport {
     /// - an **external** dependency raises one
     ///   `objectives/supply-chain/malicious-dependency` finding, one
     ///   criticality below the target (a hostile dep → a suspicious referrer);
-    /// - an **internal** sibling raises one neutral `metadata/relationship`
+    /// - an npm script that names a hostile member raises a notable trigger
+    ///   finding that cites the specific target file;
+    /// - another **internal** sibling raises one neutral `metadata/relationship`
     ///   fact — the bundle's hostility already lives on the bad member, so the
     ///   referrer is recorded, not re-scored.
     ///
@@ -549,11 +551,17 @@ impl AnalysisReport {
             let own_path = f.path.clone();
             // Snapshot the locators, dropping the immutable `filefacts` borrow
             // before mutating `findings`.
-            let refs: Vec<(filefacts::RefLocator, Option<u64>)> = match &f.filefacts {
+            let refs: Vec<(filefacts::RefLocator, bool, Option<u64>)> = match &f.filefacts {
                 Some(ff) => ff
                     .references
                     .iter()
-                    .map(|r| (r.locator.clone(), r.offset))
+                    .map(|r| {
+                        (
+                            r.locator.clone(),
+                            rg::npm_script_hook(&r.source).is_some(),
+                            r.offset,
+                        )
+                    })
                     .collect(),
                 None => continue,
             };
@@ -561,16 +569,20 @@ impl AnalysisReport {
             // Flagged targets, deduped, split by edge kind.
             let mut ext: Vec<(u32, Option<u64>, String, Criticality)> = Vec::new();
             let mut int: Vec<(u32, Option<u64>)> = Vec::new();
-            for (locator, offset) in &refs {
+            let mut script_targets = Vec::new();
+            for (locator, npm_script, offset) in &refs {
                 let (target, external, label) = match locator {
                     filefacts::RefLocator::Purl(p) => match rg::package_name_from_purl(p) {
                         Some(name) => (by_name.get(&name).copied(), true, name),
                         None => continue,
                     },
                     filefacts::RefLocator::Path(p) => {
-                        let target = rg::resolve_local_target(&own_path, p, |path| {
-                            by_path.get(path).copied()
-                        });
+                        let lookup = |path: &str| by_path.get(path).copied();
+                        let target = if *npm_script {
+                            rg::resolve_node_script_target(&own_path, p, lookup)
+                        } else {
+                            rg::resolve_local_target(&own_path, p, lookup)
+                        };
                         (target, false, String::new())
                     }
                     // URLs, and locator kinds newer than this build.
@@ -587,6 +599,17 @@ impl AnalysisReport {
                 if external {
                     if !ext.iter().any(|(id, ..)| *id == tid) {
                         ext.push((tid, *offset, label, tv));
+                    }
+                } else if *npm_script && tv == Criticality::Hostile {
+                    if !script_targets
+                        .iter()
+                        .any(|target: &CompositeSource| target.file == tid)
+                    {
+                        script_targets.push(CompositeSource {
+                            file: tid,
+                            line: None,
+                            offset: None,
+                        });
                     }
                 } else if !int.iter().any(|(id, _)| *id == tid) {
                     int.push((tid, *offset));
@@ -617,6 +640,16 @@ impl AnalysisReport {
                     crit,
                     format!("References a flagged dependency: {names}"),
                     sources,
+                );
+            }
+            if !script_targets.is_empty() {
+                Self::push_reference_finding(
+                    f,
+                    "objectives/execution/trigger/package/lifecycle::npm-script-targets-hostile-file",
+                    FindingKind::Indicator,
+                    Criticality::Notable,
+                    "npm script invokes a hostile file".to_owned(),
+                    script_targets,
                 );
             }
             // Internal: one neutral metadata fact naming the flagged sibling(s).

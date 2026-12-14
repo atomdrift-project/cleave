@@ -86,6 +86,19 @@ pub(crate) fn resolve_relative_path(referrer: &str, spec: &str) -> Option<String
     Some(format!("{prefix}{joined}"))
 }
 
+pub(crate) fn npm_script_hook(source: &str) -> Option<&str> {
+    source.strip_prefix("package.json:scripts.")
+}
+
+/// Resolve a literal Node command target. Require a concrete file in the
+/// report rather than inferring directory entries or alternate extensions.
+pub(crate) fn resolve_node_script_target<F>(referrer: &str, spec: &str, lookup: F) -> Option<u32>
+where
+    F: Fn(&str) -> Option<u32>,
+{
+    lookup(&resolve_relative_path(referrer, spec)?)
+}
+
 /// Resolve a `local` reference to the id of the file it names, applying
 /// Node-style resolution: an exact match first, then the implicit extensions
 /// (`./index` → `index.js`/`.cjs`/`.mjs`/`.json`) and the directory-index forms

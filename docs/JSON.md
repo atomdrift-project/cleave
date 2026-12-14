@@ -158,13 +158,15 @@ Byte-anchored file→target edges, for graph views:
 | JSON | Type | Meaning |
 | ---- | ---- | ------- |
 | `to` | string | Locator: a PURL/URL for an external target, or the raw specifier (e.g. `./util`) for an internal one. |
-| `kind` | string | `dependency`, `command`, `url_fetch`, `repository`, … |
+| `kind` | string | `dep`, `cmd`, `url`, `repository`, `local` or `undefined`. Earlier releases wrote `dependency`, `command` and `url_fetch`. |
+| `source` | string | Declaring `package.json:scripts.<name>` field for a literal Node script target. Omitted on other references. |
 | `off` | u64 | Byte offset of the reference — the citation anchor. Absent when filefacts could not place the reference. |
 | `file` | u32 | When the reference resolves to another file in this bundle, that file's `id` (the intra-bundle file→file edge). Absent for external targets. |
 
 Local references resolve to sibling members via
 `src/types/reference_graph.rs` (relative-path join bounded by the archive
-container, Node-style extension/index resolution). A package registry lookup is
+container, Node-style extension/index resolution). Literal Node script targets
+match the named file directly. A package registry lookup is
 grafted onto the artifact node as its own `registry` file whose provenance leg a
 package-scoped composite can then reference.
 

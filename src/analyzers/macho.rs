@@ -92,6 +92,7 @@ impl MachOAnalyzer {
             path,
             kind,
             marker_offset,
+            None,
             data,
             &self.engine,
             yara,

@@ -231,6 +231,46 @@ fn test_pe_upx_recovers_virtual_archive_member() {
 }
 
 #[test]
+fn pe_upx_child_keeps_context_from_unpacked_bytes() {
+    if !crate::upx::UPXDecompressor::is_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("traits.yaml");
+    std::fs::write(
+        &rules,
+        r#"
+traits:
+  - id: "test/upx::factory"
+    desc: "Unpacked factory export name"
+    crit: notable
+    for: [pe]
+    platforms: [windows]
+    if: {type: text, substr: DllGetActivationFactory}
+"#,
+    )
+    .unwrap();
+    let mapper = crate::capabilities::CapabilityMapper::from_yaml(&rules).unwrap();
+    let analyzer =
+        PEAnalyzer::new().with_engine(crate::Engine::from_rules(std::sync::Arc::new(mapper)));
+    let packed = include_bytes!("../../../testdata/upx/activation-factory-packed.pe");
+    let report = analyzer.analyze_structural(&dir.path().join("payload.exe"), packed, None);
+    let child = report
+        .files
+        .iter()
+        .find(|f| f.encoding.as_deref() == Some(&["upx".to_string()][..]))
+        .expect("unpacked PE child");
+    assert!(child.findings.iter().any(|f| f.id == "test/upx::factory"));
+    assert!(
+        child.context.iter().any(|w| w
+            .data
+            .windows(b"DllGetActivationFactory".len())
+            .any(|s| s == b"DllGetActivationFactory")),
+        "the child context must contain the unpacked bytes that matched"
+    );
+}
+
+#[test]
 fn test_pe_upx_detection_in_data() {
     // PE with UPX magic
     let mut upx_data = vec![0u8; 256];
@@ -350,3 +390,85 @@ fn test_pe_non_upx_data_no_upx_finding() {
 }
 
 // ──── Pure-function helpers ────────────────────────────────────
+#[test]
+fn overlay_archive_span_excludes_sfx_config_and_trailer() {
+    let data = b"stubCONFIGarchiveTRAILER";
+    let offset = serde_json::json!(14); // absolute offset includes a 4-byte prefix
+    let size = serde_json::json!(7);
+    assert_eq!(
+        super::overlay_archive_bytes(data, 4, data.len(), 4, Some(&offset), Some(&size)),
+        Some(&b"archive"[..])
+    );
+    assert_eq!(
+        super::overlay_archive_bytes(data, 4, 15, 4, Some(&offset), Some(&size)),
+        None
+    );
+    assert_eq!(
+        super::overlay_archive_bytes(data, 4, 10, 0, None, None),
+        Some(&b"CONFIG"[..])
+    );
+}
+
+#[test]
+fn sfx_config_archive_requires_configuration_and_7z_magic() {
+    let payload = b"7z\xbc\xaf\x27\x1cpayload";
+    for prefix in [
+        b";!@Install@!UTF-8!\n;!@InstallEnd@!\n".as_slice(),
+        b"\xef\xbb\xbf;!@Install@!UTF-8!\r\n;!@InstallEnd@!\r\n",
+    ] {
+        let mut overlay = prefix.to_vec();
+        overlay.extend_from_slice(payload);
+        assert_eq!(
+            super::sfx_config_archive(&overlay),
+            Some(payload.as_slice())
+        );
+    }
+    assert_eq!(super::sfx_config_archive(payload), None);
+    assert_eq!(
+        super::sfx_config_archive(b";!@Install@!UTF-8!\n7z\xbc\xaf\x27\x1c"),
+        None
+    );
+    assert_eq!(
+        super::sfx_config_archive(b";!@Install@!UTF-8!\n;!@InstallEnd@!\nnot an archive"),
+        None
+    );
+}
+
+#[test]
+fn pe_extracts_7z_after_bom_sfx_configuration() {
+    use std::fs;
+    use std::process::Command;
+
+    let Ok(mut host) = fs::read("tests/fixtures/test.exe") else {
+        eprintln!("skipping: PE fixture unavailable");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("payload.7z");
+    fs::write(tmp.path().join("member.txt"), b"benign member").unwrap();
+    let Ok(status) = Command::new("7z")
+        .current_dir(tmp.path())
+        .args(["a", "-t7z", "payload.7z", "member.txt"])
+        .output()
+    else {
+        eprintln!("skipping: 7z unavailable");
+        return;
+    };
+    assert!(status.status.success(), "failed to create test archive");
+    host.extend_from_slice(
+        b"\xef\xbb\xbf;!@Install@!UTF-8!\r\nProgress=\"no\"\r\n;!@InstallEnd@!\r\n",
+    );
+    host.extend_from_slice(&fs::read(archive).unwrap());
+    let path = tmp.path().join("sfx.exe");
+    fs::write(&path, host).unwrap();
+
+    let report = PEAnalyzer::new().analyze(&path).unwrap();
+    assert!(
+        report
+            .archive_contents
+            .iter()
+            .any(|entry| entry.path.ends_with("member.txt")),
+        "7z member missing after SFX configuration: {:?}",
+        report.archive_contents
+    );
+}

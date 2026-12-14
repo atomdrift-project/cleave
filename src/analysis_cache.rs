@@ -1034,9 +1034,11 @@ fn options_hash_with(
     // file that needed a missing tool now carries `AnalysisGap::ToolMissing`
     // and is not cached, so every cached report was made with the tools it
     // needed.
+    // v=34: UPX-unpacked children capture their own evidence windows.
+    // v=35: analyze archives after SFX configuration and at their exact span.
     let zip_passwords = Sha256::digest(options.zip_passwords.join("\0").as_bytes());
     let key = format!(
-        "v=33,cm={},3p={},yara={},yskip={},ybuiltin={},zpw={},upx={},plat={},hp={},sp={},ps={},fv={},af={},mm={},recovery={}",
+        "v=35,cm={},3p={},yara={},yskip={},ybuiltin={},zpw={},upx={},plat={},hp={},sp={},ps={},fv={},af={},mm={},recovery={}",
         settings.compact_members,
         settings.third_party_yara,
         settings.yara,

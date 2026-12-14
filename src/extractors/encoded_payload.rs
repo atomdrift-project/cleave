@@ -941,6 +941,14 @@ fn process_decoded_string(
     payloads: &mut Vec<ExtractedPayload>,
 ) {
     let decoded_bytes = decoded_str.value.as_bytes();
+    // Solid runs also arise inside structured binary data, such as a JPEG
+    // quantization table. They don't carry independently decodable content.
+    if decoded_str.method == stng::StringMethod::HexDecode
+        && let Some((first, rest)) = decoded_bytes.split_first()
+        && rest.iter().all(|byte| byte == first)
+    {
+        return;
+    }
 
     // Start encoding chain with stng's detection
     let encoding_chain = vec![method_to_encoding_name(decoded_str.method).to_string()];

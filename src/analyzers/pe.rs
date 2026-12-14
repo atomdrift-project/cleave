@@ -24,6 +24,47 @@ type Ctx<'a> = crate::analysis_context::AnalysisContext<'a>;
 
 mod recovered;
 
+/// Select the archive within an overlay, respecting filefacts' absolute span.
+fn overlay_archive_bytes<'a>(
+    data: &'a [u8],
+    overlay_start: usize,
+    overlay_end: usize,
+    prefix: usize,
+    offset: Option<&serde_json::Value>,
+    size: Option<&serde_json::Value>,
+) -> Option<&'a [u8]> {
+    let (start, end) = match (offset, size) {
+        (None, None) => (overlay_start, overlay_end),
+        (Some(offset), Some(size)) => {
+            let start = usize::try_from(offset.as_u64()?)
+                .ok()?
+                .checked_sub(prefix)?;
+            let end = start.checked_add(usize::try_from(size.as_u64()?).ok()?)?;
+            (start, end)
+        }
+        _ => return None,
+    };
+    if start < overlay_start || end > overlay_end || start >= end {
+        return None;
+    }
+    data.get(start..end)
+}
+
+/// Locate a 7z payload immediately following a 7-Zip SFX configuration.
+fn sfx_config_archive(overlay: &[u8]) -> Option<&[u8]> {
+    let config = overlay.strip_prefix(b"\xef\xbb\xbf").unwrap_or(overlay);
+    let config = config.strip_prefix(b";!@Install@!UTF-8!")?;
+    let marker = b";!@InstallEnd@!";
+    let end = config.windows(marker.len()).position(|w| w == marker)?;
+    let mut archive = config.get(end.checked_add(marker.len())?..)?;
+    while matches!(archive.first(), Some(b'\r' | b'\n')) {
+        archive = archive.get(1..)?;
+    }
+    archive
+        .starts_with(b"7z\xbc\xaf\x27\x1c")
+        .then_some(archive)
+}
+
 /// Analyzer for Windows PE binaries (executables, DLLs, drivers).
 ///
 /// All deep-binary signal — function CFG fields, sections recovered
@@ -342,6 +383,20 @@ impl PEAnalyzer {
                         None,
                     );
 
+                    // The unpacked image bypasses the top-level pipeline, so
+                    // capture its evidence while its own bytes are available.
+                    unpacked_report.dedupe_findings();
+                    let doomed = self
+                        .engine
+                        .rules()
+                        .doomed_low_value_ids(&unpacked_report.findings);
+                    crate::context::capture(
+                        &mut unpacked_report,
+                        &unpacked_data,
+                        crate::analyzers::FileType::Pe,
+                        &doomed,
+                    );
+
                     let (mut unpacked_file, unpacked_nested) = unpacked_report.into_leaf(
                         &self.engine,
                         leaf_path(&file_path.display().to_string(), "upx", 0),
@@ -617,6 +672,7 @@ impl PEAnalyzer {
             ));
         }
 
+        let prefix = (pe_data.as_ptr() as usize).saturating_sub(original_data.as_ptr() as usize);
         // Overlay analysis. The overlay extent comes from filefacts's
         // emitted `pe.overlay_offset` / `pe.overlay_end` metrics —
         // the same range the legacy "sections end → cert table"
@@ -634,13 +690,30 @@ impl PEAnalyzer {
         // / pe.overlay_end) — no cleave-side metric mirror needed now.
 
         // Overlay archive analysis
-        if let Some((overlay_start, overlay_end)) = overlay_bounds
-            && let Some(overlay_data) = pe_data.get(overlay_start..overlay_end)
-            && let Some(archive_type) = ctx
+        let overlay_archive = overlay_bounds.and_then(|(start, end)| {
+            if let Some(kind) = ctx
                 .parsed
                 .values()
                 .get("binary.overlay_archive")
                 .and_then(serde_json::Value::as_str)
+            {
+                overlay_archive_bytes(
+                    pe_data,
+                    start,
+                    end,
+                    prefix,
+                    ctx.parsed.values().get("binary.overlay_archive_offset"),
+                    ctx.parsed.values().get("binary.overlay_archive_size"),
+                )
+                .map(|data| (kind, data))
+            } else {
+                pe_data
+                    .get(start..end)
+                    .and_then(sfx_config_archive)
+                    .map(|data| ("7z", data))
+            }
+        });
+        if let Some((archive_type, overlay_data)) = overlay_archive
             && let Ok(overlay_analysis) = crate::analyzers::overlay::analyze_overlay(
                 overlay_data,
                 archive_type,
@@ -661,7 +734,6 @@ impl PEAnalyzer {
         // filefacts located images and installer markers in the whole file; a
         // junk prefix before the PE moves them by its length, and the host's
         // own header is not one of them.
-        let prefix = (pe_data.as_ptr() as usize).saturating_sub(original_data.as_ptr() as usize);
         let embedded = if self.skip_embedded_scan {
             Vec::new()
         } else {
@@ -676,10 +748,12 @@ impl PEAnalyzer {
         if let Some((sfx_kind, marker_offset)) =
             crate::analyzers::sfx_detector::installer_from_values(ctx.parsed.values(), prefix)
         {
+            let inno_password = crate::analyzers::sfx_detector::inno_password(ctx.parsed.values());
             let sfx_result = crate::analyzers::sfx_detector::analyze_sfx(
                 analysis_path,
                 sfx_kind,
                 marker_offset,
+                inno_password.as_deref(),
                 pe_data,
                 &self.engine,
                 self.yara_engine.clone(),

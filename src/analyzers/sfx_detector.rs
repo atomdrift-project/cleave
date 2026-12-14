@@ -59,6 +59,16 @@ pub(crate) fn installer_from_values(
     Some((kind, marker_offset))
 }
 
+/// The password an Inno Setup header carries for its own encrypted files
+/// (`binary.installer.setup.embedded_password`): filefacts found it among the
+/// header's strings by the installer's own password check.
+pub(crate) fn inno_password(values: &filefacts::Values) -> Option<String> {
+    values
+        .get("binary.installer.setup.embedded_password")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// Result of an SFX analysis attempt.
 pub(crate) struct SfxResult {
     /// Findings describing extraction/parser diagnostics from external tools.
@@ -131,11 +141,14 @@ struct InnoExtractDiagnostic {
 ///
 /// Always returns an [`SfxResult`] with a detection finding. Extraction is
 /// attempted via system tools and is best-effort — missing tools degrade
-/// gracefully to detection-only mode.
+/// gracefully to detection-only mode. `inno_password`, from
+/// [`inno_password`], opens an Inno installer's encrypted files.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_sfx(
     file_path: &Path,
     kind: SfxKind,
     marker_offset: Option<usize>,
+    inno_password: Option<&str>,
     data: &[u8],
     engine: &crate::Engine,
     yara_engine: Option<Arc<YaraEngine>>,
@@ -149,6 +162,7 @@ pub(crate) fn analyze_sfx(
         yara_engine,
         archive_config,
         marker_offset,
+        inno_password,
     );
     let extraction_findings: Vec<Finding> = extraction
         .inno_diagnostics
@@ -218,6 +232,7 @@ fn try_extract(
     yara_engine: Option<Arc<YaraEngine>>,
     archive_config: Option<&ArchiveAnalyzerConfig>,
     marker_offset: Option<usize>,
+    inno_password: Option<&str>,
 ) -> SfxExtraction {
     // Bound nested Nuitka bundles, including those reached through encoded PEs.
     if kind == SfxKind::Nuitka
@@ -307,7 +322,8 @@ fn try_extract(
             }),
         SfxKind::InnoSetup => match (innoextract_cmd(), extraction_path) {
             (Some(innoextract), Some(input)) => {
-                let result = run_innoextract(&innoextract, input, tmp.path(), cancelled);
+                let result =
+                    run_innoextract(&innoextract, input, tmp.path(), inno_password, cancelled);
                 inno_diagnostics = result.diagnostics;
                 if result.run == ToolRun::Killed {
                     extractor_killed = Some("innoextract");
@@ -415,18 +431,19 @@ fn run_innoextract(
     command: &Path,
     src: &Path,
     out: &Path,
+    password: Option<&str>,
     cancelled: Option<&AtomicBool>,
 ) -> InnoExtractResult {
-    let args = [
-        std::ffi::OsStr::new("--extract"),
-        std::ffi::OsStr::new("--output-dir"),
-        out.as_os_str(),
-        std::ffi::OsStr::new("--"),
-        src.as_os_str(),
-    ];
     let mut extract = std::process::Command::new(command);
+    extract.arg("--extract").arg("--output-dir").arg(out);
+    // One `--password=` argument, so a password that starts with `-` stays
+    // the option's value.
+    if let Some(password) = password {
+        extract.arg(format!("--password={password}"));
+    }
     extract
-        .args(args)
+        .arg("--")
+        .arg(src)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());

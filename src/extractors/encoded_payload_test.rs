@@ -18,6 +18,21 @@ fn extract_encoded_payloads_from_content(content: &[u8]) -> Vec<super::Extracted
     super::extract_encoded_payloads(&stng_strings)
 }
 
+#[test]
+fn repeated_hex_bytes_do_not_become_payloads() {
+    let mut padding = stng::ExtractedString::default();
+    padding.value = "2".repeat(31);
+    padding.method = stng::StringMethod::HexDecode;
+    let mut text = stng::ExtractedString::default();
+    text.value = "An example of decoded text in a file.".to_string();
+    text.method = stng::StringMethod::HexDecode;
+
+    let payloads = super::extract_encoded_payloads(&[padding, text]);
+
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0].data, b"An example of decoded text in a file.");
+}
+
 #[cfg(test)]
 fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
     let mut bytes = vec![0xFF, 0xFE];

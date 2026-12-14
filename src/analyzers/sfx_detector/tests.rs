@@ -99,6 +99,7 @@ fn nuitka_depth_limit_stops_extraction() -> std::io::Result<()> {
         Path::new("nested"),
         SfxKind::Nuitka,
         Some(nuitka_frame(&data)?),
+        None,
         &data,
         &crate::Engine::empty(),
         None,

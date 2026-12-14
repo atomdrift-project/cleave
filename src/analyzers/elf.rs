@@ -592,6 +592,20 @@ impl ElfAnalyzer {
                         None,
                     );
 
+                    // This child is analyzed outside the normal pipeline and
+                    // must capture windows against its unpacked bytes here.
+                    unpacked_report.dedupe_findings();
+                    let doomed = self
+                        .engine
+                        .rules()
+                        .doomed_low_value_ids(&unpacked_report.findings);
+                    crate::context::capture(
+                        &mut unpacked_report,
+                        &unpacked_data,
+                        crate::analyzers::FileType::Elf,
+                        &doomed,
+                    );
+
                     let (mut unpacked_file, unpacked_nested) = unpacked_report.into_leaf(
                         &self.engine,
                         leaf_path(&file_path.display().to_string(), "upx", 0),

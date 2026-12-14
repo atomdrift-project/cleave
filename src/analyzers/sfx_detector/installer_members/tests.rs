@@ -167,3 +167,21 @@ fn installshield_kind_routes_to_native_extraction() {
         Some((super::super::SfxKind::InstallShield, Some(1024)))
     );
 }
+
+#[test]
+fn an_inno_header_password_is_read_for_innoextract() {
+    let values = filefacts::Values::from(serde_json::json!({
+        "binary": {"installer": {"kind": "inno", "setup": {
+            "password_check": "sha1", "embedded_password": "638cd2b113670451eba"
+        }}}
+    }));
+    assert_eq!(
+        super::super::inno_password(&values).as_deref(),
+        Some("638cd2b113670451eba")
+    );
+    // A password the header only checks is not known.
+    let checked_only = filefacts::Values::from(serde_json::json!({
+        "binary": {"installer": {"kind": "inno", "setup": {"password_check": "sha1"}}}
+    }));
+    assert_eq!(super::super::inno_password(&checked_only), None);
+}

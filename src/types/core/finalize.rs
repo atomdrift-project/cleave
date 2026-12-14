@@ -674,6 +674,143 @@ impl AnalysisReport {
         }
     }
 
+    /// Report a statically reachable flagged member under a VSIX runtime main.
+    /// Follow parsed runtime imports and call arguments, excluding quoted
+    /// examples and keeping targets inside the extension's own archive.
+    fn link_vscode_entry_points(files: &mut [FileAnalysis]) {
+        use super::super::traits_findings::FindingKind;
+        use super::super::{file_analysis::CompositeSource, reference_graph as rg};
+        use std::collections::{HashMap, HashSet};
+
+        if !files.iter().any(|file| file.file_type == "vsix") {
+            return;
+        }
+
+        let mut paths = HashMap::new();
+        for (index, file) in files.iter().enumerate() {
+            paths
+                .entry(file.path.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(index));
+        }
+        let mut matches = Vec::new();
+        for (index, manifest) in files.iter().enumerate() {
+            let Some((archive, "extension/package.json")) = manifest.path.rsplit_once("!!") else {
+                continue;
+            };
+            let Some(root) = paths.get(archive).copied().flatten() else {
+                continue;
+            };
+            if files[root].file_type != "vsix"
+                || paths.get(manifest.path.as_str()).copied().flatten() != Some(index)
+            {
+                continue;
+            }
+            let Some(facts) = &manifest.filefacts else {
+                continue;
+            };
+            let lookup = |path: &str| {
+                let (container, member) = path.rsplit_once("!!")?;
+                if container != archive || !member.starts_with("extension/") {
+                    return None;
+                }
+                paths
+                    .get(path)
+                    .copied()
+                    .flatten()
+                    .and_then(|i| u32::try_from(i).ok())
+            };
+            let mut pending = Vec::new();
+            for reference in &facts.references {
+                if reference.source == "package.json:main"
+                    && let filefacts::RefLocator::Path(path) = &reference.locator
+                    && !path.starts_with('/')
+                    && !path.contains([':', '\\', '!'])
+                    && let Some(entry) = rg::resolve_local_target(&manifest.path, path, lookup)
+                {
+                    pending.push(entry as usize);
+                }
+            }
+            let mut seen = HashSet::from([index]);
+            let mut sources = Vec::new();
+            while let Some(target) = pending.pop() {
+                if !seen.insert(target) {
+                    continue;
+                }
+                let file = &files[target];
+                if file
+                    .findings
+                    .iter()
+                    .any(|f| f.src.is_none() && f.crit == Criticality::Hostile)
+                {
+                    sources.push(CompositeSource {
+                        file: file.id,
+                        line: None,
+                        offset: None,
+                    });
+                }
+                if !matches!(file.file_type.as_str(), "javascript" | "typescript") {
+                    continue;
+                }
+                let Some(facts) = &file.filefacts else {
+                    continue;
+                };
+                let mut add_module = |spec: &str, commonjs: bool| {
+                    if !(spec.starts_with("./") || spec.starts_with("../"))
+                        || spec.contains([':', '\\', '!', '?', '#'])
+                    {
+                        return;
+                    }
+                    let target = if commonjs {
+                        rg::resolve_local_target(&file.path, spec, lookup)
+                    } else {
+                        rg::resolve_relative_path(&file.path, spec)
+                            .as_deref()
+                            .and_then(lookup)
+                    };
+                    if let Some(target) = target {
+                        pending.push(target as usize);
+                    }
+                };
+                if let Some(imports) = facts
+                    .values
+                    .get("source.js.runtime_imports")
+                    .and_then(|v| v.as_array())
+                {
+                    for spec in imports.iter().filter_map(|v| v["specifier"].as_str()) {
+                        add_module(spec, false);
+                    }
+                }
+                for symbol in &facts.symbols {
+                    if let filefacts::Symbol::Call {
+                        target: Some(op),
+                        args,
+                        ..
+                    } = symbol
+                        && matches!(op.as_str(), "require" | "import")
+                        && let Some(filefacts::Arg::String { value }) = args.first()
+                    {
+                        add_module(value, op == "require");
+                    }
+                }
+            }
+            if !sources.is_empty() {
+                sources.sort_unstable_by_key(|source| source.file);
+                matches.push((index, sources));
+            }
+        }
+        for (index, sources) in matches {
+            Self::push_reference_finding(
+                &mut files[index],
+                "objectives/supply-chain/trojanized/app/ide-extension::vscode-main-reaches-hostile-member",
+                FindingKind::Indicator,
+                Criticality::Suspicious,
+                "VS Code entry point reaches a hostile bundled file".into(),
+                sources,
+            );
+        }
+    }
+
     /// Add a synthesized reference finding to `file` (idempotent on the id), with
     /// the flagged targets recorded as its `composite_sources` trail.
     pub(super) fn push_reference_finding(
@@ -847,6 +984,7 @@ impl AnalysisReport {
         // Flag references to a file that was itself detected hostile/suspicious,
         // before the score is recomputed so a referrer's verdict reflects it.
         Self::link_flagged_references(&mut self.files);
+        Self::link_vscode_entry_points(&mut self.files);
 
         // Context windows on sub-notable, un-cited members serve no reader:
         // the ML pipeline never reads `ctx`, and a report viewer renders member context only

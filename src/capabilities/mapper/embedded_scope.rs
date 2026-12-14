@@ -11,12 +11,13 @@
 //! carrier names); joining those is `scope: archive`.
 //!
 //! A leaf's findings are copied into its host located at `anon:<leaf
-//! suffix>`, which the `file` key collapses and the `leaf` key keeps. Their
-//! offsets move into the host's byte space, so a file rule's `near_bytes`
-//! measures across leaves: a slice shifts by where it starts; decoded bytes do
-//! not map back one to one, so evidence inside a decoded leaf sits where its
-//! encoded form starts; a leaf with no offset in its name has no place in the
-//! host, and its evidence loses its positions.
+//! suffix>`, which the `file` key collapses and the `leaf` key keeps. A
+//! slice's offsets shift by where it starts, so a file rule's `near_bytes`
+//! measures across it in the host's bytes. Decoded bytes are not the host's,
+//! and a leaf with no offset in its name has no place in the host: their
+//! evidence has no position there, as a file-wide fact has none. Proximity
+//! among a decoded leaf's own legs is measured in its own bytes, when the
+//! leaf runs its rules.
 //!
 //! Facts that describe only the leaf stay with it: unlocated metrics, so a
 //! snippet's line count is not its carrier's, and its `parent.type` and
@@ -30,47 +31,34 @@ use crate::types::file_analysis::{ARCHIVE_DELIMITER, ENCODING_DELIMITER, leaf_st
 use crate::types::{FileAnalysis, Finding};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Where a leaf's evidence lands in its host's byte space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Placement {
-    /// A slice of the host's bytes starting here: local offsets shift by it.
-    Slice(u64),
-    /// Decoded from the host's bytes starting here: every position maps to it.
-    Decoded(u64),
-    /// Nothing in the leaf's name says where it sits.
-    Unplaced,
-}
-
-/// The path of `leaf` below `host` (`##elf@0xb0a0`) and where it lands in the
-/// host, when every step between them is anonymous. `files` names the
-/// intermediate leaves, whose `encoding` tells a decoding from a slice.
+/// The path of `leaf` below `host` (`##elf@0xb0a0`), when every step between
+/// them is anonymous, and where its bytes start in the host's. That is known
+/// only when every step is a slice at a named offset; nothing at or below a
+/// decoding has a place in the host. `files` names the intermediate leaves,
+/// whose `encoding` tells a decoding from a slice.
 fn anonymous_leaf<'a>(
     host: &str,
     leaf: &'a FileAnalysis,
     files: &FxHashMap<&str, &FileAnalysis>,
-) -> Option<(&'a str, Placement)> {
+) -> Option<(&'a str, Option<u64>)> {
     let suffix = leaf.path.strip_prefix(host)?;
     let steps = suffix.strip_prefix(ENCODING_DELIMITER)?;
     if steps.contains(ARCHIVE_DELIMITER) {
         return None;
     }
-    let mut placement = Placement::Slice(0);
+    let mut start = Some(0u64);
     let mut end = host.len();
     for segment in steps.split(ENCODING_DELIMITER) {
         end += ENCODING_DELIMITER.len() + segment.len();
-        let decoded = files.get(&leaf.path[..end]).map(|f| f.encoding.is_some());
-        placement = match (placement, leaf_step(segment).map(|(_, at)| at), decoded) {
-            (Placement::Slice(start), Some(at), Some(false)) => {
-                Placement::Slice(start.saturating_add(at))
-            }
-            (Placement::Slice(start), Some(at), Some(true)) => {
-                Placement::Decoded(start.saturating_add(at))
-            }
-            (inside @ Placement::Decoded(_), ..) => inside,
-            _ => Placement::Unplaced,
+        let slice = files
+            .get(&leaf.path[..end])
+            .is_some_and(|f| f.encoding.is_none());
+        start = match (start, leaf_step(segment)) {
+            (Some(start), Some((_, at))) if slice => Some(start.saturating_add(at)),
+            _ => None,
         };
     }
-    Some((suffix, placement))
+    Some((suffix, start))
 }
 
 /// Whether `finding` describes only the leaf that holds it: an atom over
@@ -89,8 +77,8 @@ fn describes_only_the_leaf(finding: &Finding) -> bool {
 }
 
 /// Findings of `host`'s anonymous embedded leaves among `files`, located at
-/// `anon:<leaf suffix>` with their positions in the host's byte space: those
-/// of decoded leaves first, then those of slices and other views.
+/// `anon:<leaf suffix>` with whatever positions they have in the host's
+/// bytes: those of decoded leaves first, then those of slices and other views.
 pub(super) fn anonymous_leaf_findings(
     host: &str,
     files: &[&FileAnalysis],
@@ -101,7 +89,7 @@ pub(super) fn anonymous_leaf_findings(
         .collect();
     let (mut decoded, mut views) = (Vec::new(), Vec::new());
     for file in files {
-        let Some((suffix, placement)) = anonymous_leaf(host, file, &by_path) else {
+        let Some((suffix, start)) = anonymous_leaf(host, file, &by_path) else {
             continue;
         };
         let lifted = file
@@ -112,14 +100,9 @@ pub(super) fn anonymous_leaf_findings(
                 let mut lifted = finding.clone();
                 lifted.precomputed_spans = None;
                 for evidence in &mut lifted.evidence {
-                    match placement {
-                        Placement::Slice(start) => evidence.reanchor_offset(start),
-                        Placement::Decoded(start) => {
-                            if evidence.byte_offset().is_some() {
-                                evidence.offsets = vec![start];
-                            }
-                        }
-                        Placement::Unplaced => evidence.offsets.clear(),
+                    match start {
+                        Some(start) => evidence.reanchor_offset(start),
+                        None => evidence.offsets.clear(),
                     }
                     evidence.location = Some(format!("{ANONYMOUS_LEAF_PREFIX}{suffix}"));
                 }
@@ -277,7 +260,7 @@ mod tests {
         leaf
     }
 
-    fn placements(host: &str, files: &[&FileAnalysis]) -> Vec<Option<Placement>> {
+    fn starts(host: &str, files: &[&FileAnalysis]) -> Vec<Option<Option<u64>>> {
         let by_path = files.iter().map(|f| (f.path.as_str(), *f)).collect();
         files
             .iter()
@@ -328,11 +311,14 @@ mod tests {
         );
         let decoded = &decoded[0].evidence[0];
         assert_eq!(decoded.location.as_deref(), Some("anon:##base64@0x200"));
-        assert_eq!(decoded.offsets, [512]);
+        assert!(
+            decoded.offsets.is_empty(),
+            "decoded bytes have no place in the host"
+        );
     }
 
     #[test]
-    fn placement_follows_every_step_below_the_host() {
+    fn host_start_follows_every_step_below_the_host() {
         let host = "/s/dropper";
         let carve = leaf("/s/dropper##elf@0x10", false, Vec::new());
         let snippet = leaf("/s/dropper##elf@0x10##shell@0x20", false, Vec::new());
@@ -348,7 +334,7 @@ mod tests {
         let sibling = leaf("/s/dropper2##elf@0x10", false, Vec::new());
         let host_itself = leaf("/s/dropper", false, Vec::new());
         assert_eq!(
-            placements(
+            starts(
                 host,
                 &[
                     &carve,
@@ -363,11 +349,11 @@ mod tests {
                 ]
             ),
             [
-                Some(Placement::Slice(0x10)),
-                Some(Placement::Slice(0x30)),
-                Some(Placement::Decoded(0x30)),
-                Some(Placement::Decoded(0x30)),
-                Some(Placement::Unplaced),
+                Some(Some(0x10)),
+                Some(Some(0x30)),
+                Some(None),
+                Some(None),
+                Some(None),
                 None,
                 None,
                 None,

@@ -318,16 +318,18 @@ fn merge(mut windows: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// Log a shown finding that claims no bytes of this file. Its offsets either
-/// index an embedded member (that member shows them — nothing to report), or
-/// it has none: a file-global fact (signing trust, a metric) is expected, but a
-/// content matcher that matched bytes without recording where is a bug.
+/// index an embedded member or anonymous leaf (which shows them — nothing to
+/// report), or it has none: a file-global fact (signing trust, a metric) is
+/// expected, but a content matcher that matched bytes without recording where
+/// is a bug.
 fn report_unanchored(finding: &Finding, by_id: &FxHashMap<&str, &Finding>, file_path: &str) {
     let in_member = |f: &Finding| {
         f.evidence.iter().any(|e| {
             e.byte_offset().is_some()
-                || e.location
-                    .as_deref()
-                    .is_some_and(|l| l.starts_with("archive:"))
+                || e.location.as_deref().is_some_and(|l| {
+                    l.starts_with("archive:")
+                        || l.starts_with(crate::composite_rules::ANONYMOUS_LEAF_PREFIX)
+                })
         })
     };
     if in_member(finding)

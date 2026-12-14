@@ -385,6 +385,77 @@ fn file_scope_measures_near_bytes_across_a_quoted_leaf_in_host_bytes() {
     assert!(!all.contains(&"leaf-marker-near-curl"), "{files:?}");
 }
 
+/// A decoded leaf's bytes do not map back to its host, so its evidence has no
+/// position there: two legs it holds are near only where the leaf says so.
+#[test]
+fn near_bytes_inside_a_decoded_leaf_is_measured_in_the_leaf() {
+    const RULES: &str = r#"
+defaults:
+  for: [javascript]
+  platforms: [unix, windows]
+  conf: 1.0
+traits:
+  - id: logs-browser
+    desc: Logs the decoded browser name
+    crit: notable
+    if: {type: text, substr: 'log("Chrome")'}
+  - id: warns-profile
+    desc: Warns with the decoded profile directory
+    crit: notable
+    if: {type: text, substr: 'warn("User Data")'}
+composite_rules:
+  - id: decoded-calls-nearby
+    desc: Both decoded calls within 32 bytes
+    crit: suspicious
+    near_bytes: 32
+    all:
+      - id: logs-browser
+      - id: warns-profile
+"#;
+    // A string table cleave reduces to a `##js-constant-string-table` leaf;
+    // only the leaf holds the decoded calls.
+    let script = |gap: &str| {
+        format!(
+            r#"
+function table() {{
+  const values = ['11a', '22b', 'Chrome', 'User Data', 'chrome.e', 'x5', 'x6', 'x7', 'x8', 'x9', 'x10', 'x11', 'x12', 'x13', 'x14', 'x15', 'x16', 'x17', 'x18', 'x19'];
+  table = function() {{ return values; }};
+  return table();
+}}
+function decode(i) {{ i = i - 16; const values = table(); let value = values[i]; return value; }}
+(function(t, expected) {{
+  const values = t();
+  while (!![]) {{ try {{ const result = parseInt(decode(16)); if (result === expected) break; else values.push(values.shift()); }} catch (e) {{ values.push(values.shift()); }} }}
+}})(table, 22);
+console.log(decode(17));{gap}console.warn(decode(18));
+console.info(decode(19));
+"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules/micro-behaviors/data/decoded-scope");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("traits.yaml"), RULES).unwrap();
+    let rules = dir.path().join("rules");
+
+    let near = dir.path().join("near.js");
+    std::fs::write(&near, script(" ")).unwrap();
+    let files = analyze(&rules, &near);
+    let leaf = ids_of(&files, |p| p.contains("##js-constant-string-table"));
+    assert!(leaf.contains(&"decoded-calls-nearby"), "{files:?}");
+
+    let far = dir.path().join("far.js");
+    std::fs::write(&far, script(&format!("\n/*{}*/\n", "-".repeat(200)))).unwrap();
+    let files = analyze(&rules, &far);
+    let all = ids_of(&files, |_| true);
+    assert!(all.contains(&"logs-browser"), "{files:?}");
+    assert!(all.contains(&"warns-profile"), "{files:?}");
+    assert!(
+        !all.contains(&"decoded-calls-nearby"),
+        "host joined decoded legs 200 bytes apart: {files:?}"
+    );
+}
+
 #[test]
 fn an_outlook_attachment_knows_its_message() {
     use std::io::Write;

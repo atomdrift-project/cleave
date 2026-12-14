@@ -1,6 +1,6 @@
 # Supported File Formats
 
-cleave recognizes **173 file types** (identified by magic bytes, extension, filename, and content heuristics via `filefacts`), of which **171 are analyzed automatically**. Two additional recognized types are skipped during directory walks: Markdown (`markdown`, analyzed when named directly) and OpenDocument (`odf`, recognized but not yet analyzed).
+cleave recognizes **173 file types** (identified by magic bytes, extension, filename, and content heuristics via `filefacts`), of which **171 are analyzed automatically**. The other two are skipped during directory walks: Markdown (`markdown`, analyzed when named directly) and OpenDocument (`odf`, recognized but not yet analyzed).
 
 The `Type` column lists the canonical label reported in `--json` output.
 
@@ -10,7 +10,7 @@ The `Type` column lists the canonical label reported in `--json` output.
 |---|---|---|---|
 | `macho` | Mach-O | (none), `.dylib`, `.bundle`, `.macho` | macOS/iOS executable, library, or fat universal binary |
 | `elf` | ELF | (none), `.so`, `.ko`, `.elf` | Unix/Linux executable, shared library, or kernel module |
-| `pe` | PE | `.exe`, `.dll`, `.sys`, `.scr`, `.cpl`, `.ocx`, `.drv`, `.efi`, `.pyd` | Windows executable, DLL, driver, or EFI image |
+| `pe` | PE | `.exe`, `.dll`, `.sys`, `.scr`, `.cpl`, `.ocx`, `.drv`, `.efi`, `.pyd` | Windows executable, DLL, driver, or EFI image; decodes NSIS, Inno Setup, PyInstaller, Nuitka, IExpress, and InstallShield installers it carries |
 | `ne` | NE | (none) | 16-bit Windows New Executable |
 | `static_lib` | Static library | `.a`, `.lib` | `ar` archive of relocatable objects |
 | `dos_com` | DOS COM | `.com` | Headerless DOS executable |
@@ -30,35 +30,35 @@ The `Type` column lists the canonical label reported in `--json` output.
 
 ## Source Code and Scripts (31)
 
-Parsed with tree-sitter where wired up (21 source/script languages plus `makefile` and `batch`, 23 grammars total); otherwise identified by extension, filename, or shebang.
+Parsed with tree-sitter where wired up (22 source/script languages plus `makefile` and `batch`; 25 grammars, since C and C++ each have their own); otherwise identified by extension, filename, or shebang.
 
 | Type | Language | Extensions | Tree-sitter |
 |---|---|---|---|
 | `python` | Python | `.py`, `.pyw`, `.pyi`, `.pth` | yes |
-| `javascript` | JavaScript | `.js`, `.mjs`, `.cjs`, `.jsx`, `.jse` | yes |
+| `javascript` | JavaScript | `.js`, `.mjs`, `.cjs`, `.jsx`, `.jse`, `.jxa` | yes |
 | `typescript` | TypeScript | `.ts`, `.tsx`, `.mts`, `.cts` | yes |
 | `go` | Go | `.go` | yes |
 | `rust` | Rust | `.rs` | yes |
-| `c` | C / C++ / Asm / Pascal | `.c`, `.h`, `.cpp`, `.hpp`, `.cc`, `.cxx`, `.hxx`, `.hh`, `.idl`, `.asm`, `.s`, `.nasm`, `.pas`, `.dpr` | yes |
+| `c` | C / C++ / Asm / Pascal | `.c`, `.h`, `.cpp`, `.hpp`, `.cc`, `.cxx`, `.hxx`, `.hh`, `.inl`, `.idl`, `.asm`, `.s`, `.nasm`, `.pas`, `.dpr` | yes |
 | `java` | Java | `.java` | yes |
 | `kotlin` | Kotlin | `.kt`, `.kts` | yes |
 | `csharp` | C# | `.cs` | yes |
-| `swift` | Swift | `.swift` | yes |
+| `swift` | Swift | `.swift`, `.swiftinterface` | yes |
 | `objective_c` | Objective-C | `.m`, `.mm` | yes |
-| `ruby` | Ruby | `.rb`, `.rbs`, `.gemspec` | yes |
+| `ruby` | Ruby | `.rb`, `.rbs`, `.gemspec`, `Rakefile`, `Gemfile` | yes |
 | `php` | PHP | `.php`, `.php3`, `.php4`, `.php5`, `.php7`, `.phtml` | yes |
-| `perl` | Perl | `.pl`, `.pm`, `.t` | yes |
-| `lua` | Lua | `.lua` | yes |
-| `shell` | Shell | `.sh`, `.bash`, `.zsh`, `.ksh`, `.csh`, `.tcsh`, `.dash`, `.fish`, `.command`, `.ebuild`, `.eclass` | yes |
+| `perl` | Perl | `.pl`, `.pm`, `.t`, `Makefile.PL` | yes |
+| `lua` | Lua | `.lua`, `.nse` | yes |
+| `shell` | Shell | `.sh`, `.bash`, `.zsh`, `.ksh`, `.csh`, `.tcsh`, `.dash`, `.fish`, `.command`, `.ebuild`, `.eclass`, `PKGBUILD` | yes |
 | `powershell` | PowerShell | `.ps1`, `.psm1`, `.psd1` | yes |
 | `groovy` | Groovy / Gradle | `.groovy`, `.gradle` | yes |
 | `scala` | Scala | `.scala`, `.sc` | yes |
 | `zig` | Zig | `.zig` | yes |
 | `elixir` | Elixir | `.ex`, `.exs` | yes |
 | `batch` | Batch | `.bat`, `.cmd` | yes |
-| `clojure` | Clojure | `.clj`, `.cljs`, `.cljc`, `.cljr`, `.edn`, `.bb` | no |
+| `clojure` | Clojure | `.clj`, `.cljs`, `.cljc`, `.cljr`, `.edn`, `.bb` | yes |
 | `applescript` | AppleScript | `.scpt`, `.applescript` | no |
-| `vbs` | VBScript / WSH | `.vbs`, `.vbe`, `.wsf`, `.wsc`, `.wsh` | no |
+| `vbs` | VBScript / VB.NET / WSH | `.vbs`, `.vbe`, `.wsf`, `.wsc`, `.wsh`, `.vb` | no |
 | `jcl` | JCL | `.jcl` | no |
 | `jsp` | JSP | `.jsp`, `.jspx` | no |
 | `asp` | ASP / ASP.NET | `.asp`, `.aspx`, `.asa`, `.asax`, `.ascx`, `.ashx`, `.asmx` | no |
@@ -151,10 +151,10 @@ Decompressed and re-analyzed recursively.
 | `tex` | TeX / LaTeX | `.tex`, `.sty`, `.ltx`, `.dtx` | TeX source |
 | `ics` | iCalendar | `.ics`, `.vcs` | iCalendar / vCalendar schedule document |
 | `vcf` | vCard | `.vcf`, `.vcard` | vCard contact card |
-| `markdown` | Markdown | `.md`, `.markdown`, `.qmd`, `.rmd` | Analyzed when named directly; skipped in directory walks |
+| `markdown` | Markdown | `.md`, `.markdown`, `.mdx`, `.qmd`, `.rmd`, `.rnw` | Analyzed when named directly; skipped in directory walks |
 | `odf` | OpenDocument | `.odt`, `.ods`, `.odp`, `.odg` (and templates) | Recognized; not analyzed yet |
-| `text` | Plain text | `.txt`, `.text`, `.log`, `.csv`, `.tsv`, `.rst`, `.adoc`, `LICENSE`, `COPYING` | Fallback text handling |
-| `data` | Opaque data | `.dat`, `.bin`, `.db`, `.payload`, `.raw`, `.ser`, `.map` | Likely-encoded payloads (XOR, base64, AES) and source maps |
+| `text` | Plain text | `.txt`, `.text`, `.log`, `.csv`, `.tsv`, `.rst`, `.adoc`, `.pod`, `LICENSE`, `COPYING`, `.npmrc`, `.yarnrc`, `.editorconfig` | Fallback text handling, also for config syntaxes and languages without an analyzer of their own (`.toml`, `.ini`, `.conf`, `.css`, `.sql`, `.proto`, `.nix`, `.hs`, `.erl`, `.nsi`, …) |
+| `data` | Opaque data | `.dat`, `.bin`, `.db`, `.payload`, `.raw`, `.rom`, `.ser`, `.map` | Likely-encoded payloads (XOR, base64, AES), source maps, PCI option ROMs, and CD boot images |
 
 ## Manifests, Lockfiles, and Configuration (32)
 
@@ -171,7 +171,7 @@ Decompressed and re-analyzed recursively.
 | `requirements.txt` | pip requirements | `requirements.txt` | Python pip dependency pins |
 | `poetry.lock` | Poetry lockfile | `poetry.lock` | Python Poetry lockfile |
 | `pipfile.lock` | Pipenv lockfile | `Pipfile.lock` | Python Pipenv lockfile |
-| `pkg_info` | Python metadata | `PKG-INFO`, `METADATA` | Python distribution metadata |
+| `pkg_info` | Package metadata | `PKG-INFO`, `METADATA`, `META.json`, `metadata.json` | Python distribution and CPAN metadata |
 | `gemfile.lock` | Bundler lockfile | `Gemfile.lock` | Ruby Bundler lockfile |
 | `composer.json` | Composer manifest | `composer.json` | PHP package manifest |
 | `composer.lock` | Composer lockfile | `composer.lock` | PHP dependency lockfile |
@@ -185,11 +185,11 @@ Decompressed and re-analyzed recursively.
 | `desktop_entry` | XDG desktop entry | `.desktop` | freedesktop.org launcher or autostart entry |
 | `lnk` | Windows shortcut | `.lnk` | Windows Shell Link |
 | `reg` | Windows registry | `.reg` | `regedit` export |
-| `plist` | Property list | `.plist`, `.resx` | macOS/iOS property list (binary, XML, or OpenStep) |
+| `plist` | Property list | `.plist`, `.resx`, `.mobileconfig`, `.webloc`, `.inetloc`, `.fileloc`, `.terminal` | macOS/iOS property list (binary, XML, or OpenStep) |
 | `nib` | Interface Builder nib | `.nib` | Compiled AppKit/UIKit object graph |
 | `json` | JSON | `.json`, `.code-workspace` | Generic JSON |
-| `yaml` | YAML | `.yaml`, `.yml` | Generic YAML |
-| `xml` | XML | `.xml`, `.xaml`, `.xsd`, `.xsl`, `.xslt`, `.wsdl`, `.config`, `.settings`, `.nuspec`, `.csproj`, `.vbproj`, `.fsproj`, `.vcxproj`, `.proj`, `.props`, `.targets`, `.xib`, `.storyboard` | Generic XML, MSBuild projects, and Interface Builder sources |
+| `yaml` | YAML | `.yaml`, `.yml`, `.tbd` | Generic YAML and text-based dylib stubs |
+| `xml` | XML | `.xml`, `.xaml`, `.xsd`, `.xsl`, `.xslt`, `.wsdl`, `.config`, `.settings`, `.nuspec`, `.csproj`, `.vbproj`, `.fsproj`, `.vcxproj`, `.proj`, `.props`, `.targets`, `.xib`, `.storyboard`, `.settingcontent-ms`, `.library-ms`, `.searchconnector-ms` | Generic XML, MSBuild projects, Interface Builder sources, and Windows shell documents |
 | `yara` | YARA rules | `.yar`, `.yara` | YARA rule source |
 | `registry` | Registry metadata | `*.registry.json` | Package-registry account of a release |
 
@@ -197,8 +197,8 @@ Decompressed and re-analyzed recursively.
 
 | Type | Format | Filename / Extension | Description |
 |---|---|---|---|
-| `makefile` | Makefile | `Makefile`, `GNUmakefile`, `.mk`, `.mak` | GNU Make build file (tree-sitter) |
-| `dockerfile` | Dockerfile | `Dockerfile`, `Containerfile` | Container image build definition |
+| `makefile` | Makefile | `Makefile`, `GNUmakefile`, `.mk`, `.mak`, `meson.build`, `meson.options` | GNU Make (tree-sitter) and Meson build files |
+| `dockerfile` | Dockerfile | `Dockerfile`, `Containerfile`, `Dockerfile.*`, `.dockerfile` | Container image build definition |
 | `cmake` | CMake | `CMakeLists.txt`, `.cmake` | CMake build script |
 | `pbxproj` | Xcode project | `project.pbxproj` | Xcode targets, build phases, and build scripts |
 
@@ -226,9 +226,9 @@ Decompressed and re-analyzed recursively.
 
 | Type | Format | Extensions | Description |
 |---|---|---|---|
-| `pickle` | Python pickle | `.pkl`, `.pickle`, `.joblib` | Serialized Python objects, with deserialization-attack detection |
+| `pickle` | Python pickle | `.pkl`, `.pickle`, `.joblib`, `.debug_pkl`, `.doctree` | Serialized Python objects, with deserialization-attack detection |
 | `nrbf` | .NET BinaryFormatter | (none) | MS-NRBF serialized stream |
 | `gguf` | GGUF model | `.gguf` | llama.cpp model metadata and tensor index (header only; weights are not scanned) |
 | `pgp_signature` | OpenPGP signature | `.sig`, `.asc`, `.sign` | Detached release signature |
 | `certificate_signature` | Certificate signature | (none) | Detached X.509 signature sidecar |
-| `image4_trustcache` | Apple trust cache | `.im4p`, `.trustcache` | Image4 trust cache of code-directory hashes |
+| `image4_trustcache` | Apple trust cache | `.im4p`, `.trustcache` | Image4 trust cache of code-directory hashes (identified by content; other Image4 payloads are `data`) |

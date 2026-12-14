@@ -330,7 +330,7 @@ pub struct CompactRef {
     /// raw specifier (e.g. `./util`) for an internal one.
     #[serde(rename = "to")]
     pub locator: String,
-    /// Coarse kind: `dependency`, `command`, `url_fetch`, `repository`, ….
+    /// Coarse kind: `dep`, `cmd`, `url`, `repository`, `local` or `undefined`.
     pub kind: String,
     /// The npm script field that supplies a literal Node entry point.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -328,3 +328,54 @@ fn test_upx_tampered_magic_detection() {
         "Should not detect lowercase upx!"
     );
 }
+
+#[test]
+fn elf_pyinstaller_bundle_unpacks_pyc_entry_point() {
+    // Start from the existing ELF fixture and append a minimal valid
+    // PyInstaller v2.1 CArchive containing one uncompressed 's' script entry.
+    let mut buf = std::fs::read(test_elf_path()).unwrap();
+    let overlay_start = buf.len();
+
+    let payload = b"c\x00\x00\x00\x00synthetic_pyinstaller_payload";
+    buf.extend_from_slice(payload);
+
+    let toc_offset = (buf.len() - overlay_start) as u32;
+    let name = b"implant\0";
+    let entry_size = (18 + name.len()) as i32;
+    buf.extend_from_slice(&entry_size.to_be_bytes());
+    buf.extend_from_slice(&0u32.to_be_bytes()); // dpos
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes()); // dlen
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes()); // ulen
+    buf.push(0); // uncompressed
+    buf.push(b's'); // Python script entry point
+    buf.extend_from_slice(name);
+    let toc_len = (buf.len() - overlay_start) as u32 - toc_offset;
+
+    let pkg_len = (buf.len() - overlay_start + 88) as u32;
+    buf.extend_from_slice(b"MEI\x0c\x0b\x0a\x0b\x0e");
+    buf.extend_from_slice(&pkg_len.to_be_bytes());
+    buf.extend_from_slice(&toc_offset.to_be_bytes());
+    buf.extend_from_slice(&toc_len.to_be_bytes());
+    buf.extend_from_slice(&311u32.to_be_bytes()); // Python 3.11
+    let mut pylib = [0u8; 64];
+    let lib_name = b"libpython3.11.so.1.0";
+    pylib[..lib_name.len()].copy_from_slice(lib_name);
+    buf.extend_from_slice(&pylib);
+
+    let temp_file = tempfile::Builder::new().suffix(".elf").tempfile().unwrap();
+    std::fs::write(temp_file.path(), &buf).unwrap();
+
+    let report = ElfAnalyzer::new().analyze(temp_file.path()).unwrap();
+    assert!(
+        report
+            .files
+            .iter()
+            .any(|f| f.path.ends_with("!!implant.pyc")),
+        "expected unpacked PyInstaller member !!implant.pyc, got {:?}",
+        report
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>()
+    );
+}

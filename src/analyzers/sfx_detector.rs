@@ -178,6 +178,80 @@ pub(crate) fn analyze_sfx(
     }
 }
 
+/// Unpack a cross-platform Python single-file bundle (PyInstaller or Nuitka)
+/// carried by an ELF or Mach-O host and merge its members into `report`.
+///
+/// PE hosts go through the full SFX dispatcher in `pe.rs` (which also handles
+/// NSIS, Inno Setup, InstallShield, and IExpress). Sharing this helper between
+/// ELF and Mach-O keeps both Unix native binary formats identical.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_python_bundle(
+    path: &Path,
+    data: &[u8],
+    values: Option<&filefacts::Values>,
+    engine: &crate::Engine,
+    report: &mut AnalysisReport,
+    config: &ArchiveAnalyzerConfig,
+    yara: Option<Arc<YaraEngine>>,
+) {
+    let Some((kind @ (SfxKind::Nuitka | SfxKind::PyInstaller), marker_offset)) =
+        values.and_then(|values| installer_from_values(values, 0))
+    else {
+        return;
+    };
+    let sfx = analyze_sfx(
+        path,
+        kind,
+        marker_offset,
+        None,
+        data,
+        engine,
+        yara,
+        Some(config),
+    );
+    report.findings.extend(sfx.extraction_findings);
+    if sfx.tool_missing {
+        report
+            .analysis_gaps
+            .record(crate::types::AnalysisGap::ToolMissing);
+    }
+    if let Some(tool) = sfx.extractor_killed {
+        record_extractor_killed(report, tool);
+    }
+    if let Some(child) = sfx.archive_report {
+        report.findings.extend(child.findings);
+        let parent = path.to_string_lossy();
+        let parent_prefix = format!("{parent}{}", crate::types::file_analysis::ARCHIVE_DELIMITER);
+        for mut file in child.files {
+            if !file.path.starts_with(&parent_prefix) {
+                file.path = crate::types::file_analysis::encode_archive_path(&parent, &file.path);
+            }
+            report.files.push(file);
+        }
+        for mut entry in child.archive_contents {
+            if !entry
+                .path
+                .contains(crate::types::file_analysis::ARCHIVE_DELIMITER)
+            {
+                entry.path = crate::types::file_analysis::encode_archive_path(&parent, &entry.path);
+            }
+            report.archive_contents.push(entry);
+        }
+        if let Some(inner_kv) = child.values_tree
+            && let serde_json::Value::Object(map) = *inner_kv
+        {
+            for (ns, value) in map {
+                report.merge_kv_subtree(&ns, value);
+            }
+        }
+        for tool in child.metadata.tools_used {
+            if !report.metadata.tools_used.contains(&tool) {
+                report.metadata.tools_used.push(tool);
+            }
+        }
+    }
+}
+
 /// Mark `report` as missing an installer's contents because `tool` was killed
 /// before it finished. Without this the report reads as a complete analysis,
 /// and an installer built to stall its extractor would pass as one with

@@ -82,54 +82,15 @@ impl MachOAnalyzer {
         config: &crate::analyzers::archive::ArchiveAnalyzerConfig,
         yara: Option<std::sync::Arc<crate::yara_engine::YaraEngine>>,
     ) {
-        use crate::analyzers::sfx_detector::SfxKind;
-        let Some((kind @ (SfxKind::Nuitka | SfxKind::PyInstaller), marker_offset)) = values
-            .and_then(|values| crate::analyzers::sfx_detector::installer_from_values(values, 0))
-        else {
-            return;
-        };
-        let sfx = crate::analyzers::sfx_detector::analyze_sfx(
+        crate::analyzers::sfx_detector::analyze_python_bundle(
             path,
-            kind,
-            marker_offset,
-            None,
             data,
+            values,
             &self.engine,
+            report,
+            config,
             yara,
-            Some(config),
         );
-        report.findings.extend(sfx.extraction_findings);
-        if sfx.tool_missing {
-            report
-                .analysis_gaps
-                .record(crate::types::AnalysisGap::ToolMissing);
-        }
-        if let Some(tool) = sfx.extractor_killed {
-            crate::analyzers::sfx_detector::record_extractor_killed(report, tool);
-        }
-        if let Some(child) = sfx.archive_report {
-            report.findings.extend(child.findings);
-            let parent = path.to_string_lossy();
-            let parent_prefix =
-                format!("{parent}{}", crate::types::file_analysis::ARCHIVE_DELIMITER);
-            for mut file in child.files {
-                if !file.path.starts_with(&parent_prefix) {
-                    file.path =
-                        crate::types::file_analysis::encode_archive_path(&parent, &file.path);
-                }
-                report.files.push(file);
-            }
-            for mut entry in child.archive_contents {
-                if !entry
-                    .path
-                    .contains(crate::types::file_analysis::ARCHIVE_DELIMITER)
-                {
-                    entry.path =
-                        crate::types::file_analysis::encode_archive_path(&parent, &entry.path);
-                }
-                report.archive_contents.push(entry);
-            }
-        }
     }
 
     /// Scan recovered text in this slice, including supplementary FAT slices.

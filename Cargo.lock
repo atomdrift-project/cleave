@@ -1805,7 +1805,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.2.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#3b3d60252fea77abb4f32335bfc71021ec3f58c2"
+source = "git+https://github.com/atomdrift-project/filefacts.git#a06cd655e15850ccc8f3c16f8271df2ac92e5484"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -2349,9 +2349,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
-version = "0.27.10"
+version = "0.27.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
+checksum = "9c0534eaceb2efbacd90cfc1e9263d6b58a94340cafa4f0c3f093181ff5826a1"
 dependencies = [
  "http",
  "hyper",
@@ -5281,7 +5281,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#3b3d60252fea77abb4f32335bfc71021ec3f58c2"
+source = "git+https://github.com/atomdrift-project/filefacts.git#a06cd655e15850ccc8f3c16f8271df2ac92e5484"
 dependencies = [
  "cc",
  "tree-sitter-language",

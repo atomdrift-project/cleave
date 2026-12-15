@@ -131,7 +131,7 @@ pub(super) fn analyze_macho<'d>(
 /// ELF: the full-file context supplies both structure and strings. When
 /// filefacts could not open the bytes, the analyzer's bytes-only entry point
 /// still surfaces the malformed signal.
-pub(super) fn analyze_elf(b: BinaryInput<'_, '_>) -> AnalysisReport {
+pub(super) fn analyze_elf(b: BinaryInput<'_, '_>, analysis_depth: u32) -> AnalysisReport {
     let BinaryInput {
         path,
         data: file_data,
@@ -164,6 +164,17 @@ pub(super) fn analyze_elf(b: BinaryInput<'_, '_>) -> AnalysisReport {
     report.filefacts =
         file_ctx.map(|ctx| crate::types::FilefactsView::of(ctx, engine.compact_members()));
     report.identity = file_ctx.and_then(crate::analysis_context::AnalysisContext::identity);
+    let archive_config = analyzers::archive::ArchiveAnalyzerConfig::from_analysis_options(options)
+        .with_depth(analysis_depth as usize);
+    analyzers::sfx_detector::analyze_python_bundle(
+        path,
+        file_data,
+        file_ctx.map(|ctx| ctx.parsed.values()),
+        engine,
+        &mut report,
+        &archive_config,
+        engine.yara().cloned(),
+    );
     let inline_yara = process_yara_result(
         &mut report,
         prefetched_yara,

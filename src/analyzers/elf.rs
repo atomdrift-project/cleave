@@ -570,6 +570,20 @@ impl ElfAnalyzer {
                         &unpacked_ctx,
                     );
                     let mut unpacked_report = unpacked_report;
+                    if !self.skip_embedded_scan {
+                        let archive_config =
+                            crate::analyzers::archive::ArchiveAnalyzerConfig::default()
+                                .with_cancellation(self.cancellation.clone());
+                        crate::analyzers::sfx_detector::analyze_python_bundle(
+                            file_path,
+                            &unpacked_data,
+                            Some(unpacked_ctx.parsed.values()),
+                            &self.engine,
+                            &mut unpacked_report,
+                            &archive_config,
+                            self.yara_engine.clone(),
+                        );
+                    }
                     // The unpacked image is a leaf of the packed file: its
                     // rules see that parent and the `upx` step that made it.
                     crate::analyzers::Lineage::mark(
@@ -667,6 +681,21 @@ impl Analyzer for ElfAnalyzer {
             ctx,
         );
         input.mark_parent(&mut report);
+
+        if !self.skip_embedded_scan {
+            let archive_config = crate::analyzers::archive::ArchiveAnalyzerConfig::default()
+                .with_depth(input.depth as usize)
+                .with_cancellation(input.cancellation.clone());
+            crate::analyzers::sfx_detector::analyze_python_bundle(
+                input.path,
+                input.data,
+                Some(ctx.parsed.values()),
+                &self.engine,
+                &mut report,
+                &archive_config,
+                self.yara_engine.clone(),
+            );
+        }
 
         // Post-processing
         self.engine.evaluate_and_merge_findings_with_precomputed(

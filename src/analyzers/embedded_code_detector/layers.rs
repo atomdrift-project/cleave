@@ -142,7 +142,7 @@ pub(super) fn encoded_powershell_finding(
         precomputed_spans: None,
         src: None,
         kind: FindingKind::Capability,
-        id: "metadata/file/encoding::base64-decoded-powershell"
+        id: "metadata/encoding::base64-decoded-powershell"
             .to_string()
             .into(),
         desc: format!(

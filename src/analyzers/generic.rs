@@ -698,7 +698,7 @@ fn push_stng_string(report: &mut AnalysisReport, es: &stng::ExtractedString) {
 /// corpus stays text.
 /// The encoding-chain steps for a string stng recovered by decoding, empty
 /// when the method only located the string. Each name is also the `<encoding>`
-/// of a `metadata/lang/encoding/layer::<encoding>` id, so it must be listed in
+/// of a `metadata/encoding/layer::<encoding>` id, so it must be listed in
 /// `embedded_code_detector::ENCODED_LAYER_NAMES`.
 pub(super) fn stng_method_encoding(method: stng::StringMethod) -> &'static [&'static str] {
     use stng::StringMethod as M;

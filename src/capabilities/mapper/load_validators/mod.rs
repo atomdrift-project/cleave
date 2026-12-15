@@ -218,6 +218,7 @@ const VALIDATORS: &[(&str, Check)] = &[
     ("sibling-name-restatement", taxonomy::sibling_name_restatement),
     ("metadata-content-dirs", taxonomy::metadata_content_dirs),
     ("new-metadata-file-ids", taxonomy::new_metadata_file_ids),
+    ("metadata-path-content", taxonomy::metadata_path_content_rules),
     ("parent-duplicate-segments", taxonomy::parent_duplicate_segments),
     ("deep-taxonomy-directories", taxonomy::deep_taxonomy_directories),
     ("fragmented-sibling-cohorts", taxonomy::fragmented_sibling_cohorts),
@@ -341,7 +342,7 @@ const VALIDATORS: &[(&str, Check)] = &[
 /// `imports.rs` (`metadata/import/…`, `metadata/dylib…`), `macho.rs`/`pe.rs`
 /// (`metadata/entitlement/…`, `metadata/binary/linking::macho-*`), `signature.rs`
 /// (`metadata/signature/<state>/…`),
-/// `embedded_code_detector.rs` (`metadata/lang/embedded::…`, `metadata/lang/encoding/layer::…`),
+/// `embedded_code_detector.rs` (`metadata/lang/embedded::…`, `metadata/encoding/layer::…`),
 /// and the debug-info analyzer (`metadata/build/debug::elf-debuglink`). The trailing ids below are
 /// specific, not prefixes, because their directories also hold static YAML traits
 /// (e.g. `metadata/binary/linking::ifunc`) that must still be validated.

@@ -442,7 +442,7 @@ pub(crate) fn yara_skip_reason(
     // up the third-party tiers and reports the rule's own subject as hostile.
     // Rule files classify as PHP/Python/Kotlin/shell-like source, so the
     // extension is checked as well as the type. The traits side handles the
-    // first-party half via `metadata/file/extension/identity::yara-extension`.
+    // first-party half via `metadata/path/ext/source::yara-extension`.
     if file_type == FileType::Yara || lower_path.ends_with(".yar") || lower_path.ends_with(".yara")
     {
         return Some("YARA rule source");

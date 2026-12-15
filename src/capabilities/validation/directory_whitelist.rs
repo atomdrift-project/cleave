@@ -556,6 +556,11 @@ const ALLOWED_MB_PROCESS: &[&str] = &[
 
 /// Completed migrations; their old homes must not be populated again.
 const RETIRED_TAXONOMY_PATHS: &[&str] = &[
+    // metadata/file held every observable of a file, so it divided nothing;
+    // its children are top-level metadata/ categories. 2026-12-14.
+    "metadata/file",
+    "metadata/filename",
+    "metadata/lang/encoding",
     "micro-behaviors/communications/ipc/irc",
     "micro-behaviors/crypto/asymmetric/ecdh",
     "micro-behaviors/crypto/asymmetric/encrypt",
@@ -1035,285 +1040,6 @@ const ALLOWED_LIBS: &[&str] = &[
     "stdlib",
     "vendor-sdk",
     "testing",
-];
-
-/// Allowed top-level subdirectories in metadata/
-///
-/// These represent neutral file-structure metadata with no behavioral implication.
-/// Behavioral detection (supply-chain indicators, masquerade detection, etc.)
-/// belongs in objectives/, not here.
-///
-/// Update this list AND TAXONOMY.md when adding new metadata categories.
-const ALLOWED_METADATA: &[&str] = &[
-    "archive",    // Archive container properties and member fields
-    "filename",   // Scanned artifact basename and stem
-    "path",       // Scanned artifact location and directory relationships
-    "arch",       // CPU architecture detection (x86, ARM, MIPS, IoT)
-    "binary",     // Binary internals (sections, debug, framework, installer, metrics)
-    "build",      // Build system detection (cmake, cargo, docker, CI/CD)
-    "document",   // Document format internals (office, PDF, RTF, OLE, HTML)
-    "file",       // File-level observables (magic bytes, extension, encoded content)
-    "font",       // Font container structure (table directory, coverage, validity)
-    "media",      // Media-container structure (coverage, stowaway classification)
-    "hardening",  // Security hardening features (sandbox, seccomp, pledge)
-    "image",      // Image-specific neutral measurements (entropy, edge density)
-    "import",     // Dependencies/imports (auto-generated)
-    "installer",  // Installer layout, configuration, and other properties
-    "lang",       // Language, compiler, encoding detection
-    "library",    // Library/framework detection (react, vue, jquery, etc.)
-    "package",    // Package ecosystem metadata & project quality
-    "permission", // Declared permissions and extension authority
-    "registry",   // Package-registry record facts (ecosystem, age, adoption, deprecation)
-    "signature",  // Code signatures by trust state, certificates, entitlements
-    "vendor",     // Vendor identification (Apple, Microsoft, FSF, etc.)
-];
-
-/// Allowed subdirectories in metadata/binary/
-///
-/// Binary internals — traits that require parsing binary headers (PE, ELF, Mach-O).
-/// File-level observables (magic bytes, extension) belong in file/, not here.
-/// Document parsing (OLE, OOXML, PDF) belongs in document/, not here.
-///
-/// Prefer technology-neutral subdirectory names. Technology names belong in filenames.
-/// One organizing axis: the ANATOMY of the binary format. Each entry names a
-/// PART of the artifact and holds facts about that part. The rule that settles
-/// placement is in TAXONOMY.md: a directory holds facts about a part of the
-/// format, never facts about what the contents of that part MEAN.
-///   "the import table has three entries"  -> symbols
-///   "it imports GetProcAddress"           -> micro-behaviors/
-///   "its exports impersonate version.dll" -> objectives/ (sideload)
-///   "those exports are libcurl's ABI"     -> well-known/lib/
-const ALLOWED_METADATA_BINARY: &[&str] = &[
-    // -- the format's parts -------------------------------------------------
-    "header",      // Machine, characteristics, timestamps, entry point, malformed fields
-    "section",     // Sections: names, count, size, entropy, permissions, alignment
-    "symbols",     // Shape of the import/export/symbol tables (counts, ordinals, stripping)
-    "code",        // The code itself: basic blocks, functions, complexity, code size
-    "instruction", // Instruction-level patterns (indirect calls, CPUID)
-    "resource",    // Embedded resources
-    "linking",     // Dynamic dependencies, RPATH/RUNPATH, delay-load
-    "debug",       // Debug directories and symbol files (PDB, DWARF)
-    "layout",      // Whole-file structure: overlay, embedded payloads, bundles
-    "bundle",      // Bundle-format structure (Info.plist, CFBundleIdentifier, XPC, launchd)
-    "provenance",  // Build origin: toolchain/compiler markers, source-tree and VCS idents
-];
-
-/// Allowed subdirectories in metadata/document/
-///
-/// Document internals — traits that require document parsing (OLE, OOXML, PDF objects).
-/// Binary parsing belongs in binary/, file identification in file/.
-const ALLOWED_METADATA_DOCUMENT: &[&str] = &[
-    "chm",    // Compiled HTML Help (ITSF/ITSP/PMGL)
-    "html",   // HTML structure
-    "office", // Office documents (VBA, OOXML, ActiveMime)
-    "ole",    // OLE compound documents
-    "pdf",    // PDF structure
-    "rtf",    // RTF analysis
-];
-
-/// Allowed subdirectories in metadata/file/
-///
-/// File-level observables — properties visible without deep parsing.
-/// These are primarily component traits used as building blocks in composite rules.
-const ALLOWED_METADATA_FILE: &[&str] = &[
-    "archive",           // Member counts of the archive itself
-    "attribution",       // Source authorship, attribution, and license observations
-    "catalog",           // File/catalog identity and generated registries
-    "comment",           // Comment volume and span
-    "encoding",          // Encoded content representation without a decoding operation
-    "entropy",           // Whole-file byte entropy; decoded-image measurements stay in image/
-    "extension",         // File extension classification
-    "format",            // Text/data format identification (JSON, makefile)
-    "function",          // Shape of the functions the parser recovered
-    "invisible-unicode", // Invisible Unicode text properties
-    "import",            // How many distinct modules the file imports
-    "line",              // Line geometry: one-liners, very long lines, line counts
-    "literal",           // Literal collections, such as long numeric arrays
-    "magic",             // Magic byte signatures
-    "text-distribution", // Whole-file character, token, and text distributions
-    "naming",            // How names are formed (numeric suffixes, single-char ratio)
-    "padding",           // Runs of repeated filler: whitespace, uppercase, blank lines
-    "parent",            // Type of the file an anonymous leaf is part of
-    "policy",            // Policy/config text identities
-    "profile",           // Text profile and wrapper shapes
-    "size",              // Degenerate file size and shape: tiny scripts, sparse strings
-    "string",            // Neutral string identities
-    "system-info",       // System-information field-name vocabulary in file content
-    "text-distribution", // Whole-file character and token distributions
-];
-
-/// Allowed subdirectories in metadata/image/
-///
-/// Image-specific neutral measurements. File identity (PNG/JPEG magic,
-/// extension) belongs in metadata/file/. Document container image references
-/// belong in metadata/document/. Embedded creation provenance (C2PA content
-/// credentials) needs the container parsed, so it lives under
-/// metadata/binary/provenance/ with the other structure-derived facts.
-const ALLOWED_METADATA_IMAGE: &[&str] = &[
-    "pixel",    // Measurements over the decoded pixels (entropy, histogram, channels, edges)
-    "segment",  // Size and shape of the container's own metadata segments (JPEG COM, APP1)
-    "trailing", // Bytes carried past the end of the image proper (after EOI / IEND)
-];
-
-/// Allowed subdirectories in metadata/font/
-///
-/// Font container structure, as reported by filefacts's sfnt/WOFF/EOT walk:
-/// which container it is, whether the table directory is self-consistent, and
-/// whether every byte in the file is claimed by a table. Legacy console-font
-/// signatures such as CPI/PSF headers are file-format markers under
-/// metadata/file/format/console-font; they do not describe this table-level
-/// structure. Neutral measurements only — the masquerade and stowaway
-/// *objectives* built on them live under `objectives/evasion/masquerade/` and
-/// `objectives/anti-static/`.
-/// Allowed subdirectories in metadata/media/
-///
-/// Shared structural facts for every passive container that can carry a
-/// payload — fonts, images, audio, video. filefacts reports which bytes each
-/// format's own structure accounts for; these describe the remainder. Neutral
-/// measurements only, as with `font/`: the masquerade and stowaway objectives
-/// built on them live under `objectives/`.
-const ALLOWED_METADATA_MEDIA: &[&str] = &[
-    "container", // Container identity and whether its structure is self-consistent
-    "layout",    // Byte coverage: holes, trailing data, and what fills them
-];
-
-const ALLOWED_METADATA_FONT: &[&str] = &[
-    "container", // Parsed sfnt/WOFF/EOT identity and header/table-directory validity
-    "layout",    // Byte coverage: gaps, trailing data, oversized private tables
-];
-
-/// Allowed subdirectories in metadata/lang/
-///
-/// Language, compiler, and encoding detection.
-/// Build orchestration (cmake, docker, CI/CD) belongs in build/, not here.
-const ALLOWED_METADATA_LANG: &[&str] = &[
-    "charset",             // Character repertoires and ordered alphabets
-    "country",             // Country code and geographic selector evidence
-    "translation",         // Localization message and translation catalogs
-    "compiled",            // Compiled language detection
-    "compiler",            // Compiler identification
-    "encoding",            // Text encoding of source/strings (unicode, wide)
-    "generated",           // Emitted by a code generator rather than hand-written
-    "runtime",             // Language runtime markers left in a compiled binary
-    "go-build",            // Go build specifics
-    "javascript-features", // JavaScript language features
-    "linking",             // Linker properties
-    "locale",              // Localization resources and locale-specific keyword tables
-    "natural",             // Natural-language and writing-script detection (English, Han)
-    "optimization",        // Optimization flags
-    "scripted",            // Scripted language detection
-    "security",            // Language security features
-    "shebang",             // Shebang detection
-    "source",              // Source language identification
-    "upstream",            // Belongs to a recognized upstream project tree
-    "version",             // Language version detection
-];
-
-/// Allowed subdirectories in metadata/package/
-///
-/// Package ecosystem metadata and project quality indicators.
-/// Behavioral supply-chain detection belongs in objectives/supply-chain/, not here.
-const ALLOWED_METADATA_PACKAGE: &[&str] = &[
-    "config",         // Configuration file detection
-    "completeness",   // Whether the package carries the trappings of a maintained project
-    "contributors",   // Contributor metadata
-    "dependencies",   // Dependency analysis
-    "documentation",  // Documentation presence
-    "error-handling", // Error handling patterns
-    "files",          // File counts and types
-    "help",           // Help/usage interface
-    "integrity",      // Checksums, lockfile hashes, and signature-manifest agreement
-    "keywords",       // Package keywords
-    "license",        // License detection
-    "logging",        // Logging patterns
-    "maintainers",    // Maintainer counts
-    "manager",        // Package-manager fingerprints (homebrew, composer)
-    // Manifest fields, each at the ML-visible level rather than buried under a
-    // `manifest/` container: its former siblings (keywords, license, scripts,
-    // dependencies) are manifest fields too, so the level separated nothing
-    // while spending the last visible segment.
-    "agent-skill",    // Agent skill manifests (SKILL.md frontmatter and friends)
-    "author",         // Manifest author field
-    "cargo-windows",  // Cargo manifest Windows-specific fields
-    "compat",         // Declared compatibility fields
-    "description",    // Manifest description field
-    "ecosystem",      // Ecosystem-identifying manifest fields
-    "empty",          // Absent or empty manifest fields
-    "entrypoint",     // Declared entry point (main, bin, exports)
-    "freeform",       // Unconstrained manifest text fields
-    "homepage",       // Manifest homepage field
-    "injective",      // Manifest fields carrying injected content
-    "inline-script",  // Scripts written inline in a manifest field
-    "name",           // Manifest name field
-    "placeholder",    // Unedited placeholder field values
-    "publishing",     // Publishing and registry fields
-    "pypi",           // PyPI-specific manifest fields
-    "repository",     // Manifest repository field
-    "runtime",        // Declared runtime/engine fields
-    "security-label", // Declared security labels
-    "tracking",       // Analytics/tracking declarations
-    "vendor",         // Vendor-identifying manifest fields
-    "version",        // Manifest version field
-    "workspace",      // Workspace/monorepo manifest fields
-    "metrics",        // Code metrics
-    "scaffold",       // Unedited `npm init` scaffolding published as-is
-    "scripts",        // Package scripts
-    "testing",        // Testing detection
-    "versioning",     // Version detection
-];
-
-/// Allowed subdirectories in metadata/permission/
-///
-/// Declared permission and extension authority metadata. Provider/ecosystem
-/// belongs in filenames (browser.yaml, vscode.yaml), not directories.
-/// Behavioral abuse chains belong in objectives/.
-const ALLOWED_METADATA_PERMISSION: &[&str] = &[
-    "activation",    // Auto-activation and lifecycle triggers
-    "active-tab",    // Browser activeTab authority
-    "alarm",         // Timers/alarms extension authority
-    "bookmark",      // Bookmark access authority
-    "capture",       // Screen, tab, media, and display capture authority
-    "clipboard",     // Clipboard read/write authority
-    "cookie",        // Cookie read/write/watch authority
-    "debugger",      // Browser/debugger attachment authority
-    "dom",           // Page DOM script/style injection authority
-    "download",      // Download API authority
-    "extension-api", // Generic extension host API context markers
-    "extension-id",  // Extension identifier lists/maps
-    "history",       // Browser history/top-sites authority
-    "host",          // Host/origin authority and broad host access
-    "identity",      // OAuth and identity permission declarations
-    "management",    // Extension-management authority
-    "manifest",      // Extension manifest structure and manifest-only fields
-    "network",       // Request interception/filtering/modification authority
-    "prose",         // Permission-request wording as it appears to the user
-    "offscreen",     // Offscreen document authority
-    "runtime",       // Runtime lifecycle callbacks and extension context
-    "storage",       // Extension storage authority
-    "telemetry",     // Extension telemetry/event reporting authority
-    "uri",           // URI handler and OAuth callback authority
-    "workspace",     // Workspace/file access authority
-];
-
-/// Allowed subdirectories in metadata/signature/
-///
-/// The first four are trust states the engine fills (`analyzers::signature`);
-/// a trait there builds only on findings in the same state. The rest describe
-/// signatures without vouching for a signer. Vendor identification by
-/// non-signature means belongs in vendor/, not here.
-const ALLOWED_METADATA_SIGNATURE: &[&str] = &[
-    "verified",       // Verified to a pinned root; the only state suppressions may cite
-    "self-signed",    // Verifies, but nothing vouches for the certificate
-    "unverified",     // Unpinned CA, or no verdict reachable
-    "invalid",        // Bad signature or tampered file, and the verdicts on them
-    "absent",         // No signature where one is expected
-    "ad-hoc",         // Mach-O ad-hoc: integrity without identity
-    "claim",          // Signer names matched as text; proves nothing
-    "certificate",    // Certificate properties: key strength, pinned compromised certs
-    "entitlements",   // Code entitlements (macOS/iOS, Android)
-    "code-directory", // Identifiers claimed inside Apple CodeDirectory
-    "resource",       // Code-signature resource manifest structure
-    "script",         // Script signature-block markers; they do not verify trust
 ];
 
 /// Validates that only known subdirectories exist in taxonomy tiers.
@@ -1807,20 +1533,18 @@ pub(crate) fn validate_directory_structure(traits_path: &Path) -> Result<(), Vec
         }
     }
 
-    // Check metadata/ subdirectory whitelists
-    let metadata_checks: &[(&str, &[&str])] = &[
-        ("binary", ALLOWED_METADATA_BINARY),
-        ("document", ALLOWED_METADATA_DOCUMENT),
-        ("file", ALLOWED_METADATA_FILE),
-        ("font", ALLOWED_METADATA_FONT),
-        ("image", ALLOWED_METADATA_IMAGE),
-        ("media", ALLOWED_METADATA_MEDIA),
-        ("lang", ALLOWED_METADATA_LANG),
-        ("package", ALLOWED_METADATA_PACKAGE),
-        ("permission", ALLOWED_METADATA_PERMISSION),
-        ("signature", ALLOWED_METADATA_SIGNATURE),
-    ];
-    for (category, allowed) in metadata_checks {
+    // Check metadata/ subdirectories: a category or branch with no entry in
+    // METADATA_CHILDREN may hold no subdirectories.
+    for category in ALLOWED_METADATA.iter().copied().chain(
+        METADATA_CHILDREN
+            .iter()
+            .map(|&(c, _)| c)
+            .filter(|c| c.contains('/')),
+    ) {
+        let allowed = METADATA_CHILDREN
+            .iter()
+            .find(|&&(c, _)| c == category)
+            .map_or(&[][..], |&(_, a)| a);
         let cat_path = traits_path.join(format!("metadata/{}", category));
         if let Ok(entries) = std::fs::read_dir(&cat_path) {
             for entry in entries.flatten() {
@@ -1831,7 +1555,9 @@ pub(crate) fn validate_directory_structure(traits_path: &Path) -> Result<(), Vec
                             "Unknown metadata/{}/{}\n  \
                              This rule is misplaced according to TAXONOMY.md.\n  \
                              See the metadata boundary rubric in TAXONOMY.md for placement guidance.\n  \
-                             There is almost certainly a better existing directory for this trait.",
+                             There is almost certainly a better existing directory for this trait.\n  \
+                             A reviewed new branch needs an entry in METADATA_CHILDREN \
+                             (src/capabilities/validation/directory_whitelist.rs).",
                             category, dir_name
                         ));
                     }
@@ -1846,6 +1572,9 @@ pub(crate) fn validate_directory_structure(traits_path: &Path) -> Result<(), Vec
         Err(errors)
     }
 }
+
+mod metadata;
+use metadata::{ALLOWED_METADATA, METADATA_CHILDREN};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

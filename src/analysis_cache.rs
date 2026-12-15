@@ -1019,8 +1019,8 @@ fn options_hash_with(
     // standalone `rizin` on/off flag is gone and `recovery=` carries the policy.
     // v=30: filefacts 3.0 renamed people, hash, summary and archive-member keys
     // (schema v11); older reports carry the old names.
-    // v=31: engine-emitted ids follow the taxonomy (`metadata/file/encoding::
-    // base64-decoded-<type>`, `metadata/file/format/installer::inno-setup-*`),
+    // v=31: engine-emitted ids follow the taxonomy (`metadata/encoding::
+    // base64-decoded-<type>`, `metadata/installer/layout::inno-setup-*`),
     // `structure` is no longer populated and partial extraction is the
     // `extraction-partial` analysis gap; older reports carry the old ids.
     // v=32: canonical child containment and universal child-composite evaluation.

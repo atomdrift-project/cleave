@@ -669,10 +669,7 @@ fn test_detect_base64_zip_is_metadata_and_still_analyzes_members() {
     let info = make_string_info(&encoded);
     let entries = detect_base64_binary("assets.js", &info, 0, &test_mapper());
     let carrier = &entries[0].findings[0];
-    assert_eq!(
-        carrier.id.as_ref(),
-        "metadata/file/encoding::base64-decoded-zip"
-    );
+    assert_eq!(carrier.id.as_ref(), "metadata/encoding::base64-decoded-zip");
     assert_eq!(carrier.crit, Criticality::Notable);
     assert!(carrier.attack.is_none());
     assert!(
@@ -694,10 +691,7 @@ fn test_detect_base64_rar_is_archive_metadata() {
     let info = make_string_info(&encoded);
     let entries = detect_base64_binary("recipe.yaml", &info, 0, &test_mapper());
     let carrier = &entries[0].findings[0];
-    assert_eq!(
-        carrier.id.as_ref(),
-        "metadata/file/encoding::base64-decoded-rar"
-    );
+    assert_eq!(carrier.id.as_ref(), "metadata/encoding::base64-decoded-rar");
     assert_eq!(carrier.crit, Criticality::Notable);
     assert!(carrier.attack.is_none());
 }

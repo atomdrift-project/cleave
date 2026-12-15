@@ -325,7 +325,7 @@ pub(crate) fn find_hostile_composites_with_too_few_notable_legs(
 /// Two details the naive `format!("{dir}::")` prefix missed, both of which made
 /// a referenced component look orphaned:
 /// * the reference is usually written with a trailing slash
-///   (`metadata/file/catalog/identity/`), which turned the prefix into
+///   (`metadata/catalog/identity/`), which turned the prefix into
 ///   `.../identity/::` and matched nothing;
 /// * a directory also covers traits in its *sub*directories, which a `::`-only
 ///   prefix never matched.

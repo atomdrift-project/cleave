@@ -12,12 +12,25 @@
 //! Example: `O₄(CaLaPC)H₂(DbPo)` means:
 //! - O₄: 4 unique objective categories (Ca, La, P, C)
 //! - H₂: 2 unique micro-behavior categories (Db, Po)
+//!
+//! Directories in [`EXCLUDED`] are left out entirely: they neither count
+//! toward their parent's isotope nor get an element.
 
 mod elements;
 
 use crate::types::{Criticality, Finding};
 use elements::{HYDROGEN_MICRO, MENDELEVIUM, OXYGEN, POTASSIUM, THORIUM, category_to_element};
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Second-level directories left out of the formula. Their traits describe a
+/// file's name, location and raw content shape, not what it does, so they
+/// would add noise to a behavioral fingerprint. Rule packs that still carry
+/// the retired `file` and `filename` directories get the same formula.
+const EXCLUDED: [(&str, &str); 3] = [
+    ("metadata", "file"),
+    ("metadata", "filename"),
+    ("metadata", "path"),
+];
 
 /// The formula for a file's findings: notable-or-higher findings, aggregated
 /// by directory, or `None` when there are none.
@@ -107,7 +120,7 @@ fn generate_formula<'a>(findings: impl Iterator<Item = &'a FindingInput>) -> Str
 
     for finding in findings {
         let parts: Vec<&str> = finding.id.split('/').collect();
-        if parts.len() < 2 {
+        if parts.len() < 2 || EXCLUDED.contains(&(parts[0], parts[1])) {
             continue;
         }
 
@@ -130,17 +143,7 @@ fn generate_formula<'a>(findings: impl Iterator<Item = &'a FindingInput>) -> Str
         }
 
         // Find subcategory element from second-level directory
-        if let Some(element) = category_to_element(parts[1]) {
-            // Skip if this is a top-level element symbol
-            if element.symbol == OXYGEN.symbol
-                || element.symbol == HYDROGEN_MICRO.symbol
-                || element.symbol == MENDELEVIUM.symbol
-                || element.symbol == POTASSIUM.symbol
-                || element.symbol == THORIUM.symbol
-            {
-                continue;
-            }
-
+        if let Some(element) = category_to_element(parts[0], parts[1]) {
             let entry = group.subcategories.entry(element.symbol).or_default();
 
             // Track unique third-level+ paths for subcategory isotope
@@ -254,42 +257,68 @@ mod tests {
 
     #[test]
     fn test_generate_formula() {
+        let input = |id: &str, severity| FindingInput {
+            id: id.to_string(),
+            severity,
+        };
         let findings = [
-            FindingInput {
-                id: "objectives/lateral-movement/supply-chain/npm".to_string(),
-                severity: Severity::Suspicious,
-            },
-            FindingInput {
-                id: "objectives/execution/interpreter/script".to_string(),
-                severity: Severity::Notable,
-            },
-            FindingInput {
-                id: "micro-behaviors/fs/file".to_string(),
-                severity: Severity::Notable,
-            },
-            FindingInput {
-                id: "metadata/quality".to_string(),
-                severity: Severity::Notable,
-            },
-            FindingInput {
-                id: "metadata/quality/npm".to_string(),
-                severity: Severity::Notable,
-            },
+            input(
+                "objectives/lateral-movement/supply-chain/npm",
+                Severity::Suspicious,
+            ),
+            input("objectives/execution/interpreter/script", Severity::Notable),
+            input("micro-behaviors/fs/file", Severity::Notable),
+            input("micro-behaviors/network/dns", Severity::Notable),
+            input("metadata/signature/absent", Severity::Notable),
+            input("metadata/signature/certificate", Severity::Notable),
+            // Excluded: no element, and no part in Md's isotope.
+            input("metadata/file/entropy", Severity::Notable),
+            input("metadata/filename/brand", Severity::Hostile),
+            input("metadata/path/system", Severity::Hostile),
         ];
 
-        let formula = generate_formula(findings.iter());
-        // New format: O₂(LaXe)H(F)Md₂(Au₂)
-        // - O₂ with La (lateral-movement, suspicious) and Xe (execution, notable)
-        // - H with F (fs)
-        // - Md₂ with Au₂ (quality x2)
-        assert!(formula.contains("O₂")); // 2 objectives
-        assert!(formula.contains('(')); // Has parentheses for subcategories
-        assert!(formula.contains("La")); // lateral-movement
-        assert!(formula.contains("Xe")); // execution
-        assert!(formula.contains('H')); // Micro-behaviors
-        assert!(formula.contains('F')); // fs
-        assert!(formula.contains("Md")); // Metadata
-        assert!(formula.contains("Au")); // quality
+        // La sorts before Xe by severity; equal severities sort by symbol.
+        assert_eq!(generate_formula(findings.iter()), "O₂(LaXe)H₂(FN)Md(Si₂)");
+    }
+
+    #[test]
+    fn excluded_directories_alone_produce_no_formula() {
+        let findings = [FindingInput {
+            id: "metadata/filename/brand".to_string(),
+            severity: Severity::Hostile,
+        }];
+        assert_eq!(generate_formula(findings.iter()), "");
+    }
+
+    /// Every second-level directory in a traits source tree has an element
+    /// unless it is excluded. Runs only when `CLEAVE_TRAITS_DIR` points at a
+    /// source checkout: installed rule packs have no directory tree.
+    #[test]
+    fn traits_tree_directories_have_elements() {
+        let Some(root) = std::env::var_os("CLEAVE_TRAITS_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let subdirs = |dir: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let mut missing = Vec::new();
+        for top in ["objectives", "micro-behaviors", "metadata", "well-known"] {
+            for sub in subdirs(&root.join(top)) {
+                if !EXCLUDED.contains(&(top, sub.as_str()))
+                    && category_to_element(top, &sub).is_none()
+                {
+                    missing.push(format!("{top}/{sub}"));
+                }
+            }
+        }
+        missing.sort();
+        assert!(missing.is_empty(), "no formula element for: {missing:?}");
     }
 }
 

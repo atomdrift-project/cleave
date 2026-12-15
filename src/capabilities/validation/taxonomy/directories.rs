@@ -316,6 +316,41 @@ pub(crate) fn find_metadata_content_dirs(trait_dirs: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Rules under `metadata/path/` that read more than the scanned file's path.
+///
+/// `metadata/path` describes a file's name and location as the matcher sees
+/// them: `base`, `dir`, and `ext`. A rule that also reads the bytes says
+/// something about the content and belongs with what that content shows. A
+/// reference to another rule is judged where that rule lives, and suppressors
+/// (`unless:`, `downgrade:`) may read anything.
+///
+/// Returns the offending rule IDs, sorted.
+#[must_use]
+pub(crate) fn find_metadata_path_content_rules(
+    traits: &[TraitDefinition],
+    composites: &[CompositeTrait],
+) -> Vec<String> {
+    let in_path = |id: &str| id.starts_with("metadata/path/") || id.starts_with("metadata/path::");
+    let atoms = traits
+        .iter()
+        .filter(|t| in_path(&t.id) && !t.r#if.reads_only_scanned_path())
+        .map(|t| t.id.clone());
+    let rules = composites
+        .iter()
+        .filter(|r| {
+            in_path(&r.id)
+                && r.all
+                    .iter()
+                    .chain(r.any.iter())
+                    .flatten()
+                    .any(|c| c.trait_references().is_empty() && !c.reads_only_scanned_path())
+        })
+        .map(|r| r.id.clone());
+    let mut violations: Vec<String> = atoms.chain(rules).collect();
+    violations.sort();
+    violations
+}
+
 /// Reject definitions under the retired `metadata/file/string/` namespace.
 #[must_use]
 pub(crate) fn find_new_metadata_file_string_ids(rule_ids: &[String]) -> Vec<String> {
@@ -488,8 +523,8 @@ pub(crate) fn find_sibling_name_restatement(
 #[test]
 fn retired_sibling_exceptions_are_reported() {
     let dirs = [
-        "metadata/file/profile/network",
-        "metadata/file/profile/network-process",
+        "metadata/lang/source/literal/string/term/network",
+        "metadata/lang/source/literal/string/term/network-process",
         "objectives/command-and-control/backdoor/webshell/request/command",
         "objectives/command-and-control/backdoor/webshell/request/command-output",
         "objectives/execution/payload/file-exec/command/fetch",

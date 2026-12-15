@@ -935,6 +935,13 @@ pub(crate) const VALIDATOR_SPECS: &[ValidatorSpec] = &[
         fix: "Move the rules under an allowed subdirectory (see TAXONOMY.md).",
     },
     ValidatorSpec {
+        id: "metadata-path-content",
+        category: ValidatorCategory::Policy,
+        display_id: "meta-path-content",
+        description: "A metadata/path/ rule reads the file's bytes, not just its name, directories, or extension.",
+        fix: "Move the rule to the subject its content shows: a magic under metadata/magic/ or a format under metadata/format/, a quoted pathname with the resource it names, or a single project's file under well-known/ (see TAXONOMY.md).",
+    },
+    ValidatorSpec {
         id: "duplicate-second-level-dir",
         category: ValidatorCategory::Policy,
         display_id: "dup-2nd-dir",

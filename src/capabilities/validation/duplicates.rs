@@ -552,7 +552,7 @@ pub(crate) fn find_duplicate_inline_exclusions(
             String::new()
         };
         warnings.push(format!(
-            "Inline unless: exclusion '{}' is duplicated across {} files:\n   {}{}\n   → Action: define one shared atom (e.g. under metadata/file/extension/) and reference it via `- id:` in each unless block — or delete the guard if the matched file type is never processed (e.g. unknown extensions cleave skips).",
+            "Inline unless: exclusion '{}' is duplicated across {} files:\n   {}{}\n   → Action: define one shared atom (e.g. under metadata/path/ext/) and reference it via `- id:` in each unless block — or delete the guard if the matched file type is never processed (e.g. unknown extensions cleave skips).",
             display,
             files.len(),
             sample.join("\n   "),

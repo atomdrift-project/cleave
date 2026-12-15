@@ -20,7 +20,7 @@ pub(crate) const BROAD_FILETYPE_ALLOWLIST: &[&str] = &[
     // atom applies to any script language the engine finds quoted in a file.
     // `for: [scripts]` keeps carved binaries out: a PE inside a PDF is a
     // payload, not an example.
-    "value:metadata/file/parent/",
+    "value:metadata/parent/",
     // Shared XOR AST productions are portable across the explicitly scoped
     // grammars. Lua exponentiation and other grammars are excluded; Swift has
     // its own production. One canonical predicate avoids per-language copies.
@@ -31,7 +31,7 @@ pub(crate) const BROAD_FILETYPE_ALLOWLIST: &[&str] = &[
     // GIF byte-zero magic has the same meaning under a GIF, PHP/ASP, or
     // mistyped source identity. The canonical hex matcher must retain all
     // original header consumers without relying on extracted text offsets.
-    "hex:metadata/file/magic/identity/gif.yaml",
+    "hex:metadata/magic/identity/gif.yaml",
     // Opening PHP tags are byte delimiters, including when a newline makes
     // the tag too short for a media string extractor. Only this reviewed
     // marker file may scan the original bytes across passive carriers.

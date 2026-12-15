@@ -5,8 +5,8 @@ use std::{io::Write, process::Command};
 fn partial_archive_flags_the_analysis_and_retains_readable_members() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    std::fs::create_dir_all(root.join("metadata/filename/identity")).unwrap();
-    std::fs::write(root.join("metadata/filename/identity/control.yaml"),
+    std::fs::create_dir_all(root.join("metadata/path/base/identity")).unwrap();
+    std::fs::write(root.join("metadata/path/base/identity/control.yaml"),
         "defaults:\n  platforms: [unix, windows]\n  for: [text]\ntraits:\n- id: control\n  desc: Control filename\n  crit: notable\n  if: {type: basename, exact: control}\n").unwrap();
     let mut whole = Vec::new();
     {

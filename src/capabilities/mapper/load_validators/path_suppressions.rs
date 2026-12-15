@@ -19,16 +19,6 @@ struct PathOnly<'a> {
 }
 
 impl<'a> PathOnly<'a> {
-    fn path_condition(condition: &Condition) -> bool {
-        match condition {
-            Condition::Path(_) => true,
-            Condition::Kv(q) => matches!(
-                q.path.as_str(),
-                "file.basename" | "file.filename" | "file.path" | "file.stem" | "file.extension"
-            ),
-            _ => false,
-        }
-    }
     fn insert(&mut self, id: &str, crit: Criticality) -> bool {
         if !self.ids.insert(id.to_owned()) {
             return false;
@@ -60,7 +50,7 @@ impl<'a> PathOnly<'a> {
     }
     fn weight(&self, condition: &Condition, parent_exception: bool) -> usize {
         match condition {
-            c if Self::path_condition(c) => 1,
+            c if c.reads_only_scanned_path() => 1,
             Condition::Trait { id } if id.contains("::") => usize::from(self.ids.contains(id)),
             Condition::Trait { id } if id.contains('/') => {
                 let dirs = if parent_exception {
@@ -113,7 +103,7 @@ impl<'a> PathOnly<'a> {
         out: &mut HashSet<String>,
         visited: &mut HashSet<String>,
     ) {
-        if Self::path_condition(condition) {
+        if condition.reads_only_scanned_path() {
             out.insert(format!("inline:{condition:?}"));
             return;
         }
@@ -166,7 +156,7 @@ pub(super) fn path_only_suppressions<'a>(input: &'a ValidationInput<'a>) -> Repo
         ..Default::default()
     };
     for rule in input.trait_definitions {
-        if PathOnly::path_condition(&rule.r#if) {
+        if rule.r#if.reads_only_scanned_path() {
             paths.atomic.insert(rule.id.clone());
             paths.insert(&rule.id, rule.crit);
         }

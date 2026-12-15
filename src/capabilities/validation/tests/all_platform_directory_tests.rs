@@ -19,7 +19,7 @@ fn all_scope_checks_atoms_and_composites_with_directory_boundaries() {
             "micro-behaviors/communications/url/host/nested::syntax",
             vec![Platform::All],
         ),
-        make_trait("metadata/filename::readme-basename", vec![Platform::All]),
+        make_trait("metadata/path/base::readme-basename", vec![Platform::All]),
         make_trait("metadata/registry-impostor::age", vec![Platform::All]),
         make_trait("well-known/lib/crypto/ece::api", vec![Platform::All]),
         make_trait(
@@ -30,7 +30,8 @@ fn all_scope_checks_atoms_and_composites_with_directory_boundaries() {
     ];
     let rules = vec![
         CompositeTrait {
-            id: "metadata/file/profile/source-indications::alternatives".to_string(),
+            id: "metadata/lang/source/literal/string/term/source-indications::alternatives"
+                .to_string(),
             platforms: vec![Platform::All],
             ..Default::default()
         },
@@ -66,8 +67,8 @@ fn all_scope_checks_atoms_and_composites_with_directory_boundaries() {
         ids,
         vec![
             "age",
-            "metadata/file/profile/source-indications::alternatives",
-            "metadata/filename::readme-basename",
+            "metadata/lang/source/literal/string/term/source-indications::alternatives",
+            "metadata/path/base::readme-basename",
             "metadata/registry-impostor::age",
             "objectives/persistence/login::entry",
             "objectives/supply-chain/security-hold-impostor::entry",

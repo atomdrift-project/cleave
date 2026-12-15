@@ -1070,7 +1070,7 @@ composite_rules:
 
 /// Cross-scope downgrade pass — the central behavior used to demote
 /// per-file findings (e.g. `cookies-get-all`) when a container-level
-/// gate (e.g. `metadata/file/format/browser-extension::mozilla-extension`) is in
+/// gate (e.g. `metadata/format/browser-extension::mozilla-extension`) is in
 /// scope. The mapper builds findings from per-file evaluation only;
 /// the gate lives in `extra_findings`.
 #[allow(clippy::expect_used)]

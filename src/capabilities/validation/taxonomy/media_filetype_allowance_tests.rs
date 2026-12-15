@@ -8,10 +8,10 @@ fn gif_header_allowance_is_exact_file_and_hex_only() -> anyhow::Result<()> {
         "id: gif-header\ndesc: GIF signature\ncrit: baseline\nconf: 0.99\nfor: [gif, php, asp, data, javascript, python]\nif:\n  type: hex\n  pattern: 47 49 46 38 (37|39) 61\n  offset: 0\n",
     )?;
     for (path, permitted) in [
-        ("/traits/metadata/file/magic/identity/gif.yaml", true),
-        ("/traits/metadata/file/magic/identity/gif.yaml-extra", false),
-        ("/traits/other/metadata/file/magic/identity/gif.yaml", false),
-        ("/traits/metadata/file/magic/identity/traits.yaml", false),
+        ("/traits/metadata/magic/identity/gif.yaml", true),
+        ("/traits/metadata/magic/identity/gif.yaml-extra", false),
+        ("/traits/other/metadata/magic/identity/gif.yaml", false),
+        ("/traits/metadata/magic/identity/traits.yaml", false),
     ] {
         let sources = HashMap::from([(hex.id.clone(), path.to_string())]);
         assert_eq!(

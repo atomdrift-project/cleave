@@ -249,6 +249,7 @@ const BANNED_SEGMENT_EXCEPTIONS: &[&str] = &[
     "well-known/app/data",  // Databases and data-platform applications
     "well-known/lib/data",  // Data-layer libraries
     "metadata/binary/code", // Executable bytes and code structure
+    "metadata/path/base",   // Final path element, as Go's path.Base
     "well-known/tool",      // Named tool catalog
     "well-known/tool/detection",
 ];
@@ -1326,6 +1327,9 @@ mod metadata_file_string_tests;
 
 #[cfg(test)]
 mod metadata_file_literal_tests;
+
+#[cfg(test)]
+mod metadata_path_content_tests;
 
 #[cfg(test)]
 mod parent_duplicate_tests;

@@ -14,7 +14,7 @@ fn text_whole_file_base64_binary_is_analyzed_without_promoting_examples() {
     assert!(report.files.iter().any(|file| {
         file.findings
             .iter()
-            .any(|finding| finding.id == "metadata/file/encoding::base64-decoded-gz")
+            .any(|finding| finding.id == "metadata/encoding::base64-decoded-gz")
     }));
 
     let prose = format!("Example payload:\n{encoded}\n");

@@ -13,9 +13,15 @@ fn write_catalog(root: &Path, namespace: &str, count: usize) {
     let mut yaml = String::from(
         "defaults:\n  platforms: [unix, windows]\n  for: [text]\n  crit: notable\ntraits:\n",
     );
+    // metadata/path/ rules may read only the scanned path.
+    let kind = if namespace == "metadata/path" || namespace.starts_with("metadata/path/") {
+        "basename"
+    } else {
+        "text"
+    };
     for index in 0..count {
         yaml.push_str(&format!(
-            "  - id: reviewed-property-{index}\n    desc: Reviewed static property {index}\n    conf: 0.9\n    if: {{type: text, exact: {marker}_property_{index:04}}}\n"
+            "  - id: reviewed-property-{index}\n    desc: Reviewed static property {index}\n    conf: 0.9\n    if: {{type: {kind}, exact: {marker}_property_{index:04}}}\n"
         ));
     }
     std::fs::write(leaf.join("catalog.yaml"), yaml).unwrap();
@@ -47,7 +53,7 @@ fn directory_budget() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         let temp = tempfile::tempdir().unwrap();
-        write_catalog(temp.path(), "metadata/file/naming", 1000);
+        write_catalog(temp.path(), "metadata/catalog/network", 1000);
         let (_, stderr) = validate(temp.path());
         stderr
             .lines()
@@ -63,11 +69,11 @@ fn directory_budget() -> usize {
 fn former_exempt_catalogs_accept_the_budget_and_reject_one_more() {
     let budget = directory_budget();
     for namespace in [
-        "metadata/file/naming",
-        "metadata/filename",
-        "metadata/path",
+        "metadata/catalog/network",
+        "metadata/path/base",
+        "metadata/path/dir",
         "metadata/archive/member/filename",
-        "metadata/file/archive",
+        "metadata/catalog/package",
         "metadata/package/dependencies/manifest/identity",
         "micro-behaviors/data/decode/base64",
         "micro-behaviors/fs/file/copy",
@@ -114,10 +120,10 @@ fn artifact_subject_roots_are_admitted_with_narrow_platform_contracts() {
     for (namespace, portable, accepted) in [
         ("metadata/archive/member/filename", false, true),
         ("metadata/archive/layout", true, false),
-        ("metadata/filename", false, true),
-        ("metadata/filename", true, false),
-        ("metadata/path", false, true),
-        ("metadata/path", true, false),
+        ("metadata/path/base", false, true),
+        ("metadata/path/base", true, false),
+        ("metadata/path/dir", false, true),
+        ("metadata/path/dir", true, false),
         ("metadata/arch", true, false),
         ("metadata/registry", true, true),
         ("metadata/not-an-artifact-subject", false, false),

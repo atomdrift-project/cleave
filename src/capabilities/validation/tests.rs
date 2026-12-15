@@ -674,14 +674,14 @@ mod stale_filetype_allowlist {
 
     #[test]
     fn only_over_cap_matchers_in_the_reviewed_file_keep_its_exemption() -> anyhow::Result<()> {
-        let entry = "hex:metadata/file/magic/identity/gif.yaml";
+        let entry = "hex:metadata/magic/identity/gif.yaml";
         let mut rule: TraitDefinition = crate::yaml::from_str(
             "id: header\ndesc: GIF signature\ncrit: baseline\nconf: 0.99\nfor: [gif, php, asp, data]\nif: {type: hex, pattern: '47 49 46 38', offset: 0}\n",
         )?;
         let root = Path::new("/rules");
         let mut sources = HashMap::from([(
             rule.id.clone(),
-            "/rules/metadata/file/magic/identity/gif.yaml".into(),
+            "/rules/metadata/magic/identity/gif.yaml".into(),
         )]);
         let is_stale = |rule: &TraitDefinition, sources: &HashMap<String, String>| {
             find_stale_filetype_allowlist_entries(std::slice::from_ref(rule), sources, root)
@@ -691,12 +691,12 @@ mod stale_filetype_allowlist {
         assert!(!is_stale(&rule, &sources));
         sources.insert(
             rule.id.clone(),
-            "/rules/other/metadata/file/magic/identity/gif.yaml".into(),
+            "/rules/other/metadata/magic/identity/gif.yaml".into(),
         );
         assert!(is_stale(&rule, &sources));
         sources.insert(
             rule.id.clone(),
-            "/rules/metadata/file/magic/identity/gif.yaml".into(),
+            "/rules/metadata/magic/identity/gif.yaml".into(),
         );
         let hex = rule.r#if.clone();
         rule.r#if = crate::yaml::from_str::<Condition>("type: raw\nsubstr: GIF8")?;

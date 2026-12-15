@@ -5,10 +5,10 @@ use crate::capabilities::validation::{
     MAX_SUBDIRECTORIES_PER_DIRECTORY, TAXONOMY_DEPTH_REVIEW_THRESHOLD,
     find_banned_directory_segments, find_deep_taxonomy_directories,
     find_duplicate_second_level_directories, find_fragmented_sibling_cohorts,
-    find_metadata_content_dirs, find_new_metadata_file_literal_ids,
-    find_new_metadata_file_string_ids, find_parent_duplicate_segments,
-    find_permuted_directory_paths, find_platform_named_directories, find_sibling_name_restatement,
-    find_wide_trait_directories, validate_directory_structure,
+    find_metadata_content_dirs, find_metadata_path_content_rules,
+    find_new_metadata_file_literal_ids, find_new_metadata_file_string_ids,
+    find_parent_duplicate_segments, find_permuted_directory_paths, find_platform_named_directories,
+    find_sibling_name_restatement, find_wide_trait_directories, validate_directory_structure,
 };
 use rustc_hash::FxHashSet;
 use std::collections::HashMap;
@@ -348,6 +348,37 @@ pub(super) fn new_metadata_file_ids<'a>(input: &'a ValidationInput<'a>) -> Repor
                 new_literal_ids.len()
             ));
         }
+    })
+}
+
+/// `metadata/path/` rules read only the scanned path (TAXONOMY.md).
+pub(super) fn metadata_path_content_rules<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
+    let violations =
+        find_metadata_path_content_rules(input.trait_definitions, input.composite_rules);
+    report(move |warnings| {
+        if violations.is_empty() {
+            return;
+        }
+        eprintln!(
+            "\n❌ ERROR: {} metadata/path/ rule(s) read more than the scanned path",
+            violations.len()
+        );
+        eprintln!(
+            "   metadata/path/ holds name, directory, and extension facts. A rule that reads the\n   \
+             bytes belongs with what they show: a magic under metadata/magic/ or a format under metadata/format/, a quoted\n   \
+             pathname with the resource it names, a single project's file under well-known/:\n"
+        );
+        for id in &violations {
+            eprintln!("   {id}");
+        }
+        eprintln!();
+        warnings.push_id(
+            "metadata-path-content",
+            format!(
+                "{} metadata/path/ rules read more than the scanned path",
+                violations.len()
+            ),
+        );
     })
 }
 

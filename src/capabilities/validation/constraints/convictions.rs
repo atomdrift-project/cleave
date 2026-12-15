@@ -451,7 +451,7 @@ pub(super) const NAME_IS_THE_TECHNIQUE: &[&str] = &[
     "objectives/evasion/masquerade/",
     "objectives/supply-chain/impersonation/",
     "objectives/execution/lure/",
-    "metadata/file/extension/",
+    "metadata/path/ext/",
 ];
 
 /// What one leg of a conviction can reach, reduced to what the verdict needs.

@@ -516,7 +516,7 @@ fn wellknown_baseline_is_invalid_even_when_used() {
         leaf("well-known/tool/demo::baseline", Criticality::Baseline),
         leaf("well-known/tool/demo::component", Criticality::Component),
         leaf("well-known/tool/demo::notable", Criticality::Notable),
-        leaf("metadata/file/size::baseline", Criticality::Baseline),
+        leaf("metadata/size::baseline", Criticality::Baseline),
     ];
     let composites = vec![
         comp(
@@ -960,8 +960,8 @@ fn test_oversized_dir_counts_atomic_and_composite() {
 #[test]
 fn all_former_budget_paths_reject_rules_above_the_cap() {
     for directory in [
-        "metadata/filename",
-        "metadata/file/archive",
+        "metadata/path/base",
+        "metadata/catalog/package",
         "metadata/package/dependencies/manifest/identity",
         "micro-behaviors/data/decode/base64",
         "micro-behaviors/fs/file/copy",

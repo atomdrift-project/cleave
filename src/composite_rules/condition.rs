@@ -1121,6 +1121,20 @@ impl Condition {
         }
     }
 
+    /// Whether this condition reads only the scanned file's own path -- its
+    /// name, directories, or extension -- and never its bytes.
+    #[cfg(feature = "lint")]
+    pub(crate) fn reads_only_scanned_path(&self) -> bool {
+        match self {
+            Self::Path(_) => true,
+            Self::Kv(query) => matches!(
+                query.path.as_str(),
+                "file.basename" | "file.filename" | "file.path" | "file.stem" | "file.extension"
+            ),
+            _ => false,
+        }
+    }
+
     /// The `query:` string on a live tree-sitter condition, if any.
     pub(crate) fn ast_query_text(&self) -> Option<&str> {
         match self {

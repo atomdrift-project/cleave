@@ -39,7 +39,7 @@ pub(crate) fn check_emitted_ref(id: &str) -> Option<Result<(), String>> {
     };
     match (path, leaf) {
         ("metadata/signed", _) => Some(Err(RETIRED_SIGNED.to_string())),
-        ("metadata/file/encoding", Some(leaf))
+        ("metadata/encoding", Some(leaf))
             if leaf.strip_prefix("base64-decoded-").is_some_and(|kind| {
                 !kind.is_empty()
                     && kind
@@ -179,8 +179,8 @@ mod tests {
             "metadata/signature/absent::unsigned-pe-executable",
             "metadata/signature/invalid/pe::pe-signature-digest-mismatch",
             "metadata/signature/verified/platform/microsoft::microsoft-nt-kernel-image",
-            "metadata/lang/encoding/unicode-escape::electron-js2c-marker",
-            "metadata/lang/encoding/wide::shell-interpreter-powershell",
+            "metadata/encoding/unicode-escape::electron-js2c-marker",
+            "metadata/encoding/wide::shell-interpreter-powershell",
             "metadata/dylib::mscoree/dll.",
             "metadata/entitlement/bogus::com.apple.x",
         ] {
@@ -239,17 +239,17 @@ mod tests {
     #[test]
     fn base64_decoded_and_installer_diagnostics_are_emitted_ids() {
         for id in [
-            "metadata/file/encoding::base64-decoded-pe",
-            "metadata/file/encoding::base64-decoded-gz",
-            "metadata/file/encoding::base64-decoded-powershell",
-            "metadata/file/format/installer::inno-setup-loader-checksum-mismatch",
+            "metadata/encoding::base64-decoded-pe",
+            "metadata/encoding::base64-decoded-gz",
+            "metadata/encoding::base64-decoded-powershell",
+            "metadata/installer/layout::inno-setup-loader-checksum-mismatch",
         ] {
             assert_eq!(check_emitted_ref(id), Some(Ok(())), "{id}");
         }
         for id in [
-            "metadata/file/encoding::base64-decoded-",
-            "metadata/file/encoding::base64-decoded-PE",
-            "metadata/file/encoding::hex-decoded-pe",
+            "metadata/encoding::base64-decoded-",
+            "metadata/encoding::base64-decoded-PE",
+            "metadata/encoding::hex-decoded-pe",
         ] {
             assert_eq!(check_emitted_ref(id), None, "{id}");
         }
@@ -257,12 +257,9 @@ mod tests {
 
     #[test]
     fn retired_layer_ids_are_not_engine_emitted() {
-        assert_eq!(
-            check_emitted_ref("metadata/lang/encoding/layer::wide"),
-            None
-        );
+        assert_eq!(check_emitted_ref("metadata/encoding/layer::wide"), None);
         assert_eq!(check_emitted_ref("metadata/lang/encoded/base64"), None);
-        assert_eq!(check_emitted_ref("metadata/lang/encoding/base64"), None);
+        assert_eq!(check_emitted_ref("metadata/encoding/base64/token"), None);
     }
 
     #[test]

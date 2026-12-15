@@ -69,7 +69,7 @@ fn scanner_catalog_self_hits_drop_only_that_files_yara_signatures() {
         Criticality::Suspicious,
     ));
     report.findings.push(test_finding(
-        "metadata/file/size::something",
+        "metadata/size::something",
         Criticality::Notable,
     ));
     let mut sibling = FileAnalysis::default();
@@ -85,7 +85,7 @@ fn scanner_catalog_self_hits_drop_only_that_files_yara_signatures() {
     assert!(
         ids.contains(&"well-known/tool/detection/malcontent::malcontent-defensive-scanner-context")
     );
-    assert!(ids.contains(&"metadata/file/size::something"));
+    assert!(ids.contains(&"metadata/size::something"));
     assert!(!ids.iter().any(|id| id.starts_with("third_party/")));
     // The context is three strings any binary can embed; it excuses only the
     // catalog's own YARA self-hits, never native findings.

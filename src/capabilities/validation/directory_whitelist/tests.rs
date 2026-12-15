@@ -143,12 +143,16 @@ fn test_retired_os_network_is_rejected() {
 
 #[test]
 fn retired_encoding_directories_are_rejected() {
-    for retired in ["metadata/file/encoded", "metadata/lang/encoded"] {
+    for (retired, reported) in [
+        ("metadata/file/encoded", "metadata/file"),
+        ("metadata/lang/encoded", "encoded"),
+        ("metadata/lang/encoding", "metadata/lang/encoding"),
+    ] {
         let temp = TempDir::new().unwrap();
         std::fs::create_dir_all(temp.path().join(retired)).unwrap();
         let errors = validate_directory_structure(temp.path()).unwrap_err();
         assert!(
-            errors.iter().any(|error| error.contains("encoded")),
+            errors.iter().any(|error| error.contains(reported)),
             "{retired}: {errors:?}"
         );
     }
@@ -191,8 +195,8 @@ fn migrated_taxonomy_target_homes_are_valid() {
         "micro-behaviors/process/deploy",
         "micro-behaviors/process/fiber",
         "objectives/credential-access/memory",
-        "metadata/file/entropy",
-        "metadata/file/text-distribution",
+        "metadata/entropy",
+        "metadata/text-distribution",
         "metadata/signature/script",
     ] {
         std::fs::create_dir_all(traits_path.join(new)).unwrap();
@@ -690,7 +694,7 @@ fn test_allows_image_measurements_but_not_file_identity() {
     let result = validate_directory_structure(traits_path);
     assert!(
         result.is_err(),
-        "metadata/image/magic should not duplicate metadata/file/magic"
+        "metadata/image/magic should not duplicate metadata/magic"
     );
 
     let errors = result.unwrap_err();
@@ -736,4 +740,46 @@ fn security_hold_policy_directory_is_explicitly_admitted() {
             .iter()
             .any(|error| error.contains("security-hold-impostor"))
     );
+}
+
+#[test]
+fn every_metadata_branch_has_a_child_list_or_none() {
+    // Each table key is an allowed category or a branch of one.
+    for &(branch, _) in METADATA_CHILDREN {
+        let category = branch.split('/').next().unwrap();
+        assert!(
+            ALLOWED_METADATA.contains(&category),
+            "{branch} is not under an allowed metadata/ category"
+        );
+    }
+}
+
+#[test]
+fn metadata_path_is_base_dir_ext() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    for dir in [
+        "metadata/path/base/identity",
+        "metadata/path/dir/name",
+        "metadata/path/ext/executable",
+    ] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    assert!(validate_directory_structure(root).is_ok());
+
+    for (dir, expected) in [
+        ("metadata/path/software", "metadata/path/software"),
+        ("metadata/path/base/brand", "metadata/path/base/brand"),
+        ("metadata/filename/identity", "metadata/filename"),
+        ("metadata/file/extension/identity", "metadata/file"),
+        ("metadata/registry/anything", "metadata/registry/anything"),
+    ] {
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp_dir.path().join(dir)).unwrap();
+        let errors = validate_directory_structure(temp_dir.path()).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{dir} must be rejected: {errors:?}"
+        );
+    }
 }

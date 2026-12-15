@@ -105,9 +105,9 @@ impl ToolRun {
 }
 
 pub(crate) const UNEXPECTED_LOADER_REVISION_ID: &str =
-    "metadata/file/format/installer::inno-setup-unexpected-loader-revision";
+    "metadata/installer/layout::inno-setup-unexpected-loader-revision";
 pub(crate) const LOADER_CHECKSUM_MISMATCH_ID: &str =
-    "metadata/file/format/installer::inno-setup-loader-checksum-mismatch";
+    "metadata/installer/layout::inno-setup-loader-checksum-mismatch";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InnoExtractDiagnosticKind {

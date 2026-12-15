@@ -211,7 +211,7 @@ fn test_build_innoextract_finding_criticality() {
 
     assert_eq!(
         finding.id,
-        "metadata/file/format/installer::inno-setup-loader-checksum-mismatch"
+        "metadata/installer/layout::inno-setup-loader-checksum-mismatch"
     );
     assert_eq!(finding.crit, Criticality::Suspicious);
     assert_eq!(finding.evidence[0].value, "setup loader checksum mismatch");

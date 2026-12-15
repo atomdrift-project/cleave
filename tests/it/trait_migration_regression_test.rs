@@ -138,7 +138,7 @@ traits:
       min: 5
 "#;
 
-// The production metadata/file/profile/metrics::numeric-suffix-identifiers
+// The production metadata/lang/source/literal/string/term/metrics::numeric-suffix-identifiers
 // count/size matcher, isolated from checkout-dependent context exclusions.
 const IDENTIFIER_METRIC_TRAIT: &str = r#"
 traits:
@@ -194,7 +194,9 @@ fn fixture_traits_dir() -> &'static std::path::Path {
         std::fs::write(dir.join("facts.yaml"), FIXTURE_TRAITS).expect("write fixture traits");
         std::fs::write(dir.join("executable-write.yaml"), EXECUTABLE_WRITE_TRAITS)
             .expect("write executable creation fixture");
-        let metrics = td.path().join("metadata/file/profile/metrics");
+        let metrics = td
+            .path()
+            .join("metadata/lang/source/literal/string/term/metrics");
         std::fs::create_dir_all(&metrics).expect("create metadata namespace");
         std::fs::write(metrics.join("identifiers.yaml"), IDENTIFIER_METRIC_TRAIT)
             .expect("write identifier metric trait");

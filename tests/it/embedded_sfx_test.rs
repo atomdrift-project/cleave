@@ -118,8 +118,8 @@ fn sfx_marker_detection() {
     fs::write(&nsis_path, &nsis).unwrap();
     let (stdout, _) = analyze_compact(&nsis_path);
     assert!(
-        stdout.contains("metadata/file/format/installer::nsis-installer"),
-        "Expected 'metadata/file/format/installer::nsis-installer' in output.\nFirst 2000 chars:\n{}",
+        stdout.contains("metadata/installer/layout::nsis-installer"),
+        "Expected 'metadata/installer/layout::nsis-installer' in output.\nFirst 2000 chars:\n{}",
         &stdout[..stdout.len().min(2000)]
     );
 
@@ -131,8 +131,8 @@ fn sfx_marker_detection() {
     fs::write(&inno_path, &inno).unwrap();
     let (stdout, _) = analyze_compact(&inno_path);
     assert!(
-        stdout.contains("metadata/file/format/installer::inno-setup-installer"),
-        "Expected 'metadata/file/format/installer::inno-setup-installer' in output.\nFirst 2000 chars:\n{}",
+        stdout.contains("metadata/installer/layout::inno-setup-installer"),
+        "Expected 'metadata/installer/layout::inno-setup-installer' in output.\nFirst 2000 chars:\n{}",
         &stdout[..stdout.len().min(2000)]
     );
 
@@ -144,8 +144,8 @@ fn sfx_marker_detection() {
         fs::write(&cab_path, &host).unwrap();
         let (stdout, _) = analyze_compact(&cab_path);
         assert!(
-            stdout.contains("metadata/file/format/installer::overlay-archive-self-extractor"),
-            "Expected 'metadata/file/format/installer::overlay-archive-self-extractor' in output.\nFirst 2000 chars:\n{}",
+            stdout.contains("metadata/installer/layout::overlay-archive-self-extractor"),
+            "Expected 'metadata/installer/layout::overlay-archive-self-extractor' in output.\nFirst 2000 chars:\n{}",
             &stdout[..stdout.len().min(2000)]
         );
     } else {

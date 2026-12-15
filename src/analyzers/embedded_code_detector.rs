@@ -1255,11 +1255,19 @@ pub(crate) fn process_all_strings_with_host(
         return Vec::new();
     }
 
-    // Documentation embeds examples; YARA strings are matching predicates.
-    // Neither executes the program text inside those strings. Preserve the
-    // strings for host-language rules without synthesizing executable layers.
-    if let Some(host @ (FileType::Markdown | FileType::PkgInfo | FileType::Rtf | FileType::Yara)) =
-        host_file_type
+    // Documentation embeds examples; YARA strings are matching predicates;
+    // pickle data strings do not execute on their own (executable code/command
+    // strings passed to REDUCE/INST/OBJ callables are carved via
+    // `filefacts::ParsedFile::embedded_sources` in `declared_sources::append`).
+    // Preserve the strings for host-language rules without synthesizing
+    // heuristic executable layers.
+    if let Some(
+        host @ (FileType::Markdown
+        | FileType::PkgInfo
+        | FileType::Rtf
+        | FileType::Yara
+        | FileType::Pickle),
+    ) = host_file_type
     {
         tracing::debug!(
             "embedded_code_detector: Skipping embedded sublayers for declarative/document type {:?} in {}",

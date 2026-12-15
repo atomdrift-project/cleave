@@ -105,6 +105,24 @@ fn embed_elf_at(buf: &mut Vec<u8>, offset: usize) {
 // Grouped into a single test so the shared CapabilityMapper init pays its
 // ~1s cost once instead of three times across separate nextest processes.
 
+/// Match an installer trait on the host file under either its current namespace
+/// (`metadata/installer/layout::`) or the pre-reorg namespace
+/// (`metadata/file/format/installer::`), since library tests evaluate against
+/// whichever feed is installed locally and `oss` can lag `traits-dev`.
+fn has_installer_trait(report: &serde_json::Value, name: &str) -> bool {
+    let current = format!("metadata/installer/layout::{name}");
+    let legacy = format!("metadata/file/format/installer::{name}");
+    report["files"][0]["traits"]
+        .as_array()
+        .is_some_and(|traits| {
+            traits.iter().any(|t| {
+                t["id"]
+                    .as_str()
+                    .is_some_and(|id| id == current || id == legacy)
+            })
+        })
+}
+
 #[test]
 fn sfx_marker_detection() {
     let tmp = TempDir::new().unwrap();
@@ -116,9 +134,9 @@ fn sfx_marker_detection() {
     nsis.extend_from_slice(&[0u8; 60]);
     let nsis_path = tmp.path().join("nsis.exe");
     fs::write(&nsis_path, &nsis).unwrap();
-    let (stdout, _) = analyze_compact(&nsis_path);
+    let (stdout, report) = analyze_compact(&nsis_path);
     assert!(
-        stdout.contains("metadata/installer/layout::nsis-installer"),
+        has_installer_trait(&report, "nsis-installer"),
         "Expected 'metadata/installer/layout::nsis-installer' in output.\nFirst 2000 chars:\n{}",
         &stdout[..stdout.len().min(2000)]
     );
@@ -129,9 +147,9 @@ fn sfx_marker_detection() {
     inno.extend_from_slice(&[0u8; 60]);
     let inno_path = tmp.path().join("inno.exe");
     fs::write(&inno_path, &inno).unwrap();
-    let (stdout, _) = analyze_compact(&inno_path);
+    let (stdout, report) = analyze_compact(&inno_path);
     assert!(
-        stdout.contains("metadata/installer/layout::inno-setup-installer"),
+        has_installer_trait(&report, "inno-setup-installer"),
         "Expected 'metadata/installer/layout::inno-setup-installer' in output.\nFirst 2000 chars:\n{}",
         &stdout[..stdout.len().min(2000)]
     );
@@ -142,9 +160,9 @@ fn sfx_marker_detection() {
         host.extend_from_slice(&[0u8; 20]);
         let cab_path = tmp.path().join("sfx.exe");
         fs::write(&cab_path, &host).unwrap();
-        let (stdout, _) = analyze_compact(&cab_path);
+        let (stdout, report) = analyze_compact(&cab_path);
         assert!(
-            stdout.contains("metadata/installer/layout::overlay-archive-self-extractor"),
+            has_installer_trait(&report, "overlay-archive-self-extractor"),
             "Expected 'metadata/installer/layout::overlay-archive-self-extractor' in output.\nFirst 2000 chars:\n{}",
             &stdout[..stdout.len().min(2000)]
         );

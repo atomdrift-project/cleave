@@ -1805,7 +1805,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.2.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#b4e7cc18278b8c05b05ca05faf4d353019f1addc"
+source = "git+https://github.com/atomdrift-project/filefacts.git#3b3d60252fea77abb4f32335bfc71021ec3f58c2"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -4724,7 +4724,7 @@ dependencies = [
 [[package]]
 name = "stng"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/stng.git#4d7c243182e9ebe785a35701a5a7a7c51739d8b8"
+source = "git+https://github.com/atomdrift-project/stng.git#d35a4f01453dffa363eef7a96723311db4364523"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -4840,9 +4840,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tar"
-version = "0.4.46"
+version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
 dependencies = [
  "filetime",
  "libc",
@@ -5185,9 +5185,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-attributes",
@@ -5213,9 +5213,9 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -5281,7 +5281,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#b4e7cc18278b8c05b05ca05faf4d353019f1addc"
+source = "git+https://github.com/atomdrift-project/filefacts.git#3b3d60252fea77abb4f32335bfc71021ec3f58c2"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5541,7 +5541,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/unpack.git#d2a6a1bc8a4c27451a9d1c32767bddca5adf42ca"
+source = "git+https://github.com/atomdrift-project/unpack.git#e892912a7f8f85b1ff221b983926b7ebd5b3a4f1"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",

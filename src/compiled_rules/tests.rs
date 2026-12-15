@@ -316,3 +316,48 @@ fn compiled_rules_carry_what_a_scan_reads_without_compiling() {
         "YAML without YARA (objectives/test/probe.yaml) is compiled, not carried"
     );
 }
+
+/// Top-level `LICENSE` travels in both `rules.source` and `rules.compiled`,
+/// without entering `RuleSources` (which carries only rule files).
+#[test]
+fn license_is_carried_in_source_and_compiled_packs_without_entering_rule_sources() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compiled_rules");
+    let tree = tempfile::tempdir().unwrap();
+    for rel in [
+        "micro-behaviors/test/net.yaml",
+        "objectives/test/probe.yaml",
+        "third-party/config.yaml",
+        "third-party/vendor/probe.yar",
+    ] {
+        let dst = tree.path().join(rel);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(fixture.join(rel), dst).unwrap();
+    }
+    const LICENSE: &str = "Atomdrift Commercial Rules License\n";
+    std::fs::write(tree.path().join("LICENSE"), LICENSE).unwrap();
+
+    let source_root = tempfile::tempdir().unwrap();
+    let compiled_root = tempfile::tempdir().unwrap();
+    crate::commands::rules::pack(
+        tree.path(),
+        Some(&source_root.path().join(crate::source_pack::SOURCE_FILE)),
+        Some(&compiled_root.path().join(COMPILED_FILE)),
+        "abc123",
+    )
+    .unwrap();
+
+    for root in [source_root.path(), compiled_root.path()] {
+        assert_eq!(
+            crate::source_pack::read_file(root, Path::new("LICENSE")).unwrap(),
+            LICENSE.as_bytes()
+        );
+        let sources = crate::rule_sources::RuleSources::fresh(root).unwrap();
+        assert!(
+            sources
+                .files()
+                .iter()
+                .all(|f| f.relative_path != Path::new("LICENSE")),
+            "LICENSE must not appear as a rule source"
+        );
+    }
+}

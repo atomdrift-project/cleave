@@ -8,21 +8,27 @@
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 
-/// Every rule source under `traits_dir`, with its modification time.
+/// Every rule source under `traits_dir`, plus its top-level `LICENSE` when
+/// present, with each file's modification time.
 fn source_entries(traits_dir: &Path) -> Result<Vec<crate::source_pack::Entry>> {
-    Ok(crate::rule_sources::RuleSources::fresh(traits_dir)?
-        .files()
-        .iter()
-        .filter(|file| crate::source_pack::is_rule_source(&file.relative_path))
-        .map(|file| crate::source_pack::Entry {
-            path: file.relative_path.clone(),
-            bytes: file.bytes.to_vec(),
-            mtime: file
-                .modified
-                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs()),
-        })
-        .collect())
+    let mut entries: Vec<crate::source_pack::Entry> =
+        crate::rule_sources::RuleSources::fresh(traits_dir)?
+            .files()
+            .iter()
+            .filter(|file| crate::source_pack::is_rule_source(&file.relative_path))
+            .map(|file| crate::source_pack::Entry {
+                path: file.relative_path.clone(),
+                bytes: file.bytes.to_vec(),
+                mtime: file
+                    .modified
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs()),
+            })
+            .collect();
+    if let Some(license) = crate::source_pack::license_entry(traits_dir, None)? {
+        entries.push(license);
+    }
+    Ok(entries)
 }
 
 /// Build from the traits tree at `traits_dir` its `rules.source` (at `source`)

@@ -25,7 +25,7 @@ fn a_legacy_bundle_installs_as_a_pack_of_its_rule_sources() {
         ("testdata/expectations.yaml", b"test: probe", 1),
         (".git/config", b"[core]", 1),
     ]);
-    let (pack, _) = pack_from_bundle(&archive).unwrap();
+    let pack = pack_from_bundle(&archive).unwrap().bytes;
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join(crate::source_pack::SOURCE_FILE), &pack).unwrap();
     let sources = crate::rule_sources::RuleSources::fresh(tmp.path()).unwrap();
@@ -61,7 +61,7 @@ fn a_bundle_reports_when_its_commit_was_made() {
         ("metadata/b.yaml", b"x", 1_763_456_789),
         ("third-party/compiled/php.yrc", b"x", 1_999_999_999),
     ]);
-    let (_, committed) = pack_from_bundle(&archive).unwrap();
+    let committed = pack_from_bundle(&archive).unwrap().committed;
     assert_eq!(committed, Some(1_763_500_000));
 }
 
@@ -337,6 +337,7 @@ fn an_old_install_is_repacked_beside_itself() {
         ("metadata/a/traits.yaml", "traits: []\n"),
         ("third-party/config.yaml", "default_crit: notable\n"),
         ("testdata/hostile/sample.yaml", "not a rule\n"),
+        ("LICENSE", "Apache License 2.0\n"),
         ("README.md", "readme\n"),
     ] {
         let path = legacy.join(path);
@@ -357,6 +358,10 @@ fn an_old_install_is_repacked_beside_itself() {
 
     assert!(holds(&dir, "deed861"));
     assert_eq!(installed(&dir).unwrap().committed, Some(1_795_000_000));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("LICENSE")).unwrap(),
+        "Apache License 2.0\n"
+    );
     assert!(!dir.join("testdata").exists() && !dir.join("metadata").exists());
     assert!(
         legacy.join("testdata/hostile/sample.yaml").exists(),
@@ -369,6 +374,7 @@ fn an_old_install_is_repacked_beside_itself() {
         paths,
         [
             PathBuf::from("third-party/config.yaml"),
+            PathBuf::from("LICENSE"),
             PathBuf::from("metadata/a/traits.yaml")
         ]
     );
@@ -427,6 +433,81 @@ fn downloaded_compiled_rules_are_checked_before_install() {
     assert!(error.to_string().contains("not def456"), "{error}");
     assert!(check_compiled(&bytes[..bytes.len() / 2], "abc123", &dir).is_err());
     assert!(check_compiled(&bytes[..bytes.len() - 1], "abc123", &dir).is_err());
+}
+
+/// Both `check_compiled` and `pack_from_bundle` extract the bundled `LICENSE`
+/// so `put_in_place` can write it beside the installed pack, while a bundle
+/// holding only `LICENSE` and no rules is still rejected.
+#[test]
+fn license_is_extracted_from_compiled_and_legacy_bundles() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compiled_rules");
+    let tree = tempfile::tempdir().unwrap();
+    for rel in [
+        "micro-behaviors/test/net.yaml",
+        "objectives/test/probe.yaml",
+        "third-party/config.yaml",
+        "third-party/vendor/probe.yar",
+    ] {
+        let dst = tree.path().join(rel);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(fixture.join(rel), dst).unwrap();
+    }
+    const LICENSE: &str = "Atomdrift Commercial Rules License\n";
+    std::fs::write(tree.path().join("LICENSE"), LICENSE).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let compiled_path = tmp.path().join("rules.compiled");
+    crate::commands::rules::pack(tree.path(), None, Some(&compiled_path), "abc123").unwrap();
+    let compiled_bytes = std::fs::read(&compiled_path).unwrap();
+    let dir = tmp.path().join("rules-zero-day");
+    let (_, license) = check_compiled(&compiled_bytes, "abc123", &dir).unwrap();
+    assert_eq!(license.as_deref(), Some(LICENSE.as_bytes()));
+
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(LICENSE.len() as u64);
+    header.set_mode(0o644);
+    tar.append_data(&mut header, "LICENSE", LICENSE.as_bytes())
+        .unwrap();
+    let license_only = zstd::bulk::compress(&tar.into_inner().unwrap(), 1).unwrap();
+    assert!(
+        pack_from_bundle(&license_only).is_err(),
+        "a bundle with only LICENSE and no rules must be refused"
+    );
+
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut h1 = tar::Header::new_gnu();
+    h1.set_size(LICENSE.len() as u64);
+    h1.set_mode(0o644);
+    tar.append_data(&mut h1, "LICENSE", LICENSE.as_bytes())
+        .unwrap();
+    let rule = b"traits: []\n";
+    let mut h2 = tar::Header::new_gnu();
+    h2.set_size(rule.len() as u64);
+    h2.set_mode(0o644);
+    tar.append_data(&mut h2, "metadata/a/traits.yaml", &rule[..])
+        .unwrap();
+    let bundle = zstd::bulk::compress(&tar.into_inner().unwrap(), 1).unwrap();
+    let verified = pack_from_bundle(&bundle).unwrap();
+    assert_eq!(verified.license.as_deref(), Some(LICENSE.as_bytes()));
+    let meta = Installed {
+        commit: "abc123".into(),
+        date: "2026-12-15".into(),
+        committed: verified.committed,
+        source: "latest".into(),
+        version: "3.2.0".into(),
+    };
+    put_in_place(
+        &dir,
+        &Rules::Source(verified.bytes),
+        &meta,
+        verified.license.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("LICENSE")).unwrap(),
+        LICENSE
+    );
 }
 
 /// A host's status line reads `preparing()` while an install compiles, and

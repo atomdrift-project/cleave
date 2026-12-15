@@ -104,8 +104,11 @@ struct Range {
 
 /// Whether `path` (with contents `bytes`) is read directly rather than
 /// compiled, and so travels inside a compiled file: YARA, YAML carrying
-/// inline YARA, and the third-party config.
+/// inline YARA, the third-party config, and the top-level `LICENSE`.
 pub(crate) fn read_without_compiling(path: &Path, bytes: &[u8]) -> bool {
+    if path == Path::new(crate::source_pack::LICENSE_FILE) {
+        return true;
+    }
     match path.extension().and_then(|e| e.to_str()) {
         Some("yar" | "yara") => true,
         Some("yaml" | "yml") => {

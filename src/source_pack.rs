@@ -20,6 +20,10 @@ use std::path::{Component, Path, PathBuf};
 /// The rule sources inside an installed feed directory.
 pub(crate) const SOURCE_FILE: &str = "rules.source";
 
+/// The top-level license file carried in rule packs and written beside
+/// installed rules.
+pub(crate) const LICENSE_FILE: &str = "LICENSE";
+
 /// The first eight bytes of every pack.
 const MAGIC: &[u8; 8] = b"CLVSRC01";
 
@@ -149,6 +153,43 @@ impl<W: Write> Write for Masking<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+/// Whether `path`, relative to a traits root, is a file a pack carries:
+/// a rule source or the top-level [`LICENSE_FILE`].
+pub(crate) fn is_pack_file(path: &Path) -> bool {
+    path == Path::new(LICENSE_FILE) || is_rule_source(path)
+}
+
+/// Read the top-level [`LICENSE_FILE`] from `root`, when one exists as a
+/// regular file, as a pack [`Entry`].
+pub(crate) fn license_entry(root: &Path, fallback_mtime: Option<u64>) -> Result<Option<Entry>> {
+    let path = root.join(LICENSE_FILE);
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(|| fallback_mtime.unwrap_or(0), |d| d.as_secs());
+    Ok(Some(Entry {
+        path: PathBuf::from(LICENSE_FILE),
+        bytes,
+        mtime,
+    }))
+}
+
+/// Return the bytes of [`LICENSE_FILE`] in `entries`, if present.
+pub(crate) fn license_bytes(entries: &[Entry]) -> Option<Vec<u8>> {
+    entries
+        .iter()
+        .find(|entry| entry.path == Path::new(LICENSE_FILE))
+        .map(|entry| entry.bytes.clone())
 }
 
 /// Whether `path`, relative to a traits root, is a rule source a pack carries:
@@ -508,5 +549,11 @@ mod tests {
         assert!(!is_rule_source(Path::new("testdata/hostile/x.yaml")));
         assert!(!is_rule_source(Path::new("README.md")));
         assert!(!is_rule_source(Path::new("metadata/notes.md")));
+        assert!(!is_rule_source(Path::new("LICENSE")));
+
+        assert!(is_pack_file(Path::new("LICENSE")));
+        assert!(is_pack_file(Path::new("metadata/a/traits.yaml")));
+        assert!(!is_pack_file(Path::new("metadata/LICENSE")));
+        assert!(!is_pack_file(Path::new("README.md")));
     }
 }

@@ -1035,11 +1035,19 @@ fn install(
 
     // Compiled rules this build can use are all it needs; anything else
     // installs the sources, which every build can compile.
-    let (rules, committed) = match fetch_compiled(channel, artifact, dir) {
-        Some((compiled, committed)) => (Rules::Compiled(compiled), committed),
+    let (rules, committed, license) = match fetch_compiled(channel, artifact, dir) {
+        Some(verified) => (
+            Rules::Compiled(verified.bytes),
+            verified.committed,
+            verified.license,
+        ),
         None => {
-            let (pack, committed) = fetch_source(channel, artifact)?;
-            (Rules::Source(pack), committed)
+            let verified = fetch_source(channel, artifact)?;
+            (
+                Rules::Source(verified.bytes),
+                verified.committed,
+                verified.license,
+            )
         }
     };
     let meta = Installed {
@@ -1049,8 +1057,16 @@ fn install(
         source: source.to_string(),
         version: our_version().to_string(),
     };
-    put_in_place(dir, &rules, &meta)?;
+    put_in_place(dir, &rules, &meta, license.as_deref())?;
     Ok(true)
+}
+
+/// Verified pack bytes, their commit time, and any bundled `LICENSE`.
+#[derive(Debug)]
+struct Verified {
+    bytes: Vec<u8>,
+    committed: Option<u64>,
+    license: Option<Vec<u8>>,
 }
 
 /// What an install puts in place.
@@ -1090,9 +1106,14 @@ fn install_name(dir: &Path) -> String {
         .map_or_else(|| "traits".into(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Stage `rules` and the sidecar `meta` beside `dir`, then swap them in as one
-/// directory. The caller holds [`lock_install`].
-fn put_in_place(dir: &Path, rules: &Rules, meta: &Installed) -> Result<(), String> {
+/// Stage `rules`, the sidecar `meta`, and any bundled `LICENSE` beside `dir`,
+/// then swap them in as one directory. The caller holds [`lock_install`].
+fn put_in_place(
+    dir: &Path,
+    rules: &Rules,
+    meta: &Installed,
+    license: Option<&[u8]>,
+) -> Result<(), String> {
     let parent = dir.parent().unwrap_or_else(|| Path::new("."));
     let name = install_name(dir);
     let staging = sibling(parent, &format!(".{name}-staging"));
@@ -1104,6 +1125,10 @@ fn put_in_place(dir: &Path, rules: &Rules, meta: &Installed) -> Result<(), Strin
         Rules::Compiled(bytes) => (crate::compiled_rules::COMPILED_FILE, bytes),
     };
     std::fs::write(staging.join(name), bytes).map_err(|e| format!("writing {name}: {e}"))?;
+    if let Some(license) = license {
+        std::fs::write(staging.join(crate::source_pack::LICENSE_FILE), license)
+            .map_err(|e| format!("writing {}: {e}", crate::source_pack::LICENSE_FILE))?;
+    }
     let rendered = toml::to_string(meta).map_err(|e| format!("rendering sidecar: {e}"))?;
     std::fs::write(staging.join(SIDECAR), rendered).map_err(|e| format!("writing sidecar: {e}"))?;
     swap_into_place(&staging, dir, &backup)
@@ -1122,26 +1147,33 @@ pub(crate) fn repack_legacy(legacy: &Path, dir: &Path) -> Result<(), String> {
     let meta =
         installed(legacy).ok_or_else(|| format!("{} has no install sidecar", legacy.display()))?;
     let started = std::time::Instant::now();
-    let entries: Vec<crate::source_pack::Entry> = crate::rule_sources::RuleSources::fresh(legacy)
-        .map_err(|e| format!("reading {}: {e:#}", legacy.display()))?
-        .files()
-        .iter()
-        .filter(|file| crate::source_pack::is_rule_source(&file.relative_path))
-        .map(|file| crate::source_pack::Entry {
-            path: file.relative_path.clone(),
-            bytes: file.bytes.to_vec(),
-            mtime: meta.committed.unwrap_or(0),
-        })
-        .collect();
+    let mut entries: Vec<crate::source_pack::Entry> =
+        crate::rule_sources::RuleSources::fresh(legacy)
+            .map_err(|e| format!("reading {}: {e:#}", legacy.display()))?
+            .files()
+            .iter()
+            .filter(|file| crate::source_pack::is_rule_source(&file.relative_path))
+            .map(|file| crate::source_pack::Entry {
+                path: file.relative_path.clone(),
+                bytes: file.bytes.to_vec(),
+                mtime: meta.committed.unwrap_or(0),
+            })
+            .collect();
     if entries.is_empty() {
         return Err(format!("{} holds no rule files", legacy.display()));
+    }
+    let license =
+        crate::source_pack::license_entry(legacy, meta.committed).map_err(|e| format!("{e:#}"))?;
+    let license_bytes = license.as_ref().map(|entry| entry.bytes.clone());
+    if let Some(entry) = license {
+        entries.push(entry);
     }
     let count = entries.len();
     let mut pack = Vec::new();
     crate::source_pack::write(&mut pack, entries, crate::source_pack::LOCAL_LEVEL)
         .map_err(|e| format!("{e:#}"))?;
     let bytes = pack.len();
-    put_in_place(dir, &Rules::Source(pack), &meta)?;
+    put_in_place(dir, &Rules::Source(pack), &meta, license_bytes.as_deref())?;
     crate::cache::invalidate_traits_scan();
     tracing::info!(from = %legacy.display(), to = %dir.display(), files = count,
         bytes, elapsed_ms = started.elapsed().as_millis(), "repacked installed rules");
@@ -1161,51 +1193,64 @@ fn download_verified(channel: &Channel, file: &str, sha256: &str) -> Result<Vec<
     Ok(bytes)
 }
 
-/// The `rules.source` to install for `artifact`, and its commit time: the
-/// published one when there is one, else the legacy bundle turned into one.
-fn fetch_source(channel: &Channel, artifact: &Artifact) -> Result<(Vec<u8>, Option<u64>), String> {
+/// The `rules.source` to install for `artifact`, its commit time, and any
+/// bundled `LICENSE`: the published one when there is one, else the legacy
+/// bundle turned into one.
+fn fetch_source(channel: &Channel, artifact: &Artifact) -> Result<Verified, String> {
     if let (Some(file), Some(sha256)) = (&artifact.source, &artifact.source_sha256) {
         let pack = download_verified(channel, file, sha256)?;
         // Read whole once here, so a pack that would not load is refused
         // before it replaces rules that do.
         let unpacked =
             crate::source_pack::read(&pack[..]).map_err(|e| format!("reading {file}: {e:#}"))?;
-        return Ok((pack, unpacked.newest_mtime));
+        let license = crate::source_pack::license_bytes(&unpacked.entries);
+        return Ok(Verified {
+            bytes: pack,
+            committed: unpacked.newest_mtime,
+            license,
+        });
     }
     let bundle = download_verified(channel, &artifact.file, &artifact.sha256)?;
     pack_from_bundle(&bundle).map_err(|e| format!("converting {}: {e}", artifact.file))
 }
 
-/// A pack of the rule sources in a legacy `.tar.zst` bundle, and the commit
-/// time. Nothing is extracted: entries are read into memory and only rule
-/// sources kept, which leaves out testdata (malware fixtures included),
-/// scripts, docs and compiled YARA. The tar is still walked strictly, so a
-/// link or special entry anywhere refuses the bundle.
-fn pack_from_bundle(bundle: &[u8]) -> Result<(Vec<u8>, Option<u64>), String> {
+/// A pack of the rule sources (and top-level `LICENSE`) in a legacy `.tar.zst`
+/// bundle, and the commit time. Nothing is extracted: entries are read into
+/// memory and only rule sources and `LICENSE` kept, which leaves out testdata
+/// (malware fixtures included), scripts, docs and compiled YARA. The tar is
+/// still walked strictly, so a link or special entry anywhere refuses the
+/// bundle.
+fn pack_from_bundle(bundle: &[u8]) -> Result<Verified, String> {
     let decoder = zstd::stream::read::Decoder::new(bundle)
         .map_err(|e| format!("opening zstd stream: {e}"))?;
-    let unpacked = crate::source_pack::walk_tar(decoder, crate::source_pack::is_rule_source)
+    let unpacked = crate::source_pack::walk_tar(decoder, crate::source_pack::is_pack_file)
         .map_err(|e| format!("{e:#}"))?;
-    if unpacked.entries.is_empty() {
+    if !unpacked
+        .entries
+        .iter()
+        .any(|entry| crate::source_pack::is_rule_source(&entry.path))
+    {
         return Err("bundle holds no rule files".into());
     }
+    let license = crate::source_pack::license_bytes(&unpacked.entries);
     let mut pack = Vec::new();
     crate::source_pack::write(&mut pack, unpacked.entries, crate::source_pack::LOCAL_LEVEL)
         .map_err(|e| format!("{e:#}"))?;
-    Ok((pack, unpacked.newest_mtime))
+    Ok(Verified {
+        bytes: pack,
+        committed: unpacked.newest_mtime,
+        license,
+    })
 }
 
-/// The compiled rules published for this build's [`COMPILED_VERSION`], and
-/// their commit time, when this build uses published compiled rules at all.
-/// They are checked as a load would check them before anything is replaced;
-/// a download or check that fails only means installing the sources instead.
+/// The compiled rules published for this build's [`COMPILED_VERSION`], their
+/// commit time, and any bundled `LICENSE`, when this build uses published
+/// compiled rules at all. They are checked as a load would check them before
+/// anything is replaced; a download or check that fails only means installing
+/// the sources instead.
 ///
 /// [`COMPILED_VERSION`]: crate::compiled_rules::COMPILED_VERSION
-fn fetch_compiled(
-    channel: &Channel,
-    artifact: &Artifact,
-    dir: &Path,
-) -> Option<(Vec<u8>, Option<u64>)> {
+fn fetch_compiled(channel: &Channel, artifact: &Artifact, dir: &Path) -> Option<Verified> {
     if !crate::compiled_rules::trusts_published() {
         return None;
     }
@@ -1215,9 +1260,13 @@ fn fetch_compiled(
         .find(|c| c.version == crate::compiled_rules::COMPILED_VERSION)?;
     let checked =
         download_verified(channel, &published.file, &published.sha256).and_then(|bytes| {
-            let committed = check_compiled(&bytes, &artifact.commit, dir)
+            let (committed, license) = check_compiled(&bytes, &artifact.commit, dir)
                 .map_err(|e| format!("checking {}: {e:#}", published.file))?;
-            Ok((bytes, committed))
+            Ok(Verified {
+                bytes,
+                committed,
+                license,
+            })
         });
     match checked {
         Ok(compiled) => Some(compiled),
@@ -1229,8 +1278,13 @@ fn fetch_compiled(
 }
 
 /// Check downloaded compiled rules the way a load will (version, commit, and
-/// embedded sources that read) and return their commit time.
-fn check_compiled(bytes: &[u8], commit: &str, dir: &Path) -> anyhow::Result<Option<u64>> {
+/// embedded sources that read) and return their commit time and any bundled
+/// `LICENSE`.
+fn check_compiled(
+    bytes: &[u8],
+    commit: &str,
+    dir: &Path,
+) -> anyhow::Result<(Option<u64>, Option<Vec<u8>>)> {
     let parent = dir.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -1250,7 +1304,9 @@ fn check_compiled(bytes: &[u8], commit: &str, dir: &Path) -> anyhow::Result<Opti
     let sources = compiled
         .sources()?
         .ok_or_else(|| anyhow::anyhow!("no embedded sources"))?;
-    Ok(crate::source_pack::read(&sources[..])?.newest_mtime)
+    let unpacked = crate::source_pack::read(&sources[..])?;
+    let license = crate::source_pack::license_bytes(&unpacked.entries);
+    Ok((unpacked.newest_mtime, license))
 }
 
 /// Replace `dir` with `staging`, keeping a rollback copy at `backup`.

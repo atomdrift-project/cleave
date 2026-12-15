@@ -590,6 +590,7 @@ impl RuleSources {
         let mut files: Vec<SourceFile> = unpacked
             .entries
             .into_iter()
+            .filter(|entry| crate::source_pack::is_rule_source(&entry.path))
             .map(|entry| {
                 directories.extend(entry.path.ancestors().skip(1).map(Path::to_path_buf));
                 SourceFile {

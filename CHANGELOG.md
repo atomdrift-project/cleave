@@ -2,33 +2,33 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 3.3.0 (2026-12-08)
+## 3.3.0 (2026-12-16)
 
 ### Features
 
 - Breaking: quoted code and decoded payloads are separate `##` entries with hex offsets, not parent findings.
 - Breaking: embedded-language and quoted-source markers are gone; rules naming them must use `parent.type` instead.
-- Rules can now read a file's encoding, archive membership and `file.sha256`.
-- Add `--leaves-dir` to save every decoded or carved payload, named by its SHA-256.
-- Decode whole files, overlays and embedded PEs hidden by base64, hex, XOR or byte arithmetic.
-- Deobfuscate js-confuser output, padded-hex XOR loops and base64 string tables XORed with a keystream.
-- Unpack Makeself installers, AppImages, static libraries and zlib streams instead of leaving their contents unread.
-- Try passwords on encrypted RAR, and read password files shipped beside nested archives.
+- Decode base64, hex, XOR, and arithmetic files or overlays, js-confuser output, and keystream-XORed string tables.
+- Analyze inline scripts in Windows `.lnk` arguments and commands passed to Python pickle execution callables.
+- Unpack ELF and Mach-O PyInstaller/Nuitka bundles, Makeself installers, AppImages, static libraries, and zlib streams.
+- Try passwords on encrypted RAR, read sibling password files, and pass recovered Inno Setup passwords to `innoextract`.
+- Extract `chat_template` and system prompts from JSON model configs and safetensors headers without scanning weights.
+- Track CI workflow secrets flowing into files and flag exfiltration to known `request-collector-hosts`.
 - Text rules now see PDF page text and Office body text, compressed or not.
-- Scan iCalendar and vCard files with folded lines joined, and scripts inside macOS pkg `Distribution` files.
+- Add `--leaves-dir` to save every decoded or carved payload, named by its SHA-256.
 
 ### Fixes
 
-- Cached reports no longer carry filename findings to the same bytes under another name.
-- Encrypted ZIPs are recognized even when the first encrypted member comes after the tenth entry.
+- Fix rule-loading deadlocks during automatic updates and when reading YARA sources off a busy analysis pool.
 - Non-ASCII text resembling base64 could panic the analyzer; it no longer does.
+- Cached reports no longer carry filename findings to the same bytes under another name.
 - Stalled installer extractors are killed after a minute, and the report says contents are missing.
-- Vendored dependencies no longer crowd an archive's own code out of the member sample.
-- Damaged or truncated ZIPs yield what can be read instead of losing members or the archive.
-- Stop deadlocking when loading rules requires updating them first.
+- Recover readable members from damaged ZIPs and detect encrypted ZIPs past their tenth entry.
+- Always extract GGUF's primary `tokenizer.chat_template` first so dummy named templates cannot evict it.
+- Stop placing decoded leaf evidence at host offsets, so `near_bytes` only measures matching byte spaces.
 - An archive member's finding no longer satisfies `for:` as though the archive itself matched.
-- Legacy-codepage scripts behind a false UTF-16 byte order mark are no longer decoded into garbage.
-- `test-rules` now takes its verdict from a real scan, not a separate trace.
+- Stop unescaping backslashes inside raw Python, Go, Rust, shell, and C# literals during `ast` extraction.
+- Fall back to source rules when an installed pack only holds compiled rules for another build.
 
 ### Optimizations
 

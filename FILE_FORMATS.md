@@ -8,13 +8,13 @@ The `Type` column lists the canonical label reported in `--json` output.
 
 | Type | Format | Extensions | Description |
 |---|---|---|---|
-| `macho` | Mach-O | (none), `.dylib`, `.bundle`, `.macho` | macOS/iOS executable, library, or fat universal binary |
-| `elf` | ELF | (none), `.so`, `.ko`, `.elf` | Unix/Linux executable, shared library, or kernel module |
+| `macho` | Mach-O | (none), `.dylib`, `.bundle`, `.macho` | macOS/iOS executable, library, or fat universal binary; decodes PyInstaller and Nuitka bundles it carries |
+| `elf` | ELF | (none), `.so`, `.ko`, `.elf` | Unix/Linux executable, shared library, or kernel module; decodes PyInstaller and Nuitka bundles it carries |
 | `pe` | PE | `.exe`, `.dll`, `.sys`, `.scr`, `.cpl`, `.ocx`, `.drv`, `.efi`, `.pyd` | Windows executable, DLL, driver, or EFI image; decodes NSIS, Inno Setup, PyInstaller, Nuitka, IExpress, and InstallShield installers it carries |
 | `ne` | NE | (none) | 16-bit Windows New Executable |
 | `static_lib` | Static library | `.a`, `.lib` | `ar` archive of relocatable objects |
 | `dos_com` | DOS COM | `.com` | Headerless DOS executable |
-| `shellcode` | Shellcode | (none) | Headerless x86/x86-64 position-independent code, recognized by its GetPC idiom |
+| `shellcode` | Shellcode | (none) | Headerless x86/x86-64 position-independent code, recognized by its GetPC idiom or PEB read |
 | `fat_boot_sector` | FAT boot sector | (none) | FAT12/16/32 volume boot record and its boot code |
 
 ## Bytecode (6)
@@ -49,7 +49,7 @@ Parsed with tree-sitter where wired up (22 source/script languages plus `makefil
 | `php` | PHP | `.php`, `.php3`, `.php4`, `.php5`, `.php7`, `.phtml` | yes |
 | `perl` | Perl | `.pl`, `.pm`, `.t`, `Makefile.PL` | yes |
 | `lua` | Lua | `.lua`, `.nse` | yes |
-| `shell` | Shell | `.sh`, `.bash`, `.zsh`, `.ksh`, `.csh`, `.tcsh`, `.dash`, `.fish`, `.command`, `.ebuild`, `.eclass`, `PKGBUILD` | yes |
+| `shell` | Shell | `.sh`, `.bash`, `.zsh`, `.ksh`, `.csh`, `.tcsh`, `.dash`, `.fish`, `.command`, `.ebuild`, `.eclass`, `.envrc`, `PKGBUILD` | yes |
 | `powershell` | PowerShell | `.ps1`, `.psm1`, `.psd1` | yes |
 | `groovy` | Groovy / Gradle | `.groovy`, `.gradle` | yes |
 | `scala` | Scala | `.scala`, `.sc` | yes |

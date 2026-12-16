@@ -10,16 +10,17 @@ cleave is the closest thing a security engineer has to X-Ray Vision: a static an
 Designed originally for supply-chain attack detection, cleave is suitable for interactive use, differential analysis, and as part of a machine-learning pipeline. See [Atomdrift Scan](https://github.com/atomdrift-project/scan) for ML-based malware detection based on cleave.
 
 Oh, and cleave is hella fast too - analyzing most programs in under 2 seconds:
-  <img src="media/toc.png" alt="cleave analyzing a sample (toc)" width="760">
 
-  The --annotate view, showing macho malware:
+<img src="media/toc.png" alt="cleave analyzing a sample (toc)" width="760">
 
-  <img src="media/annotate.png" alt="cleave annotate a sample" width="760">
+The `--annotate` view, showing Mach-O malware:
 
-  And the diff subcommand, highlighting a supply-chain attack:
+<img src="media/annotate.png" alt="cleave annotate a sample" width="760">
+
+And the `diff` subcommand, highlighting a supply-chain attack:
 
 <img src="media/diff.png" alt="cleave diff of a supply-chain attack" width="760">
- 
+
 The trait hierarchy is inspired by MITRE's [Malware Behavior Catalog](https://github.com/MBCProject/mbc-markdown), and [Systema Naturae](https://en.wikipedia.org/wiki/Systema_Naturae) by Carl Linnaeus.
 
 ## Install
@@ -46,7 +47,7 @@ make install
 
 * [malcontent](https://github.com/chainguard-dev/malcontent) - our previous attempt at creating a multi-platform static analyzer
 * [capa (Mandiant)](https://github.com/mandiant/capa/) - the original inspiration for malcontent and this project (slow and limited)
-* [OSSGadget (Microsoft)](https://github.com/microsoft/OSSGadget) - quite similar; but for only source languages.
+* [OSSGadget (Microsoft)](https://github.com/microsoft/OSSGadget) - quite similar, though only for source languages.
 * [maratus](https://github.com/0x4D31/maratus) - new! a static analyzer focused on macOS artifacts.
 
 ## License

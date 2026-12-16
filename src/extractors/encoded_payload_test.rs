@@ -1146,8 +1146,8 @@ fn onnx_layers_extracts_metadata_props_and_chat_template() {
     );
 
     let mut onnx = Vec::new();
-    // field 1: ir_version = 9
-    pb_varint(&mut onnx, (1 << 3) | 0);
+    // field 1: ir_version = 9 (wire type 0 = varint)
+    pb_varint(&mut onnx, 1 << 3);
     pb_varint(&mut onnx, 9);
     // field 2: producer_name = "pytorch"
     pb_bytes(&mut onnx, 2, b"pytorch");

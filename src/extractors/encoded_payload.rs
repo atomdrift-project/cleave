@@ -1156,7 +1156,7 @@ pub(crate) fn onnx_layers(data: &[u8]) -> Vec<ExtractedPayload> {
         }
     }
     for (off, k, v) in props {
-        if out.len() >= MAX_GGUF_TEMPLATES + 1 {
+        if out.len() > MAX_GGUF_TEMPLATES {
             break;
         }
         let kl = k.to_ascii_lowercase();

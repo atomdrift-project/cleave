@@ -108,7 +108,8 @@ fn embed_elf_at(buf: &mut Vec<u8>, offset: usize) {
 /// Match an installer trait on the host file under either its current namespace
 /// (`metadata/installer/layout::`) or the pre-reorg namespace
 /// (`metadata/file/format/installer::`), since library tests evaluate against
-/// whichever feed is installed locally and `oss` can lag `traits-dev`.
+/// whichever rule feed is installed locally and older feeds may still use the
+/// legacy namespace.
 fn has_installer_trait(report: &serde_json::Value, name: &str) -> bool {
     let current = format!("metadata/installer/layout::{name}");
     let legacy = format!("metadata/file/format/installer::{name}");

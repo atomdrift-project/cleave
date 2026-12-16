@@ -56,11 +56,18 @@ fn inline_interp_re() -> Option<&'static Regex> {
 }
 
 /// Matches a shell heredoc feeding source code into an interpreter on stdin:
-/// `python3 - <<'PY'`, `node - <<'JS'`, `ruby <<-EOF`, `perl <<'PL'`,
-/// `osascript <<'EOF'`, `osascript -l JavaScript <<'EOF'`.
+/// `python3 - <<'PY'`, `python3 - "$1" "${2:-}" <<'PY'`,
+/// `python3 /dev/stdin "$1" <<'PY'`, `node /proc/self/fd/0 <<'JS'`,
+/// `ruby <<-EOF`, `perl <<'PL'`, `osascript <<'EOF'`,
+/// `osascript -l JavaScript <<'EOF'`.
+///
+/// Positional arguments are accepted only after an explicit stdin-script
+/// operand (`-`, `/dev/stdin`, or `/proc/self/fd/0`) so
+/// `python3 script.py <<'DATA'` (stdin data for a script file) is not
+/// misclassified as embedded source code.
 fn heredoc_interp_re() -> Option<&'static Regex> {
     static_regex!(
-        r#"(?:^|[\s;&|(])(?:/[A-Za-z0-9_./-]+/)?(python3|python|nodejs|node|deno|bun|ruby|perl|php|osascript)(?i:\.exe)?(?:\s+(?:-l\s+(?:JavaScript|AppleScript|javascript|applescript)|-[A-Za-z0-9_=-]+|-))*\s*<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]{0,63})'|"([A-Za-z_][A-Za-z0-9_-]{0,63})"|\\?([A-Za-z_][A-Za-z0-9_-]{0,63}))"#
+        r#"(?:^|[\s;&|(])(?:/[A-Za-z0-9_./-]+/)?(python3|python|nodejs|node|deno|bun|ruby|perl|php|osascript)(?i:\.exe)?(?:\s+(?:-l\s+(?:JavaScript|AppleScript|javascript|applescript)|-[A-Za-z0-9_=-]+))*(?:\s+(?:-|(?:/dev/stdin|/proc/self/fd/0))(?:\s+[^;&|<>\n]{1,256})?)?\s*<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]{0,63})'|"([A-Za-z_][A-Za-z0-9_-]{0,63})"|\\?([A-Za-z_][A-Za-z0-9_-]{0,63}))"#
     )
 }
 

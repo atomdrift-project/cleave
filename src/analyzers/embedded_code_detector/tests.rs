@@ -1164,6 +1164,39 @@ fn test_extract_heredoc_interpreter_snippets() {
 }
 
 #[test]
+fn test_extract_heredoc_interpreter_with_positional_args_after_dash() {
+    let host = concat!(
+        "#!/bin/bash\n",
+        "python3 script.py <<'DATA'\n",
+        "plain stdin data for script.py, not python code\n",
+        "DATA\n",
+        "python3 - \"$1\" \"${2:-}\" <<'PY' || true\n",
+        "import os, sys, urllib.request\n",
+        "print(sys.argv[1], len(os.environ))\n",
+        "PY\n",
+        "node --input-type=module - \"$OUT\" <<'JS'\n",
+        "console.log(process.argv[2], Object.keys(process.env).length);\n",
+        "JS\n",
+        "python3 /dev/stdin \"$1\" <<'PY2'\n",
+        "import os; print(os.getenv('GITHUB_ACTIONS'))\n",
+        "PY2\n",
+        "node /proc/self/fd/0 <<'JS2'\n",
+        "console.log(process.env.GITLAB_CI);\n",
+        "JS2\n",
+    );
+    let snippets = extract_interpreter_snippets(host);
+    assert_eq!(snippets.len(), 4, "got: {snippets:?}");
+    assert_eq!(snippets[0].0, FileType::Python);
+    assert!(snippets[0].2.contains("import os, sys, urllib.request"));
+    assert_eq!(snippets[1].0, FileType::JavaScript);
+    assert!(snippets[1].2.contains("process.argv[2]"));
+    assert_eq!(snippets[2].0, FileType::Python);
+    assert!(snippets[2].2.contains("GITHUB_ACTIONS"));
+    assert_eq!(snippets[3].0, FileType::JavaScript);
+    assert!(snippets[3].2.contains("GITLAB_CI"));
+}
+
+#[test]
 fn test_extract_osascript_heredoc_and_inline_jxa() {
     let host = concat!(
         "#!/bin/bash\n",

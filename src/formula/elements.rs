@@ -19,7 +19,7 @@
 //!   Ir(image) Ne(archive) Pa(ckage) Pd(ocument) Pm(ermission) Pt(lang)
 //!   Re(gistry) Si(gnature) Ts(installer) V(endor)
 //!
-//! Well-known: Am(pp) Ga(me) Li(b) Lu(duaL-Use) Mc(malware-code) Nd(uNwanteD)
+//! Well-known: Am(pp) Cs(CheatS) Ga(me) Li(b) Lu(duaL-Use) Mc(malware-code) Nd(uNwanteD)
 //!   Te(ool)
 //!
 //! Every second-level traits directory has an element, except those
@@ -161,6 +161,8 @@ pub(crate) const VANADIUM: Element = Element::new(23, "V", "Vanadium");
 
 /// Am for APplication (Americium).
 pub(crate) const AMERICIUM: Element = Element::new(95, "Am", "Americium");
+/// Cs for CheatS (Cesium).
+pub(crate) const CESIUM: Element = Element::new(55, "Cs", "Cesium");
 /// Ga for GAme.
 pub(crate) const GALLIUM: Element = Element::new(31, "Ga", "Gallium");
 /// Li for LIb.
@@ -235,6 +237,7 @@ pub(crate) fn category_to_element(top: &str, sub: &str) -> Option<Element> {
         ("metadata", "vendor") => VANADIUM,
 
         ("well-known", "app") => AMERICIUM,
+        ("well-known", "cheats") => CESIUM,
         ("well-known", "dual-use") => LUTETIUM,
         ("well-known", "game") => GALLIUM,
         ("well-known", "lib") => LITHIUM,
@@ -341,7 +344,7 @@ mod tests {
             (
                 "well-known",
                 &[
-                    "app", "dual-use", "game", "lib", "malware", "tool", "unwanted",
+                    "app", "cheats", "dual-use", "game", "lib", "malware", "tool", "unwanted",
                 ],
             ),
         ];

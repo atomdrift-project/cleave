@@ -427,7 +427,7 @@ const WELL_KNOWN_LIB_CATEGORIES: &[&str] = &[
 /// this set is reported by the directory whitelist; this list is reused here to scope
 /// second-level subcategory checks.
 const WELL_KNOWN_TOP_LEVEL: &[&str] = &[
-    "malware", "unwanted", "dual-use", "tool", "app", "lib", "game",
+    "malware", "unwanted", "dual-use", "tool", "app", "lib", "game", "cheats",
 ];
 
 /// Validate that well-known/<category>/ only contains whitelisted second-level

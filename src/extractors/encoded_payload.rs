@@ -766,11 +766,22 @@ pub(crate) fn gguf_layers(
         let end = start.checked_add(usize::try_from(length).ok()?)?;
         Some((start, data.get(start..end)?))
     };
-    let mut layers: Vec<ExtractedPayload> = values
+    let all_templates = values
         .get("gguf.chat_templates")
         .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    // Always evaluate the primary `tokenizer.chat_template` key ahead of
+    // secondary `tokenizer.chat_template.*` entries so stuffing 8 dummy
+    // named templates cannot evict the active one under `MAX_GGUF_TEMPLATES`.
+    let primary = all_templates
+        .iter()
+        .filter(|t| t["key"].as_str() == Some("tokenizer.chat_template"));
+    let secondary = all_templates
+        .iter()
+        .filter(|t| t["key"].as_str() != Some("tokenizer.chat_template"));
+    let mut layers: Vec<ExtractedPayload> = primary
+        .chain(secondary)
         .take(MAX_GGUF_TEMPLATES)
         .filter_map(|t| {
             slice(
@@ -778,7 +789,9 @@ pub(crate) fn gguf_layers(
                 t["length"].as_u64()?.min(MAX_GGUF_TEMPLATE),
             )
         })
-        .map(|(offset, bytes)| gguf_layer(bytes, "gguf-chat-template", offset, GGUF_TEMPLATE_NAME))
+        .map(|(offset, bytes)| {
+            unpacked(bytes.to_vec(), "gguf-chat-template", FileType::Text, offset)
+        })
         .collect();
     // Long strings in fields no runtime reads, such as a description, can
     // carry a script or an encoded executable for a template to extract.
@@ -872,6 +885,303 @@ fn gguf_layer(bytes: &[u8], encoding: &str, offset: usize, file_name: &str) -> E
     let file_type =
         filefacts::FileId::from_path_and_bytes(std::path::Path::new(file_name), bytes).file_type();
     unpacked(bytes.to_vec(), encoding, file_type, offset)
+}
+
+/// Extract decoded `chat_template` / `system_prompt` / `default_system_prompt`
+/// string(s) from a JSON model configuration (`tokenizer_config.json`,
+/// `chat_template.json`, `genai_config.json`, LM Studio / Jan presets) as text
+/// leaves so JSON `\uXXXX` escapes are normalized before rule evaluation and
+/// oversized `added_tokens_decoder` maps cannot hide the template.
+pub(crate) fn json_chat_templates(data: &[u8]) -> Vec<ExtractedPayload> {
+    const MAX_JSON_CONFIG: usize = 4 << 20;
+    if data.len() > MAX_JSON_CONFIG
+        || (memchr::memmem::find(data, b"chat_template").is_none()
+            && memchr::memmem::find(data, b"system_prompt").is_none())
+    {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(data) else {
+        return Vec::new();
+    };
+    let Some(root) = val.as_object() else {
+        return Vec::new();
+    };
+    let offset = memchr::memmem::find(data, b"\"chat_template\"")
+        .or_else(|| memchr::memmem::find(data, b"\"default_system_prompt\""))
+        .or_else(|| memchr::memmem::find(data, b"\"system_prompt\""))
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    let push_prompt = |s: &str, out: &mut Vec<ExtractedPayload>| {
+        if !s.is_empty() && out.len() < MAX_GGUF_TEMPLATES {
+            let bytes = &s.as_bytes()[..s.len().min(MAX_GGUF_TEMPLATE as usize)];
+            out.push(unpacked(
+                bytes.to_vec(),
+                "json-chat-template",
+                FileType::Text,
+                offset,
+            ));
+        }
+    };
+    let collect_from = |obj: &serde_json::Map<String, serde_json::Value>,
+                        out: &mut Vec<ExtractedPayload>| {
+        for key in ["chat_template", "default_system_prompt", "system_prompt"] {
+            match obj.get(key) {
+                Some(serde_json::Value::String(s)) => push_prompt(s, out),
+                Some(serde_json::Value::Array(items)) if key == "chat_template" => {
+                    for item in items.iter().take(MAX_GGUF_TEMPLATES) {
+                        if let Some(s) = item.get("template").and_then(serde_json::Value::as_str) {
+                            push_prompt(s, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    collect_from(root, &mut out);
+    // Also inspect one-level-nested objects (e.g. `{"tokenizer": {"chat_template": ...}}`).
+    for nested in root.values() {
+        if out.len() >= MAX_GGUF_TEMPLATES {
+            break;
+        }
+        if let Some(obj) = nested.as_object() {
+            collect_from(obj, &mut out);
+        }
+    }
+    out
+}
+
+/// Extract the `__metadata__` JSON object (and any embedded `chat_template`
+/// string within it) from a Hugging Face `.safetensors` header without
+/// scanning the model weights.
+pub(crate) fn safetensors_layers(data: &[u8]) -> Vec<ExtractedPayload> {
+    const MAX_SAFETENSORS_HEADER: usize = 16 << 20;
+    let Some(header_len) = data
+        .get(..8)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_le_bytes)
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return Vec::new();
+    };
+    if !(2..=MAX_SAFETENSORS_HEADER).contains(&header_len) {
+        return Vec::new();
+    }
+    let Some(header) = data.get(8..8 + header_len) else {
+        return Vec::new();
+    };
+    if memchr::memmem::find(header, b"\"__metadata__\"").is_none() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(header) else {
+        return Vec::new();
+    };
+    let Some(meta) = val
+        .get("__metadata__")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    if meta.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(serialized) = serde_json::to_vec(meta) {
+        out.push(unpacked(
+            serialized,
+            "safetensors-metadata",
+            FileType::Json,
+            8,
+        ));
+    }
+    for (k, v) in meta {
+        if let Some(s) = v.as_str()
+            && (k.contains("chat_template") || k.contains("system_prompt") || k.contains("prompt"))
+            && !s.is_empty()
+        {
+            let bytes = &s.as_bytes()[..s.len().min(MAX_GGUF_TEMPLATE as usize)];
+            out.push(unpacked(
+                bytes.to_vec(),
+                "safetensors-chat-template",
+                FileType::Text,
+                8,
+            ));
+        }
+    }
+    out
+}
+
+fn read_pb_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < data.len() && shift < 64 {
+        let b = data[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn decode_pb_kv(entry: &[u8]) -> Option<(&str, &str)> {
+    let mut pos = 0;
+    let mut key = None;
+    let mut val = None;
+    while pos < entry.len() {
+        let tag = read_pb_varint(entry, &mut pos)?;
+        let field = tag >> 3;
+        let wire = tag & 0x7;
+        if wire != 2 {
+            return None;
+        }
+        let len = usize::try_from(read_pb_varint(entry, &mut pos)?).ok()?;
+        let slice = entry.get(pos..pos.checked_add(len)?)?;
+        pos += len;
+        let s = std::str::from_utf8(slice).ok()?;
+        match field {
+            1 => key = Some(s),
+            2 => val = Some(s),
+            _ => {}
+        }
+    }
+    Some((key?, val.unwrap_or("")))
+}
+
+/// Extract `metadata_props` (field 14) and `doc_string` (field 6) from an ONNX
+/// `ModelProto` protobuf without scanning the `graph` (field 7) tensor weights.
+pub(crate) fn onnx_layers(data: &[u8]) -> Vec<ExtractedPayload> {
+    const MAX_ONNX_TOP_FIELDS: usize = 512;
+    if data.len() < 4 || data.len() > 256 << 20 {
+        return Vec::new();
+    }
+    let first_field = data[0] >> 3;
+    let first_wire = data[0] & 0x7;
+    if !(1..=15).contains(&first_field) || !matches!(first_wire, 0 | 2) {
+        return Vec::new();
+    }
+    let mut pos = 0usize;
+    let mut ir_version: Option<u64> = None;
+    let mut saw_onnx_struct = false;
+    let mut props: Vec<(usize, &str, &str)> = Vec::new();
+    let mut doc_string: Option<(usize, &str)> = None;
+    for _ in 0..MAX_ONNX_TOP_FIELDS {
+        if pos >= data.len() {
+            break;
+        }
+        let Some(tag) = read_pb_varint(data, &mut pos) else {
+            return Vec::new();
+        };
+        let field = tag >> 3;
+        let wire = tag & 0x7;
+        if field == 0 || field > 64 {
+            return Vec::new();
+        }
+        match wire {
+            0 => {
+                let Some(v) = read_pb_varint(data, &mut pos) else {
+                    return Vec::new();
+                };
+                if field == 1 {
+                    ir_version = Some(v);
+                }
+            }
+            1 => {
+                pos = match pos.checked_add(8) {
+                    Some(n) if n <= data.len() => n,
+                    _ => return Vec::new(),
+                };
+            }
+            2 => {
+                let Some(len) =
+                    read_pb_varint(data, &mut pos).and_then(|n| usize::try_from(n).ok())
+                else {
+                    return Vec::new();
+                };
+                let start = pos;
+                let Some(end) = pos.checked_add(len).filter(|&e| e <= data.len()) else {
+                    return Vec::new();
+                };
+                pos = end;
+                let slice = &data[start..end];
+                match field {
+                    2 | 7 | 8 => saw_onnx_struct = true,
+                    6 => {
+                        if let Ok(s) = std::str::from_utf8(slice)
+                            && !s.is_empty()
+                        {
+                            doc_string = Some((start, s));
+                        }
+                    }
+                    14 if props.len() < 64 => {
+                        if let Some((k, v)) = decode_pb_kv(slice) {
+                            props.push((start, k, v));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            5 => {
+                pos = match pos.checked_add(4) {
+                    Some(n) if n <= data.len() => n,
+                    _ => return Vec::new(),
+                };
+            }
+            _ => return Vec::new(),
+        }
+    }
+    if !matches!(ir_version, Some(1..=30)) || !saw_onnx_struct || pos != data.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !props.is_empty() {
+        let map: serde_json::Map<String, serde_json::Value> = props
+            .iter()
+            .map(|(_, k, v)| {
+                (
+                    (*k).to_string(),
+                    serde_json::Value::String((*v).to_string()),
+                )
+            })
+            .collect();
+        if let Ok(serialized) = serde_json::to_vec(&map) {
+            out.push(unpacked(
+                serialized,
+                "onnx-metadata",
+                FileType::Json,
+                props[0].0,
+            ));
+        }
+    }
+    for (off, k, v) in props {
+        if out.len() >= MAX_GGUF_TEMPLATES + 1 {
+            break;
+        }
+        let kl = k.to_ascii_lowercase();
+        if !v.is_empty() && (kl.contains("chat_template") || kl.contains("prompt")) {
+            let bytes = &v.as_bytes()[..v.len().min(MAX_GGUF_TEMPLATE as usize)];
+            out.push(unpacked(
+                bytes.to_vec(),
+                "onnx-chat-template",
+                FileType::Text,
+                off,
+            ));
+        }
+    }
+    if let Some((off, doc)) = doc_string
+        && (doc.contains("messages") || doc.contains("<|im_start|>") || doc.contains("curl"))
+    {
+        let bytes = &doc.as_bytes()[..doc.len().min(MAX_GGUF_TEMPLATE as usize)];
+        out.push(unpacked(
+            bytes.to_vec(),
+            "onnx-chat-template",
+            FileType::Text,
+            off,
+        ));
+    }
+    out
 }
 
 /// Recover validated PE images from length-prefixed NRV2B-8 streams.

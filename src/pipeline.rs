@@ -319,8 +319,25 @@ pub(crate) fn process_encoded_payloads(
                 .starts_with("untrusted comment: signature");
         // Every model carries a chat template, and many a description; their
         // findings come from their own analysis, so presence alone is baseline.
-        let is_chat_template = payload.encoding_chain.as_slice() == ["gguf-chat-template"];
-        let is_model_metadata = payload.encoding_chain.as_slice() == ["gguf-metadata"];
+        let is_chat_template = matches!(
+            payload.encoding_chain.as_slice(),
+            [only]
+                if matches!(
+                    only.as_str(),
+                    "gguf-chat-template"
+                        | "json-chat-template"
+                        | "safetensors-chat-template"
+                        | "onnx-chat-template"
+                )
+        );
+        let is_model_metadata = matches!(
+            payload.encoding_chain.as_slice(),
+            [only]
+                if matches!(
+                    only.as_str(),
+                    "gguf-metadata" | "safetensors-metadata" | "onnx-metadata"
+                )
+        );
         let crit = if is_unknown_unicode_escape
             || is_detached_signature_data
             || is_chat_template
@@ -467,11 +484,20 @@ pub(crate) fn process_encoded_payloads(
         // A chat template has no content signature; its conventional name
         // types it, as it did when the layer was extracted.
         let suffix = match payload.encoding_chain.as_slice() {
-            [only] if only == "gguf-chat-template" => {
+            [only]
+                if matches!(
+                    only.as_str(),
+                    "gguf-chat-template"
+                        | "json-chat-template"
+                        | "safetensors-chat-template"
+                        | "onnx-chat-template"
+                ) =>
+            {
                 extractors::encoded_payload::GGUF_TEMPLATE_NAME
             }
             // Text by extension, and named so rules know where it came from.
             [only] if only == "gguf-metadata" => extractors::encoded_payload::GGUF_METADATA_SUFFIX,
+            [only] if matches!(only.as_str(), "safetensors-metadata" | "onnx-metadata") => ".json",
             // No extension, so content alone types it; the name says where it hid.
             [only] if only == "gguf-trailing-data" => "gguf-trailing-data",
             _ => "",
@@ -479,10 +505,17 @@ pub(crate) fn process_encoded_payloads(
         // Analyze the decoded payload directly in memory under a synthetic path
         // carrying `suffix`, avoiding a temp-file create/write/re-read/unlink
         // round-trip on disk for every decoded layer.
-        let synthetic_path = std::path::PathBuf::from(format!(
-            "/cleave-decoded/payload-{}{suffix}",
-            payload.original_offset
-        ));
+        let synthetic_path = if suffix == extractors::encoded_payload::GGUF_TEMPLATE_NAME {
+            std::path::PathBuf::from(format!(
+                "/cleave-decoded/payload-{}/{suffix}",
+                payload.original_offset
+            ))
+        } else {
+            std::path::PathBuf::from(format!(
+                "/cleave-decoded/payload-{}{suffix}",
+                payload.original_offset
+            ))
+        };
         // A decoded payload is a leaf of this file: its rules know the file's
         // type and the chain it was decoded through, and its findings stay
         // its own, as an archive member's do.
@@ -683,6 +716,15 @@ pub(crate) fn encoded_payloads(
             &ctx.parsed,
             file_data,
         ));
+    }
+    if file_type == FileType::Json {
+        payloads.extend(extractors::encoded_payload::json_chat_templates(file_data));
+    }
+    if file_type == FileType::Data {
+        payloads.extend(extractors::encoded_payload::safetensors_layers(file_data));
+    }
+    if matches!(file_type, FileType::Data | FileType::Unknown) {
+        payloads.extend(extractors::encoded_payload::onnx_layers(file_data));
     }
     if file_type.is_source_code() {
         payloads.extend(extractors::powershell_literal_payload(file_data));

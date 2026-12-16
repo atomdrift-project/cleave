@@ -932,8 +932,9 @@ const ALLOWED_SUPPLY_CHAIN: &[&str] = &[
 /// - app/    — end-user applications
 /// - lib/    — libraries and frameworks
 /// - game/   — games and game engines
+/// - cheats/ — game cheats, trainers, overlays, and tamper loaders
 const ALLOWED_WELL_KNOWN: &[&str] = &[
-    "malware", "unwanted", "dual-use", "tool", "app", "lib", "game",
+    "malware", "unwanted", "dual-use", "tool", "app", "lib", "game", "cheats",
 ];
 
 /// Allowed subdirectories in well-known/malware/

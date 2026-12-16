@@ -248,7 +248,10 @@ tracing = "0.1"
 # dependency here re-arms the bridge for the whole binary.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi", "smallvec", "std"] }
 
-fs_squashfs = { package = "rust-fs-squashfs", version = "0.4" }
+# Forked on the 0.4 line to bump ruzstd to 0.9.1 (RUSTSEC-2026-0344) and lru
+# to 0.19 (RUSTSEC-2026-0002, RUSTSEC-2026-0253) while upstream remains on
+# ruzstd 0.8 / lru 0.12.
+fs_squashfs = { package = "rust-fs-squashfs", git = "https://github.com/tstromberg/rust-fs-squashfs", branch = "v0.4" }
 fs_core = { package = "rust-fs-core", version = "0.3" }
 
 # Feature-only dependencies that no source file imports.

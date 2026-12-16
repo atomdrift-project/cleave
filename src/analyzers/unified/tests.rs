@@ -936,6 +936,42 @@ local raw = [[\065]]
 }
 
 #[test]
+fn python_raw_string_literals_preserve_backslashes_while_normal_strings_unescape() {
+    let analyzer = UnifiedSourceAnalyzer::for_file_type(&FileType::Python).unwrap();
+    let source = r#"normal = "\x41\x42\x43"
+raw_payload = r"""
+data = b'\x83\n\'quoted'
+"""
+raw_bytes = rb"\x44\x45\x46"
+"#;
+    let report = analyzer.analyze_source(Path::new("dropper.py"), source);
+    // Normal string literal gets an unescaped companion in `ast`.
+    assert!(
+        report
+            .strings
+            .iter()
+            .any(|s| s.section.as_deref() == Some("ast") && s.value.as_ref() == "ABC")
+    );
+    // Raw triple-quoted string must NOT unescape `\x83`, `\n`, or `\'`.
+    assert!(report.strings.iter().any(|s| {
+        s.section.as_deref() == Some("ast") && s.value.contains(r"b'\x83\n\'quoted'")
+    }));
+    assert!(
+        !report
+            .strings
+            .iter()
+            .any(|s| { s.section.as_deref() == Some("ast") && s.value.contains("b'\u{83}") })
+    );
+    // Raw byte string `rb"..."` must NOT emit unescaped `DEF`.
+    assert!(
+        !report
+            .strings
+            .iter()
+            .any(|s| s.section.as_deref() == Some("ast") && s.value.as_ref() == "DEF")
+    );
+}
+
+#[test]
 fn lua_prometheus_constants_recover_decoded_lua_layer() {
     let analyzer = UnifiedSourceAnalyzer::for_file_type(&FileType::Lua).unwrap();
     // Same independent-key Prometheus test fixture structure used in

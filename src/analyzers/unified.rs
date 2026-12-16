@@ -1155,16 +1155,43 @@ impl UnifiedSourceAnalyzer {
         // `cleave facts literals`, which reports the decoded value, disagree
         // with what rules could match — so an author following the rule guide
         // would write a matcher against a string that could never fire.
-        let lua_long_string = self.config.name == "lua"
-            && (text.starts_with('[')
-                || node.parent().is_some_and(|parent| {
-                    parent.kind() == "string"
-                        && parent
-                            .utf8_text(source)
-                            .is_ok_and(|raw| raw.starts_with('['))
-                }));
-        let decoded_escapes = if lua_long_string {
-            // Lua long-bracket strings are raw, unlike quoted short strings.
+        let is_python_raw = |raw: &str| {
+            let trimmed = raw.trim_start_matches(['b', 'B', 'f', 'F', 'r', 'R', 'u', 'U']);
+            let prefix = &raw[..raw.len() - trimmed.len()];
+            !prefix.is_empty()
+                && prefix.len() <= 2
+                && (trimmed.starts_with('"') || trimmed.starts_with('\''))
+                && prefix.bytes().any(|b| matches!(b, b'r' | b'R'))
+        };
+        let is_raw_string = match self.config.name {
+            "lua" => {
+                text.starts_with('[')
+                    || node.parent().is_some_and(|parent| {
+                        parent.kind() == "string"
+                            && parent
+                                .utf8_text(source)
+                                .is_ok_and(|raw| raw.starts_with('['))
+                    })
+            }
+            "python" => {
+                is_python_raw(text)
+                    || node.parent().is_some_and(|parent| {
+                        parent.kind() == "string"
+                            && parent.utf8_text(source).is_ok_and(is_python_raw)
+                    })
+            }
+            "go" | "rust" => node.kind() == "raw_string_literal",
+            "shell" => node.kind() == "raw_string",
+            "csharp" => {
+                matches!(
+                    node.kind(),
+                    "verbatim_string_literal" | "raw_string_literal"
+                ) || text.starts_with("@\"")
+            }
+            _ => false,
+        };
+        let decoded_escapes = if is_raw_string {
+            // Raw/verbatim string literals preserve backslashes verbatim.
             s.to_string()
         } else {
             filefacts::decode_source_escapes_for_type(

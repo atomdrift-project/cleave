@@ -105,6 +105,14 @@ const EQUIVALENCE_QUERIES: &[(&str, usize)] = &[
     ),
 ];
 
+/// Sibling sequences tree-sitter calls rooted: its check stops at the first
+/// sibling's alternation. Each matches once in [`FIXTURE`]'s `top` and `fire`.
+const SIBLING_SEQUENCES: &[&str] = &[
+    "((lexical_declaration (variable_declarator name: [(identifier) @n (object_pattern) @n])) . (expression_statement (call_expression function: (identifier) @f arguments: (arguments (identifier) @a))) (#eq? @n \"top\") (#eq? @f \"fire\") (#eq? @a \"top\"))",
+    "((lexical_declaration (variable_declarator name: [(identifier) @n (object_pattern) @n])) (expression_statement (call_expression function: (identifier) arguments: (arguments (identifier) @a))) (#eq? @n @a) (#eq? @a \"top\"))",
+    "([((lexical_declaration (variable_declarator name: [(identifier) @n (object_pattern) @n])) . (expression_statement (call_expression arguments: (arguments (identifier) @a))))] (#eq? @a \"top\"))",
+];
+
 const FIXTURE: &str = r#"
 const { resolve } = require("dns");
 resolve("a.example");
@@ -248,6 +256,9 @@ fn anchors_need_a_bound_literal_capture_in_every_pattern() {
     assert!(!anchored(
         "((identifier) @a . (identifier) @b (#eq? @a \"x\"))"
     ));
+    for sequence in SIBLING_SEQUENCES {
+        assert!(!anchored(sequence), "{sequence}");
+    }
     // A wildcard parent whose first child is concrete starts at the child,
     // and is anchored with a root check by its witness capture.
     assert!(anchored(
@@ -376,6 +387,21 @@ fn anchored_queries_match_the_whole_tree_walk() {
 
         let whole = evaluate(FIXTURE, query, false);
         assert_eq!(whole.match_count, expected, "{query}");
+        assert_eq!(
+            summary(&whole),
+            summary(&evaluate(FIXTURE, query, true)),
+            "{query}"
+        );
+    }
+}
+
+/// A literal in a later sibling must not move the start past the first one.
+#[test]
+fn sibling_sequences_match_the_whole_tree_walk() {
+    let _count = MatchCountGuard::set(true);
+    for query in SIBLING_SEQUENCES {
+        let whole = evaluate(FIXTURE, query, false);
+        assert_eq!(whole.match_count, 1, "{query}");
         assert_eq!(
             summary(&whole),
             summary(&evaluate(FIXTURE, query, true)),

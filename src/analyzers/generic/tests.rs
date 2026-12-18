@@ -431,3 +431,36 @@ fn static_library_members_are_analyzed_as_children() {
         });
     assert_eq!(member.file_type, "pe");
 }
+
+/// The Perl of a template is a layer of its own, where the Perl rules reach
+/// it, and a Perl file's inline C is one that the C rules reach.
+#[test]
+fn perl_and_its_templates_expose_the_source_they_carry() {
+    let page = "<%init>\nmy $out = `uptime`;\nprint $out;\n</%init>\n<p>Hello</p>\n";
+    for file_type in [FileType::Text, FileType::Html] {
+        let path = PathBuf::from("index.mhtml");
+        let input = AnalysisInput::new(&path, page.as_bytes(), file_type);
+        let report = GenericAnalyzer::new(file_type)
+            .analyze_input(&input)
+            .unwrap();
+        assert!(
+            report.files.iter().any(|f| f.file_type == "perl"),
+            "{file_type:?}: {:?}",
+            report.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+    }
+
+    let module =
+        "package Fast;\nuse Inline C => <<'END_C';\nint f(int x) { return x + 1; }\nEND_C\n1;\n";
+    let path = PathBuf::from("Fast.pm");
+    let input = AnalysisInput::new(&path, module.as_bytes(), FileType::Perl);
+    let report = crate::analyzers::unified::UnifiedSourceAnalyzer::for_file_type(&FileType::Perl)
+        .unwrap()
+        .analyze_input(&input)
+        .unwrap();
+    assert!(
+        report.files.iter().any(|f| f.file_type == "c"),
+        "{:?}",
+        report.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+}

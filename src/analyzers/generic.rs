@@ -210,6 +210,24 @@ impl GenericAnalyzer {
             }
         }
 
+        // A template's Perl blocks, which its markup or text hides from the
+        // Perl rules.
+        if self.detect_embedded
+            && matches!(
+                self.file_type,
+                FileType::Html | FileType::Text | FileType::Unknown
+            )
+            && let Some(ctx) = source_ctx
+        {
+            crate::analyzers::embedded_layers::attach(
+                &mut report,
+                &file_path.display().to_string(),
+                self.file_type,
+                ctx,
+                &self.engine,
+            );
+        }
+
         // `pyc.*` kv comes from filefacts's dual emission in the
         // capability mapper — no synthesis needed here.
 

@@ -83,8 +83,13 @@ impl Anchors {
                     query.start_byte_for_pattern(pattern)..query.end_byte_for_pattern(pattern),
                 )?;
                 let shape = capture_depths(text)?;
-                // A sibling sequence has no single node to start at; a wildcard
-                // root is started at its first child.
+                // A sibling sequence has no single node to start at. Tree-sitter
+                // reports one as rooted when its first sibling holds an
+                // alternation, so the shape decides.
+                if shape.sequence {
+                    return None;
+                }
+                // A wildcard root is started at its first child.
                 if !query.is_pattern_rooted(pattern) {
                     if shape.root != Some("_") {
                         return None;
@@ -381,6 +386,9 @@ struct Shape<'s> {
     /// pattern is one unquantified node; `None` for a sibling sequence or a
     /// root alternation.
     root: Option<&'s str>,
+    /// Whether the pattern, or a branch of its root alternation, is a group
+    /// of several sibling nodes.
+    sequence: bool,
 }
 
 /// Read one pattern's source into its [`Shape`]; `None` for syntax this
@@ -391,11 +399,22 @@ fn capture_depths(source: &str) -> Option<Shape<'_>> {
         return None;
     }
     /// One open `(` or `[`: whether it is a named-node pattern, and whether it
-    /// sits inside a predicate.
+    /// sits inside a predicate. `siblings` counts the patterns directly inside
+    /// a group above the pattern's root.
     struct Open {
         at: usize,
         node: bool,
         predicate: bool,
+        siblings: Option<u32>,
+    }
+    /// Count one more pattern in the group `stack` is directly inside, and
+    /// say whether that group now holds a sequence.
+    fn adds_sibling(stack: &mut [Open]) -> bool {
+        let Some(siblings) = stack.last_mut().and_then(|open| open.siblings.as_mut()) else {
+            return false;
+        };
+        *siblings += 1;
+        *siblings > 1
     }
     let mut stack: Vec<Open> = Vec::new();
     // The depth of each node pattern, by the index of its `(`.
@@ -405,6 +424,7 @@ fn capture_depths(source: &str) -> Option<Shape<'_>> {
     let mut depths: FxHashMap<&str, Option<Vec<u32>>> = FxHashMap::default();
     // Named-node patterns at the top level: where each opens, and its kind.
     let mut top: Vec<(usize, &str)> = Vec::new();
+    let mut sequence = false;
     for (i, &token) in tokens.iter().enumerate() {
         let in_predicate = stack.last().is_some_and(|open| open.predicate);
         match token {
@@ -426,17 +446,29 @@ fn capture_depths(source: &str) -> Option<Shape<'_>> {
                         top.push((i, head));
                     }
                 }
+                let above_root = !predicate && stack.iter().all(|open| !open.node);
+                if !predicate {
+                    sequence |= adds_sibling(&mut stack);
+                }
                 stack.push(Open {
                     at: i,
                     node,
                     predicate,
+                    siblings: (above_root && !node).then_some(0),
                 });
             }
-            "[" => stack.push(Open {
-                at: i,
-                node: false,
-                predicate: in_predicate,
-            }),
+            "[" => {
+                if !in_predicate {
+                    sequence |= adds_sibling(&mut stack);
+                }
+                stack.push(Open {
+                    at: i,
+                    node: false,
+                    predicate: in_predicate,
+                    siblings: None,
+                });
+            }
+            "_" | "\"" if !in_predicate => sequence |= adds_sibling(&mut stack),
             ")" | "]" => {
                 opened_by.insert(i, stack.pop()?.at);
             }
@@ -490,7 +522,11 @@ fn capture_depths(source: &str) -> Option<Shape<'_>> {
             (capture, depths)
         })
         .collect();
-    Some(Shape { depths, root })
+    Some(Shape {
+        depths,
+        root,
+        sequence,
+    })
 }
 
 #[cfg(test)]

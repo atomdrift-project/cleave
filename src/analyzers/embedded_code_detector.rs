@@ -44,15 +44,63 @@ fn interpreter_file_type(interp: &str, invocation: &str) -> Option<FileType> {
 }
 
 /// Matches an interpreter inline-code invocation, capturing the interpreter
-/// name and the opening quote: `python3 -c "..."`, `node -e '...'`,
-/// `ruby -e "..."`, `php -r '...'`, `osascript -e '...'`,
+/// name, the options up to the one that takes the code, and the opening quote:
+/// `python3 -c "..."`, `node -e '...'`, `ruby -rsocket -e "..."`,
+/// `perl -MIO::Socket -we '...'`, `php -r '...'`,
 /// `osascript -l JavaScript -e '...'`. Returns `None` only if the compiled
 /// pattern ever fails — the same fallible-init pattern as the other regex
 /// statics in this crate, so library code never `expect()`s.
 fn inline_interp_re() -> Option<&'static Regex> {
     static_regex!(
-        r#"(?:^|[\s;&|(])(?:/[A-Za-z0-9_./-]+/)?(python3|python|nodejs|node|deno|bun|ruby|perl|php|osascript)(?i:\.exe)?(?:\s+-l\s+(?:JavaScript|AppleScript|javascript|applescript))*\s+(?:-c|-e|-r|--eval)\s+("|')"#
+        r#"(?:^|[\s;&|(])(?:/[A-Za-z0-9_./-]+/)?(python3|python|nodejs|node|deno|bun|ruby|perl|php|osascript)(?i:\.exe)?((?:\s+-[dIl]\s+[A-Za-z0-9_./=-]{1,64}|\s+['"]?-[^\s'"`;&|<>()$]{1,64}(?:['"][^\s'"]{0,64})?['"]?){0,8}?\s+(?:--eval|-[0-9A-Za-z]{0,15}[cerE]))\s*("|')"#
     )
+}
+
+/// Whether `flag`, the last option before a quoted argument, makes `interp`
+/// run that argument as source. Single letters bundle, so Perl's `-lane` and
+/// Python's `-Ic` end in the letter that takes the code.
+fn flag_takes_code(interp: &str, flag: &str) -> bool {
+    if let Some(long) = flag.strip_prefix("--") {
+        return long == "eval";
+    }
+    // The letters that take code, and those whose value is the rest of the
+    // word (`-MFile`, `-rjson`, `-Werror`), so that its last letter is not an
+    // option. `-E` is Perl's `-e` with newer syntax; to Python it is an option.
+    let (code, valued): (&[char], &[char]) = match interp {
+        "perl" => (&['e', 'E'], &['M', 'm', 'I', 'C']),
+        "ruby" => (&['e'], &['r', 'I', 'C', 'W', 'E']),
+        "python" | "python3" => (&['c'], &['W', 'X']),
+        _ => return matches!(flag, "-c" | "-e" | "-r"),
+    };
+    flag.strip_prefix('-')
+        .is_some_and(|short| short.ends_with(code) && !short.starts_with(valued))
+}
+
+/// The most text a quoted argument may span.
+const MAX_QUOTED_CODE: usize = 1024 * 1024;
+
+/// Where the shell ends an argument opened with `quote`, as an offset into
+/// `rest`: at the next quote not escaped by a backslash inside double quotes
+/// or re-opened as `'\\''` or `'"'"'` inside single quotes.
+fn closing_quote(rest: &str, quote: char) -> Option<usize> {
+    let rest = rest.get(..MAX_QUOTED_CODE).unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut from = 0;
+    while let Some(at) = rest.get(from..)?.find(quote).map(|i| from + i) {
+        if quote == '"' && at > 0 && bytes[at - 1] == b'\\' {
+            from = at + 1;
+            continue;
+        }
+        let after = rest.get(at + 1..).unwrap_or_default();
+        if quote == '\''
+            && let Some(escaped) = [r"\''", "\"'\"'"].iter().find(|e| after.starts_with(**e))
+        {
+            from = at + 1 + escaped.len();
+            continue;
+        }
+        return Some(at);
+    }
+    None
 }
 
 /// Matches a shell heredoc feeding source code into an interpreter on stdin:
@@ -84,18 +132,37 @@ fn has_inline_eval_flag(segment: &str) -> bool {
         .any(|tok| matches!(tok, "-c" | "-e" | "-r" | "--eval"))
 }
 
-fn extract_inline_on_line(line: &str) -> Option<(FileType, usize, &str)> {
-    let caps = inline_interp_re()?.captures(line)?;
+/// The inline code of the first interpreter invocation in the line of `s`
+/// starting at `start`, as `(language, offset in s, code)`. The quoted
+/// argument may run past the end of that line.
+fn extract_inline_on_line<'a>(
+    s: &'a str,
+    start: usize,
+    line: &str,
+) -> Option<(FileType, usize, &'a str)> {
+    let caps = inline_interp_re()?.captures_iter(line).find(|caps| {
+        let flag = caps
+            .get(2)
+            .and_then(|options| options.as_str().split_ascii_whitespace().last());
+        caps.get(1)
+            .zip(flag)
+            .is_some_and(|(interp, flag)| flag_takes_code(interp.as_str(), flag))
+    })?;
     let full = caps.get(0)?.as_str();
     let interp = caps.get(1)?.as_str();
-    let quote_m = caps.get(2)?;
-    let quote = quote_m.as_str().as_bytes()[0];
-    let open = quote_m.end();
-    let close = line[open..].rfind(quote as char).map(|i| open + i)?;
-    if close <= open {
-        return None;
-    }
-    let code = &line[open..close];
+    let quote_m = caps.get(3)?;
+    let quote = quote_m.as_str().chars().next()?;
+    let open = start + quote_m.end();
+    let line_end = start + line.len();
+    let rest = line.get(quote_m.end()..)?;
+    let close = match rest.rfind(quote) {
+        Some(i) if quote != '"' || !rest[..i].ends_with('\\') => open + i,
+        // Nothing closes it on this line: the code continues below.
+        last => closing_quote(s.get(line_end..)?, quote)
+            .map(|i| line_end + i)
+            .or_else(|| last.map(|i| open + i))?,
+    };
+    let code = s.get(open..close)?;
     if code.len() < 8 {
         return None;
     }
@@ -159,10 +226,12 @@ pub(crate) fn extract_interpreter_snippets(s: &str) -> Vec<(FileType, usize, &st
                 continue;
             }
         }
-        if let Some((ft, open, code)) = extract_inline_on_line(line) {
-            out.push((ft, line_start + open, code));
-        }
         pos = next_pos;
+        if let Some((ft, open, code)) = extract_inline_on_line(s, line_start, line) {
+            out.push((ft, open, code));
+            // Code that ran past this line is not searched as shell.
+            pos = pos.max(line_slice_at(s, open + code.len()).1);
+        }
     }
     out
 }

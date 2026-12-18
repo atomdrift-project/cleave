@@ -1016,6 +1016,72 @@ fn test_extract_inline_interpreter_code_python3() {
 }
 
 #[test]
+fn options_before_the_code_do_not_hide_it() {
+    for (command, language) in [
+        ("perl -e 'CODE'", FileType::Perl),
+        ("perl -we 'CODE'", FileType::Perl),
+        ("perl -E 'CODE'", FileType::Perl),
+        ("perl -e'CODE'", FileType::Perl),
+        ("perl -MIO::Socket::INET -e 'CODE'", FileType::Perl),
+        (
+            "perl -MHTTP::Tiny -MFile::Temp=tempfile -we 'CODE'",
+            FileType::Perl,
+        ),
+        ("perl -M'IO::Socket::INET' -e 'CODE'", FileType::Perl),
+        ("perl '-MIO' -e 'CODE'", FileType::Perl),
+        ("perl -i.bak -0777 -pe 'CODE' file", FileType::Perl),
+        ("perl -lane 'CODE'", FileType::Perl),
+        ("PERL5OPT= /usr/bin/perl -Ilib -e 'CODE'", FileType::Perl),
+        ("ruby -rsocket -e 'CODE'", FileType::Ruby),
+        ("ruby -rsocket -rjson -e'CODE'", FileType::Ruby),
+        ("python3 -u -c 'CODE'", FileType::Python),
+        ("python3 -Ic 'CODE'", FileType::Python),
+        ("node --no-warnings -e 'CODE'", FileType::JavaScript),
+        ("php -d display_errors=0 -r 'CODE'", FileType::Php),
+    ] {
+        let code = "system(\"id\"); exit 0";
+        let host = command.replace("CODE", code);
+        let found = extract_interpreter_snippets(&host);
+        assert_eq!(
+            found,
+            vec![(language, host.find(code).unwrap(), code)],
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn quoted_code_may_span_lines() {
+    let code =
+        "\n  use IO::Socket;\n  my $s = IO::Socket::INET->new(\"h:1\");\n  print \"it'\\''s\";\n";
+    let host = format!(
+        "#!/bin/sh\nset -e\nperl -MIO -e '{code}' \"$1\"\necho done\nperl -e 'print 12345'\n"
+    );
+    let found = extract_interpreter_snippets(&host);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0], (FileType::Perl, host.find(code).unwrap(), code));
+    assert_eq!(found[1].2, "print 12345");
+
+    let code = "\nimport os\nprint(\\\"x\\\")\n";
+    let host = format!("python3 -c \"{code}\"\necho done\n");
+    assert_eq!(extract_interpreter_snippets(&host)[0].2, code);
+
+    // Never closed, or not code.
+    for host in [
+        "perl -e 'print 1234567;\necho hi\n",
+        "perl script.pl 'an argument that is long'\n",
+        "perl -Mstrict 'script name here.pl'\n",
+        "perl -c 'script name here.pl'\n",
+        "python3 -Werror 'script name here.py'\n",
+        "python3 -E 'script name here.py'\n",
+        "ruby -rlogger 'script name here.rb'\n",
+    ] {
+        let found = extract_interpreter_snippets(host);
+        assert!(found.is_empty(), "{host}: {found:?}");
+    }
+}
+
+#[test]
 fn test_extract_windows_interpreter_inline_code() {
     let command = r#"python.exe -c \"import base64; exec(base64.b64decode(data))\""#;
     let command = command.replace("\\\"", "\"");

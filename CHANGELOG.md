@@ -2,6 +2,14 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixes
+
+- Analyze source filefacts locates in Perl files and in Perl templates (Inline C, HTML::Mason, Template Toolkit) as its own language.
+- Extract quoted interpreter code after other options (`perl -MIO -we '…'`, `ruby -rsocket -e '…'`) and across lines.
+- Match `query:` rules over consecutive statements when the first holds an alternation and a later one a literal.
+
 ## 3.3.0 (2026-12-16)
 
 ### Features

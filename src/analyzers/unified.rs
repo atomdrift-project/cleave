@@ -849,7 +849,7 @@ impl UnifiedSourceAnalyzer {
                     }
                 }
             }
-            if matches!(self.config.name, "javascript" | "typescript")
+            if matches!(self.config.name, "javascript" | "typescript" | "perl")
                 && let Some(ctx) = source_ctx
             {
                 // Plaintext views in another language, not concealment.

@@ -54,8 +54,32 @@ pub(crate) fn eval_call<'a>(
     let mut evidence = Vec::new();
     let mut match_count = 0usize;
     let compiled_regex = regex.and_then(|r| crate::composite_rules::condition::cached_regex(r));
+    let needs_flow = arg_filter.is_some_and(|f| f.from.is_some())
+        || args_filters.is_some_and(|fs| fs.iter().any(|f| f.from.is_some()))
+        || site.needs_flow();
 
-    for sym in &view.symbols {
+    // A minified bundle holds tens of thousands of calls and meets thousands
+    // of call rules: a rule reads the calls its name selects, not every one.
+    // A flow rule also matches a call's canonical target, which only the flow
+    // graph knows, and a rule with no name matches them all.
+    let named = !needs_flow && (exact.is_some() || substr.is_some() || compiled_regex.is_some());
+    let selected = named.then(|| {
+        let sites = ctx.call_sites.get_or_init(|| call_sites(&view.symbols));
+        let mut selected: Vec<usize> = match (exact, substr, compiled_regex.as_ref()) {
+            (Some(e), _, _) => sites.get(e.as_str()).cloned().unwrap_or_default(),
+            (_, Some(s), _) => sites_named(sites, |target| target.contains(s.as_str())),
+            (_, _, Some(re)) => sites_named(sites, |target| re.is_match(target)),
+            (None, None, None) => Vec::new(),
+        };
+        selected.sort_unstable();
+        selected
+    });
+    let symbols: Box<dyn Iterator<Item = &filefacts::Symbol>> = match &selected {
+        Some(selected) => Box::new(selected.iter().filter_map(|&i| view.symbols.get(i))),
+        None => Box::new(view.symbols.iter()),
+    };
+
+    for sym in symbols {
         let filefacts::Symbol::Call {
             target,
             args,
@@ -66,9 +90,6 @@ pub(crate) fn eval_call<'a>(
             continue;
         };
         let target = target.as_deref().unwrap_or("");
-        let needs_flow = arg_filter.is_some_and(|f| f.from.is_some())
-            || args_filters.is_some_and(|fs| fs.iter().any(|f| f.from.is_some()))
-            || site.needs_flow();
         let canonical = if needs_flow {
             flow(ctx)
                 .and_then(|flow| flow_call(ctx, flow, *offset, target, args.len()))
@@ -169,6 +190,35 @@ pub(crate) fn eval_call<'a>(
         precision: 2.0,
         matched_trait_ids: Vec::new(),
     }
+}
+
+/// A file's call symbols by written target, each list in symbol order.
+fn call_sites(symbols: &[filefacts::Symbol]) -> rustc_hash::FxHashMap<Box<str>, Vec<usize>> {
+    let mut sites = rustc_hash::FxHashMap::<Box<str>, Vec<usize>>::default();
+    for (i, sym) in symbols.iter().enumerate() {
+        if let filefacts::Symbol::Call { target, .. } = sym {
+            let target = target.as_deref().unwrap_or("");
+            match sites.get_mut(target) {
+                Some(at) => at.push(i),
+                None => {
+                    sites.insert(target.into(), vec![i]);
+                }
+            }
+        }
+    }
+    sites
+}
+
+/// The call symbols whose target `matches`, in no particular order.
+fn sites_named(
+    sites: &rustc_hash::FxHashMap<Box<str>, Vec<usize>>,
+    matches: impl Fn(&str) -> bool,
+) -> Vec<usize> {
+    sites
+        .iter()
+        .filter(|(target, _)| matches(target))
+        .flat_map(|(_, at)| at.iter().copied())
+        .collect()
 }
 
 /// Evaluate `type: symbol, kind: member|bind|identifier` — match the

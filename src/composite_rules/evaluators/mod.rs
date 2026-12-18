@@ -188,7 +188,7 @@ static BYTES_REGEX_CACHE: OnceLock<RwLock<BytesRegexCache>> = OnceLock::new();
 /// *below* that set, so a 10 MB bundle evicted and recompiled ~3,100 engines
 /// per member and the 510-archive npm corpus 7,344 per run. Raising it costs
 /// ~17 MB and removes all of them.
-const BYTES_REGEX_CACHE_ENTRIES: NonZeroUsize = match NonZeroUsize::new(32_768) {
+const BYTES_REGEX_CACHE_ENTRIES: NonZeroUsize = match NonZeroUsize::new(65_536) {
     Some(size) => size,
     None => NonZeroUsize::MIN,
 };
@@ -213,7 +213,7 @@ pub(crate) fn bytes_regex_cache() -> &'static RwLock<BytesRegexCache> {
 /// a path that runs once per (text rule x file). Slots hold `Weak` handles so
 /// the store's budget still decides what stays compiled: an evicted engine
 /// simply misses here and takes the shared path again.
-const BYTES_REGEX_TLS_SLOTS: usize = 4096;
+const BYTES_REGEX_TLS_SLOTS: usize = 65_536;
 
 type BytesRegexTlsSlot = Option<(Box<str>, bool, std::sync::Weak<LeanRegex>)>;
 
@@ -377,7 +377,7 @@ pub(crate) fn best_mandatory_atom(pattern: &str) -> Option<Vec<u8>> {
 
 /// Widest any-of set worth gating on. Wider alternations gate poorly (one of
 /// many common literals is nearly always present) and bloat the automaton.
-const MAX_ATOM_SET: usize = 16;
+const MAX_ATOM_SET: usize = 32;
 
 /// Extract a mandatory **any-of** atom set from `pattern`: a set of literals
 /// such that every match is guaranteed to contain at least one of them (the
@@ -634,6 +634,258 @@ pub(crate) fn mandatory_atom_set(pattern: &str) -> Option<Vec<(String, bool)>> {
         .collect()
 }
 
+/// Extended mandatory any-of atom set used exclusively by `RawContentRegexIndex`
+/// and `hits_are_pattern_atoms` when [`mandatory_atom_set`] returns `None`:
+/// admits wider alternations (up to 48 atoms), small exact ASCII byte-class
+/// compositions (e.g. `['"]id['"]`), and rare 2-byte non-space atoms whose
+/// expected hit frequency is `<= 0.003`.
+pub(crate) fn extended_index_atom_set(pattern: &str) -> Option<Vec<(String, bool)>> {
+    use regex_syntax::hir::{Class, Hir, HirKind};
+
+    const MAX_EXT_ATOM_SET: usize = 48;
+    const MAX_RARE_PAIR_FREQ: f64 = 0.003;
+
+    fn class_small_ascii(class: &Class) -> Option<Vec<(u8, bool)>> {
+        let mut raw: Vec<u8> = Vec::with_capacity(16);
+        match class {
+            Class::Unicode(cls) => {
+                for r in cls.ranges() {
+                    let (s, e) = (r.start(), r.end());
+                    if !s.is_ascii() || !e.is_ascii() || (e as u32 - s as u32) > 24 {
+                        return None;
+                    }
+                    for b in (s as u8)..=(e as u8) {
+                        raw.push(b);
+                        if raw.len() > 24 {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Class::Bytes(cls) => {
+                for r in cls.ranges() {
+                    let (s, e) = (r.start(), r.end());
+                    if !s.is_ascii() || !e.is_ascii() || (e - s) > 24 {
+                        return None;
+                    }
+                    for b in s..=e {
+                        raw.push(b);
+                        if raw.len() > 24 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        if raw.is_empty() {
+            return None;
+        }
+        raw.sort_unstable();
+        raw.dedup();
+        let mut out: Vec<(u8, bool)> = Vec::with_capacity(16);
+        let mut used = vec![false; raw.len()];
+        for i in 0..raw.len() {
+            if used[i] {
+                continue;
+            }
+            let b = raw[i];
+            if b.is_ascii_uppercase()
+                && let Ok(j) = raw.binary_search(&b.to_ascii_lowercase())
+            {
+                used[i] = true;
+                used[j] = true;
+                out.push((b.to_ascii_lowercase(), true));
+                continue;
+            }
+            used[i] = true;
+            out.push((b, false));
+        }
+        (out.len() <= 16).then_some(out)
+    }
+
+    fn expected_hits(set: &[(Vec<u8>, bool)]) -> f64 {
+        set.iter()
+            .map(|(atom, ci)| {
+                atom.iter()
+                    .map(|&b| byte_rank::frequency(b, *ci))
+                    .product::<f64>()
+            })
+            .sum()
+    }
+
+    fn valid(set: &[(Vec<u8>, bool)]) -> bool {
+        !set.is_empty()
+            && set.len() <= MAX_EXT_ATOM_SET
+            && set
+                .iter()
+                .all(|(a, _)| !a.is_empty() && !a.iter().all(|&b| b == b' '))
+            && (set.iter().all(|(a, _)| a.len() >= 3)
+                || (set.iter().all(|(a, _)| a.len() >= 2)
+                    && expected_hits(set) <= MAX_RARE_PAIR_FREQ))
+    }
+
+    fn better(a: &[(Vec<u8>, bool)], b: &[(Vec<u8>, bool)]) -> bool {
+        expected_hits(a) < expected_hits(b)
+    }
+
+    fn cross_join(
+        left: &[(Vec<u8>, bool)],
+        right: &[(Vec<u8>, bool)],
+    ) -> Option<Vec<(Vec<u8>, bool)>> {
+        if left.len().saturating_mul(right.len()) > MAX_EXT_ATOM_SET {
+            return None;
+        }
+        let mut out = Vec::with_capacity(left.len() * right.len());
+        for (la, lci) in left {
+            for (ra, rci) in right {
+                if la.len() + ra.len() > 64 {
+                    return None;
+                }
+                let mut w = Vec::with_capacity(la.len() + ra.len());
+                w.extend_from_slice(la);
+                w.extend_from_slice(ra);
+                out.push((w, *lci || *rci));
+            }
+        }
+        Some(out)
+    }
+
+    fn exact_strings(hir: &Hir) -> Option<Vec<(Vec<u8>, bool)>> {
+        match hir.kind() {
+            HirKind::Empty => Some(vec![(Vec::new(), false)]),
+            HirKind::Literal(lit) => Some(vec![(lit.0.to_vec(), false)]),
+            HirKind::Class(cls) => Some(
+                class_small_ascii(cls)?
+                    .into_iter()
+                    .map(|(b, ci)| (vec![b], ci))
+                    .collect(),
+            ),
+            HirKind::Capture(c) => exact_strings(&c.sub),
+            HirKind::Repetition(r) if r.max.is_some_and(|mx| mx <= 2 && mx >= r.min) => {
+                let mx = r.max? as usize;
+                let sub = exact_strings(&r.sub)?;
+                let mut acc = Vec::new();
+                let mut cur = vec![(Vec::new(), false)];
+                for step in 0..=mx {
+                    if step >= r.min as usize {
+                        acc.extend(cur.iter().cloned());
+                        if acc.len() > MAX_EXT_ATOM_SET {
+                            return None;
+                        }
+                    }
+                    if step < mx {
+                        cur = cross_join(&cur, &sub)?;
+                    }
+                }
+                Some(acc)
+            }
+            HirKind::Alternation(branches) => {
+                let mut out = Vec::new();
+                for b in branches {
+                    out.extend(exact_strings(b)?);
+                    if out.len() > MAX_EXT_ATOM_SET {
+                        return None;
+                    }
+                }
+                Some(out)
+            }
+            HirKind::Concat(children) => {
+                let mut cur = vec![(Vec::new(), false)];
+                for child in children {
+                    if matches!(child.kind(), HirKind::Look(_)) {
+                        return None;
+                    }
+                    cur = cross_join(&cur, &exact_strings(child)?)?;
+                }
+                Some(cur)
+            }
+            _ => None,
+        }
+    }
+
+    type SetAnchored = (Vec<(Vec<u8>, bool)>, bool);
+
+    fn walk(hir: &Hir) -> Option<SetAnchored> {
+        if let Some(ex) = exact_strings(hir)
+            && valid(&ex)
+        {
+            return Some((ex, true));
+        }
+        match hir.kind() {
+            HirKind::Capture(c) => walk(&c.sub),
+            HirKind::Repetition(r) if r.min >= 1 => walk(&r.sub),
+            HirKind::Alternation(branches) => {
+                let mut out = Vec::new();
+                let mut anchored = true;
+                for b in branches {
+                    let (s, a) = walk(b)?;
+                    out.extend(s);
+                    anchored &= a;
+                    if out.len() > MAX_EXT_ATOM_SET {
+                        return None;
+                    }
+                }
+                valid(&out).then_some((out, anchored))
+            }
+            HirKind::Concat(children) => {
+                let mut best: Option<SetAnchored> = None;
+                let mut consider = |cand: Vec<(Vec<u8>, bool)>, anchored: bool| {
+                    if valid(&cand) && best.as_ref().is_none_or(|(b, _)| better(&cand, b)) {
+                        best = Some((cand, anchored));
+                    }
+                };
+                let mut exact_run: Option<(Vec<(Vec<u8>, bool)>, bool)> = None;
+                let mut at_start = true;
+                for child in children {
+                    if matches!(child.kind(), HirKind::Look(_) | HirKind::Empty) {
+                        continue;
+                    }
+                    if let Some(pieces) = exact_strings(child) {
+                        exact_run = match exact_run.take() {
+                            None => Some((pieces, at_start)),
+                            Some((prev, anc)) => match cross_join(&prev, &pieces) {
+                                Some(joined) => Some((joined, anc)),
+                                None => {
+                                    consider(prev, anc);
+                                    Some((pieces, false))
+                                }
+                            },
+                        };
+                        if let Some((cur, anc)) = &exact_run {
+                            consider(cur.clone(), *anc);
+                        }
+                    } else {
+                        let sub = walk(child);
+                        if let (Some((prefix, anc)), Some((sub_set, true))) = (&exact_run, &sub)
+                            && let Some(composed) = cross_join(prefix, sub_set)
+                        {
+                            consider(composed, *anc);
+                        }
+                        if let Some((prev, anc)) = exact_run.take() {
+                            consider(prev, anc);
+                        }
+                        if let Some((sub_set, sub_anchored)) = sub {
+                            consider(sub_set, sub_anchored && at_start);
+                        }
+                    }
+                    at_start = false;
+                }
+                if let Some((prev, anc)) = exact_run {
+                    consider(prev, anc);
+                }
+                best
+            }
+            _ => None,
+        }
+    }
+
+    let hir = parse_hir_like_engine(pattern)?;
+    let (set, _) = walk(&hir)?;
+    set.into_iter()
+        .map(|(bytes, ci)| String::from_utf8(bytes).ok().map(|s| (s, ci)))
+        .collect()
+}
+
 /// Don't window haystacks this small: offset recording plus tiny windows
 /// costs more than it saves. 256 B is large enough for bounded-pattern windows to beat a
 /// full `eval_raw` scan on 256 B–1 KiB JS stubs, and small enough that
@@ -679,20 +931,53 @@ fn class_contains_byte(class: &regex_syntax::hir::Class, b: u8) -> bool {
     }
 }
 
-/// Whether this HIR can consume a newline. `.` without `(?s)` cannot; `[\s\S]`
-/// and `\s` can.
-fn hir_can_match_newline(hir: &regex_syntax::hir::Hir) -> bool {
+/// Whether `hir` can consume the given byte.
+fn hir_can_match_byte(hir: &regex_syntax::hir::Hir, byte: u8) -> bool {
     use regex_syntax::hir::HirKind;
     match hir.kind() {
         HirKind::Empty | HirKind::Look(_) => false,
-        HirKind::Literal(lit) => lit.0.contains(&b'\n'),
-        HirKind::Class(c) => class_contains_byte(c, b'\n'),
-        HirKind::Capture(c) => hir_can_match_newline(&c.sub),
-        HirKind::Repetition(r) => hir_can_match_newline(&r.sub),
+        HirKind::Literal(lit) => lit.0.contains(&byte),
+        HirKind::Class(c) => class_contains_byte(c, byte),
+        HirKind::Capture(c) => hir_can_match_byte(&c.sub, byte),
+        HirKind::Repetition(r) => r.max != Some(0) && hir_can_match_byte(&r.sub, byte),
         HirKind::Concat(subs) | HirKind::Alternation(subs) => {
-            subs.iter().any(hir_can_match_newline)
+            subs.iter().any(|s| hir_can_match_byte(s, byte))
         }
     }
+}
+
+/// Whether this HIR can consume a newline. `.` without `(?s)` cannot; `[\s\S]`
+/// and `\s` can.
+fn hir_can_match_newline(hir: &regex_syntax::hir::Hir) -> bool {
+    hir_can_match_byte(hir, b'\n')
+}
+
+/// Excluded statement/token delimiter for patterns without line anchors (`^`/`$`)
+/// that cannot consume the delimiter anywhere in a match. Used on >64 KiB
+/// minified single-line bundles so line-local token/identifier/URL patterns
+/// bound at `;` / `"` / ` ` instead of widening across a multi-MB line.
+fn pattern_minified_delim(pattern: &str) -> Option<u8> {
+    use std::sync::RwLock;
+    static MEMO: std::sync::LazyLock<RwLock<rustc_hash::FxHashMap<Box<str>, Option<u8>>>> =
+        std::sync::LazyLock::new(|| RwLock::new(rustc_hash::FxHashMap::default()));
+    if let Some(hit) = MEMO.read().ok().and_then(|m| m.get(pattern).copied()) {
+        return hit;
+    }
+    let computed = (|| {
+        let hir = parse_hir_like_engine(pattern)?;
+        let (abs, line, _) = look_info(&hir);
+        if abs || line {
+            return None;
+        }
+        b";}{\"')(, \t"
+            .iter()
+            .copied()
+            .find(|&d| !hir_can_match_byte(&hir, d))
+    })();
+    if let Ok(mut m) = MEMO.write() {
+        m.insert(Box::from(pattern), computed);
+    }
+    computed
 }
 
 /// `foo.*bar` / `foo[^\n]*bar` without `(?s)` cannot leave the atom's line.
@@ -860,7 +1145,7 @@ fn window_shape(pattern: &str) -> Option<WindowShape> {
         }
         let reach = match_reach(&hir)?;
         Some(WindowShape {
-            line,
+            line: line && reach.line_runs > 0,
             any_look,
             radius: reach.bytes,
             line_runs: reach.line_runs,
@@ -943,12 +1228,17 @@ fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// True when at least one recorded hit is a mandatory atom of `pattern`.
 /// Used to refuse windowing an `unless:` regex around `if:` atom offsets.
 pub(crate) fn hits_are_pattern_atoms(haystack: &[u8], hits: &[u32], pattern: &str) -> bool {
-    // Memoized: this runs per evaluation, and the unmemoized derivation parses
-    // the pattern to HIR every call (0.5 s of pool time on one 37 MB archive).
-    crate::capabilities::derivation_memo::with_mandatory_atom_set(pattern, |atoms| {
-        let Some(atoms) = atoms else {
-            return false;
-        };
+    let stripped_ci;
+    let lookup = if let Some(rest) = pattern.strip_prefix("(?i)(?m)") {
+        stripped_ci = format!("(?i){rest}");
+        stripped_ci.as_str()
+    } else if let Some(rest) = pattern.strip_prefix("(?m)") {
+        rest
+    } else {
+        pattern
+    };
+    let check_atoms = |atoms: Option<&[(String, bool)]>| -> Option<bool> {
+        let atoms = atoms?;
         for &off in hits {
             let o = off as usize;
             for (atom, ci) in atoms {
@@ -956,17 +1246,42 @@ pub(crate) fn hits_are_pattern_atoms(haystack: &[u8], hits: &[u32], pattern: &st
                 let Some(slice) = haystack.get(o..o + b.len()) else {
                     continue;
                 };
-                let ok = if *ci {
+                let ok = if *ci || lookup.starts_with("(?i)") {
                     slice.eq_ignore_ascii_case(b)
                 } else {
                     slice == b
                 };
                 if ok {
-                    return true;
+                    return Some(true);
                 }
             }
         }
-        false
+        Some(false)
+    };
+    if let Some(ok) =
+        crate::capabilities::derivation_memo::with_mandatory_atom_set(lookup, check_atoms)
+    {
+        return ok;
+    }
+    if let Some(ok) =
+        crate::capabilities::derivation_memo::with_extended_atom_set(lookup, check_atoms)
+    {
+        return ok;
+    }
+    let Some(prefix) = crate::capabilities::derivation_memo::prefix_literal(lookup) else {
+        return false;
+    };
+    let b = prefix.as_bytes();
+    let ci = lookup.starts_with("(?i)");
+    hits.iter().any(|&off| {
+        let o = off as usize;
+        haystack.get(o..o + b.len()).is_some_and(|slice| {
+            if ci {
+                slice.eq_ignore_ascii_case(b)
+            } else {
+                slice == b
+            }
+        })
     })
 }
 
@@ -994,7 +1309,13 @@ pub(crate) fn windows_from_atom_hits(
         return None;
     }
     let shape = window_shape(pattern)?;
-    let step = shape.radius + usize::from(shape.any_look);
+    let minified_delim = if (shape.line || shape.line_runs > 0) && search_len > 4096 {
+        pattern_minified_delim(pattern)
+    } else {
+        None
+    };
+    let look_pad = usize::from(shape.any_look);
+    let step = shape.radius + look_pad;
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut covered = 0usize;
     // Hits arrive sorted, which bounds both line searches: forward, every
@@ -1023,7 +1344,14 @@ pub(crate) fn windows_from_atom_hits(
                     .map_or(search_end, |n| from + n + 1);
                 known_end = (from, end);
             }
-            known_end.1
+            let end = known_end.1;
+            if let Some(d) = minified_delim
+                && end.saturating_sub(from) > 4096
+                && let Some(pos) = memchr::memchr(d, &haystack[from..end])
+            {
+                return (from + pos + 1 + look_pad).min(end);
+            }
+            end
         };
         let mut hi = hit;
         for _ in 0..shape.line_runs {
@@ -1041,7 +1369,15 @@ pub(crate) fn windows_from_atom_hits(
             if before <= floor {
                 return floor;
             }
-            memchr::memrchr(b'\n', &haystack[floor..before]).map_or(floor, |n| floor + n + 1)
+            let nl =
+                memchr::memrchr(b'\n', &haystack[floor..before]).map_or(floor, |n| floor + n + 1);
+            if let Some(d) = minified_delim
+                && before.saturating_sub(nl) > 4096
+                && let Some(pos) = memchr::memrchr(d, &haystack[nl..before])
+            {
+                return (nl + pos).saturating_sub(look_pad).max(nl);
+            }
+            nl
         };
         let mut lo = hit;
         for _ in 0..shape.line_runs {
@@ -1104,12 +1440,23 @@ pub(crate) mod raw_window_stats {
         pub(crate) static LAST_REASON: Cell<u8> = const { Cell::new(0) };
     }
 
-    pub(crate) fn bump(counter: &AtomicU64) {
-        counter.fetch_add(1, Ordering::Relaxed);
+    fn stats_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::env::flag("CLEAVE_PHASE_STATS"))
     }
 
+    #[inline]
+    pub(crate) fn bump(counter: &AtomicU64) {
+        if stats_enabled() {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
     pub(crate) fn add_bytes(counter: &AtomicU64, n: usize) {
-        counter.fetch_add(n as u64, Ordering::Relaxed);
+        if stats_enabled() {
+            counter.fetch_add(n as u64, Ordering::Relaxed);
+        }
     }
     pub(crate) fn log() {
         let w = WINDOWED.load(Ordering::Relaxed);

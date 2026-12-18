@@ -39,12 +39,23 @@ mod symbol_index;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use symbol_index::*;
 
+/// The most pattern bytes an index automaton may hold and still be a DFA.
+///
+/// A DFA spends about 430 bytes on each pattern byte, a contiguous NFA about
+/// 16. A folder scan built some 540 of these automata, and as DFAs up to
+/// 100 KB of patterns they held 2.4 GB, a third of its peak memory. With
+/// those past this budget built as NFAs it ran as many instructions; a
+/// corpus of large binaries ran 1.5% more, of which 30 KB for the
+/// raw-content automata alone won back 1% at 70 MB to the folder scan. Below
+/// this budget a DFA is at most ~4 MB.
+const DFA_MAX_PATTERN_BYTES: usize = 10_000;
+
 /// Build an index prefilter over `patterns`, or `None` when there are none.
 ///
 /// A trait an index gates is evaluated only when the prefilter hits, so an
 /// automaton that fails to build silently disables every trait behind it; a
 /// failure is logged as an error instead of being dropped. Uses a byte-class
-/// compressed DFA within a bounded pattern-byte budget so overlapping sweeps
+/// compressed DFA within [`DFA_MAX_PATTERN_BYTES`] so small overlapping sweeps
 /// run at O(1)/byte instead of falling back to `ContiguousNFA` past 100
 /// patterns.
 fn build_index_automaton<P: AsRef<[u8]>>(
@@ -57,7 +68,7 @@ fn build_index_automaton<P: AsRef<[u8]>>(
     let started = std::time::Instant::now();
     let total_bytes: usize = patterns.iter().map(|p| p.as_ref().len()).sum();
     let mut builder = AhoCorasick::builder();
-    if total_bytes <= 100_000 {
+    if total_bytes <= DFA_MAX_PATTERN_BYTES {
         builder.kind(Some(aho_corasick::AhoCorasickKind::DFA));
     } else {
         builder.dense_depth(2);

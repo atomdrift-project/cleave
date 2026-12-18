@@ -65,13 +65,17 @@ impl LiteralMatchIndex {
                         case_insensitive,
                         ..
                     }) => {
-                        let atoms = if *case_insensitive {
-                            super::super::derivation_memo::shared_atom_set(&format!(
-                                "(?i){regex_str}"
-                            ))
+                        let flagged;
+                        let pat = if *case_insensitive {
+                            flagged = format!("(?i){regex_str}");
+                            flagged.as_str()
                         } else {
-                            super::super::derivation_memo::shared_atom_set(regex_str)
+                            regex_str.as_str()
                         };
+                        let atoms =
+                            super::super::derivation_memo::shared_atom_set(pat).or_else(|| {
+                                super::super::derivation_memo::shared_extended_atom_set(pat)
+                            });
                         Some((trait_idx, atoms))
                     }
                     _ => None,

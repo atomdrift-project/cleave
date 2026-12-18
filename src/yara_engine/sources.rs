@@ -866,3 +866,97 @@ impl YaraEngine {
         (result, removed)
     }
 }
+
+fn contains_word_ci(haystack: &str, word: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || hb.len() < wb.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for i in 0..=hb.len() - wb.len() {
+        if hb[i..i + wb.len()].eq_ignore_ascii_case(wb)
+            && (i == 0 || !is_word(hb[i - 1]))
+            && (i + wb.len() == hb.len() || !is_word(hb[i + wb.len()]))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Prepend `any of them and (...)` to monotonic positive single-rule YARA
+/// sources that invoke module structure loops/calls (`pe.sections`, `elf.sections`,
+/// `dotnet.streams`, `pe.imports`, etc.) before checking whether any pattern in
+/// `strings:` matched the file.
+pub(super) fn hoist_any_of_them_gate(source: &str) -> String {
+    if !source.contains("import ")
+        || !source.contains("strings:")
+        || !source.contains("condition:")
+        || source.contains("private rule")
+        || source.matches("rule ").count() != 1
+    {
+        return source.to_string();
+    }
+    let Some((before_cond, after_cond)) = source.split_once("condition:") else {
+        return source.to_string();
+    };
+    let Some((_, strings_block)) = before_cond.split_once("strings:") else {
+        return source.to_string();
+    };
+    if !strings_block
+        .lines()
+        .any(|l| l.trim_start().starts_with('$'))
+    {
+        return source.to_string();
+    }
+    let Some(close) = after_cond.rfind('}') else {
+        return source.to_string();
+    };
+    if !after_cond[close + 1..].trim().is_empty() {
+        return source.to_string();
+    }
+    let body = &after_cond[..close];
+    if !body.contains(".sections")
+        && !body.contains(".number_of_sections")
+        && !body.contains(".streams")
+        && !body.contains(".segments")
+        && !body.contains(".imports(")
+        && !body.contains(".exports(")
+    {
+        return source.to_string();
+    }
+    let clean: String = body
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = clean.trim_start();
+    if trimmed.starts_with('$')
+        || trimmed.starts_with("any of them")
+        || trimmed.starts_with("all of them")
+    {
+        return source.to_string();
+    }
+    if contains_word_ci(&clean, "or")
+        || contains_word_ci(&clean, "not")
+        || contains_word_ci(&clean, "none")
+        || (clean.contains("for all") && !clean.contains("for all of"))
+    {
+        return source.to_string();
+    }
+    let cb = clean.as_bytes();
+    for (i, &b) in cb.iter().enumerate() {
+        if b == b'#' && (i < 2 || &cb[i - 2..i] != b"..") {
+            return source.to_string();
+        }
+    }
+    let has_pos_str = clean.contains(" of them") || clean.contains("..#") || clean.contains('$');
+    if !has_pos_str {
+        return source.to_string();
+    }
+    format!(
+        "{before_cond}condition:\n    any of them and (\n{body}\n    )\n}}{}",
+        &after_cond[close + 1..]
+    )
+}

@@ -17,7 +17,7 @@ use std::time::Duration;
 /// 0: not decided, 1: off, 2: on.
 static STATE: AtomicU8 = AtomicU8::new(0);
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     match STATE.load(Ordering::Relaxed) {
         2 => true,
         1 => false,

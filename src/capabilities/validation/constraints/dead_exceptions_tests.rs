@@ -27,7 +27,16 @@ fn exact(text: &str) -> NotException {
 fn problems(pattern: &str, exceptions: &[NotException]) -> Vec<String> {
     let own: Vec<&NotException> = exceptions.iter().collect();
     match_language(pattern)
-        .map(|mut matched| leg_problems(pattern, &mut matched, &own, &[]))
+        .map(|mut matched| {
+            leg_problems(
+                pattern,
+                &mut matched,
+                &mut None,
+                &own,
+                &[],
+                &CanApplyMemo::new(),
+            )
+        })
         .unwrap_or_default()
 }
 

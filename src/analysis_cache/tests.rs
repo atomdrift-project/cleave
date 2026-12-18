@@ -1468,3 +1468,55 @@ fn parallel_report_json_reads_back_as_the_report() {
     let read: AnalysisReport = serde_json::from_slice(&spliced).unwrap();
     assert_eq!(read.files.len(), report.files.len());
 }
+
+/// A wait gives up after a second in which the process used no CPU, and a
+/// busy window in between starts the count again.
+#[test]
+fn idle_watch_gives_up_only_after_a_full_idle_second() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let cpu = Duration::from_millis;
+    let mut watch = IdleWatch {
+        window: (start, cpu(0)),
+        idle: Duration::ZERO,
+    };
+    // Waiters polling: 10 ms of CPU in each 500 ms.
+    assert!(!watch.observe(at(500), cpu(10)));
+    // An owner at work: a whole processor through the window.
+    assert!(!watch.observe(at(1000), cpu(510)));
+    assert!(!watch.observe(at(1500), cpu(520)));
+    assert!(!watch.observe(at(1900), cpu(530)));
+    assert!(watch.observe(at(2000), cpu(531)));
+}
+
+/// CPU time is reported on the platforms the idle check runs on, and grows.
+#[cfg(unix)]
+#[test]
+fn process_cpu_time_advances_with_work() {
+    let before = process_cpu_time().expect("getrusage");
+    let mut sum = 0u64;
+    while process_cpu_time().expect("getrusage") == before {
+        sum = std::hint::black_box(sum.wrapping_add(1));
+    }
+}
+
+/// A waiter whose owner never finishes is released once the process falls
+/// idle, long before its deadline. The other tests of this process keep it
+/// busy while they run, so the wait may last as long as they do.
+#[test]
+fn a_waiter_leaves_an_owner_that_makes_no_progress() {
+    use std::time::{Duration, Instant};
+    let sha = "owner-that-makes-no-progress";
+    let options = AnalysisOptions::default();
+    let settings = settings_of(&options);
+    let owner = acquire_member_flight(sha, "javascript", &options, &settings);
+    let follower = acquire_member_flight(sha, "javascript", &options, &settings);
+    let start = Instant::now();
+    let deadline = Duration::from_secs(600);
+    if process_cpu_time().is_some() {
+        assert!(follower.wait_yielding(deadline).is_none());
+        assert!(start.elapsed() < deadline / 2, "{:?}", start.elapsed());
+    }
+    owner.complete(None);
+}

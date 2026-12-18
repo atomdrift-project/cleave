@@ -15,11 +15,13 @@ pub(super) struct Signature {
     ascii: bool,
     /// The longest run of bytes without a newline, in any text added.
     longest_line: usize,
+    total_bytes: usize,
+    total_lines: usize,
 }
 
 /// What a match must leave in the text it is found in: every clause holds,
 /// and a clause holds when the text has any one of its grams.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct RequiredGrams {
     /// Gram ids, clause after clause.
     grams: [u16; MAX_GRAMS],
@@ -32,18 +34,39 @@ pub(super) struct RequiredGrams {
     /// The shortest line a match fits in: its shortest length, for a pattern
     /// that cannot match a newline, else 0.
     line_min: u32,
+    /// Minimum total bytes required across `count_min` non-overlapping matches.
+    min_bytes: u32,
+    /// Minimum line-start positions required when `count_min >= 2` and every
+    /// match is anchored at `^` / `\A`.
+    min_lines: u32,
 }
 
-/// The most text a signature is taken of.
-const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+impl Default for RequiredGrams {
+    fn default() -> Self {
+        Self {
+            grams: [0; MAX_GRAMS],
+            ends: [0; MAX_CLAUSES],
+            clauses: 0,
+            unicode_folding: false,
+            line_min: 0,
+            min_bytes: 0,
+            min_lines: 0,
+        }
+    }
+}
 
-const MAX_GRAMS: usize = 16;
-const MAX_CLAUSES: usize = 8;
+/// The most text a UTF-8 source signature is taken of.
+const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// The most bytes a raw-byte signature (`Condition::Raw`) is taken of.
+const MAX_RAW_BYTES: usize = 24 * 1024 * 1024;
+
+const MAX_GRAMS: usize = 64;
+const MAX_CLAUSES: usize = 12;
 
 /// The most strings, and the most bytes in them, that a sub-pattern's matches
 /// are enumerated to. Past either, only grams are kept.
-const MAX_EXACT: usize = 16;
-const MAX_EXACT_BYTES: usize = 256;
+const MAX_EXACT: usize = 64;
+const MAX_EXACT_BYTES: usize = 1024;
 
 /// The grams one long literal contributes, spread evenly along it.
 const MAX_GRAMS_PER_LITERAL: usize = 6;
@@ -72,6 +95,7 @@ fn trigram(a: u8, b: u8, c: u8) -> u16 {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Requirement {
+    RawContent(RequiredGrams),
     Content(RequiredGrams),
     Path(RequiredGrams),
     Literal(RequiredGrams),
@@ -81,16 +105,21 @@ pub(super) enum Requirement {
 impl Requirement {
     pub(super) fn of(rule: &TraitDefinition) -> Self {
         match &rule.r#if {
-            Condition::Raw(q) => Self::Content(RequiredGrams::required(
+            Condition::Raw(q) => Self::RawContent(
+                RequiredGrams::required(&q.exact, &q.substr, &q.word, &q.regex, q.case_insensitive)
+                    .with_count_min(rule.count_min, &q.exact, &q.substr, &q.word, &q.regex),
+            ),
+            Condition::Text(q) if !q.exclude_html_comments && !q.exclude_comments => Self::Content(
+                RequiredGrams::required(&q.exact, &q.substr, &q.word, &q.regex, q.case_insensitive)
+                    .with_count_min(rule.count_min, &q.exact, &q.substr, &q.word, &q.regex),
+            ),
+            Condition::Text(q) => Self::Content(RequiredGrams::required_whitespace_free(
                 &q.exact,
                 &q.substr,
                 &q.word,
                 &q.regex,
                 q.case_insensitive,
             )),
-            Condition::Text(q) if !q.exclude_html_comments && !q.exclude_comments => Self::Content(
-                RequiredGrams::required(&q.exact, &q.substr, &q.word, &q.regex, q.case_insensitive),
-            ),
             Condition::Literal(q)
                 if matches!(q.kind.as_deref(), None | Some("string"))
                     && q.value.is_none()
@@ -119,46 +148,89 @@ impl Requirement {
 
     pub(super) fn accepts(
         &self,
+        raw: Option<&Signature>,
         source: Option<&Signature>,
         path: Option<&Signature>,
         literals: Option<&Signature>,
     ) -> bool {
         match self {
+            Self::RawContent(bits) => raw.is_none_or(|s| s.accepts(bits)),
             Self::Content(bits) => source.is_none_or(|s| s.accepts(bits)),
             Self::Literal(bits) => literals.is_none_or(|s| s.accepts(bits)),
             Self::Path(bits) => path.is_none_or(|s| s.accepts(bits)),
             Self::None => true,
         }
     }
+
+    pub(super) fn accepts_encoded(&self, encoded: Option<&Signature>) -> bool {
+        match self {
+            Self::Content(bits) => encoded.is_none_or(|s| s.accepts(bits)),
+            _ => true,
+        }
+    }
 }
 
 impl Signature {
-    fn add_text(&mut self, bytes: &[u8]) {
-        let mark = |bits: &mut [u64], id: u16| {
+    fn mark_grams(bits: &mut [u64; 1024], bytes: &[u8]) {
+        let mark = |bits: &mut [u64; 1024], id: u16| {
             let i = usize::from(id);
-            bits[i / 64] |= 1 << (i % 64);
+            bits[i >> 6] |= 1 << (i & 63);
         };
-        self.longest_line = bytes
-            .split(|&b| b == b'\n')
-            .map(<[u8]>::len)
-            .fold(self.longest_line, usize::max);
-        let mut folded = bytes.iter().map(u8::to_ascii_lowercase);
-        let Some(mut a) = folded.next() else { return };
-        mark(&mut self.bits, u16::from(a));
-        let Some(mut b) = folded.next() else { return };
-        mark(&mut self.bits, u16::from(b));
-        mark(&mut self.bits, pair(a, b));
-        for c in folded {
-            mark(&mut self.bits, u16::from(c));
-            mark(&mut self.bits, pair(b, c));
-            mark(&mut self.bits, trigram(a, b, c));
-            (a, b) = (b, c);
+        let Some(&first) = bytes.first() else {
+            return;
+        };
+        let mut a = first.to_ascii_lowercase();
+        mark(bits, u16::from(a));
+        let Some(&second) = bytes.get(1) else {
+            return;
+        };
+        let mut b = second.to_ascii_lowercase();
+        mark(bits, u16::from(b));
+        mark(bits, pair(a, b));
+        for &raw_c in &bytes[2..] {
+            let c = raw_c.to_ascii_lowercase();
+            mark(bits, u16::from(c));
+            mark(bits, pair(b, c));
+            mark(bits, trigram(a, b, c));
+            a = b;
+            b = c;
         }
+    }
+
+    fn add_text(&mut self, bytes: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        let mut line_start = 0usize;
+        let mut longest = self.longest_line;
+        let mut lines = usize::from(!bytes.is_empty());
+        for nl in memchr::memchr_iter(b'\n', bytes) {
+            longest = longest.max(nl - line_start);
+            line_start = nl + 1;
+            lines += 1;
+        }
+        longest = longest.max(bytes.len() - line_start);
+        self.longest_line = longest;
+        self.total_lines = self.total_lines.saturating_add(lines);
+        Self::mark_grams(&mut self.bits, bytes);
     }
 
     fn accepts(&self, required: &RequiredGrams) -> bool {
         if usize::try_from(required.line_min).is_ok_and(|min| min > self.longest_line) {
             return false;
+        }
+        if required.min_lines > 0
+            && usize::try_from(required.min_lines).is_ok_and(|min| min > self.total_lines)
+        {
+            return false;
+        }
+        if required.min_bytes > 0 {
+            let max_bytes = if self.ascii {
+                self.total_bytes
+            } else {
+                self.total_bytes.saturating_mul(3)
+            };
+            if usize::try_from(required.min_bytes).is_ok_and(|min| min > max_bytes) {
+                return false;
+            }
         }
         if required.unicode_folding && !self.ascii {
             return true;
@@ -177,32 +249,68 @@ impl Signature {
             })
     }
 
+    /// Build the raw-byte signature (for `Condition::Raw` on any format up to
+    /// [`MAX_RAW_BYTES`]) and, when `build_source` is true and `data` is valid
+    /// UTF-8 within [`MAX_TEXT_BYTES`], the text+decoded-strings signature in
+    /// a single pass over `data`.
+    pub(super) fn raw_and_source(
+        data: &[u8],
+        report: &crate::types::AnalysisReport,
+        build_source: bool,
+    ) -> (Option<Self>, Option<Self>) {
+        if data.len() > MAX_RAW_BYTES {
+            return (None, None);
+        }
+        let is_ascii = data.is_ascii();
+        let is_utf8 = is_ascii || (build_source && std::str::from_utf8(data).is_ok());
+        let mut raw_sig = Self {
+            bits: [0; 1024],
+            ascii: is_ascii,
+            longest_line: 0,
+            total_bytes: 0,
+            total_lines: 0,
+        };
+        raw_sig.add_text(data);
+        let source_sig = if build_source && is_utf8 && data.len() <= MAX_TEXT_BYTES {
+            let mut src = Self {
+                bits: raw_sig.bits,
+                ascii: raw_sig.ascii,
+                longest_line: raw_sig.longest_line,
+                total_bytes: raw_sig.total_bytes,
+                total_lines: raw_sig.total_lines,
+            };
+            let mut ok = true;
+            for s in report
+                .strings
+                .iter()
+                .filter(|s| !s.encoding_chain.is_empty())
+            {
+                if s.value.len() > 1024 * 1024 {
+                    ok = false;
+                    break;
+                }
+                src.ascii &= s.value.is_ascii();
+                src.add_text(s.value.as_bytes());
+            }
+            ok.then_some(src)
+        } else {
+            None
+        };
+        if !is_utf8 {
+            // Lossy UTF-8 views replace invalid byte sequences with U+FFFD
+            // (`0xEF 0xBF 0xBD`), so include its grams without altering line lengths.
+            Self::mark_grams(&mut raw_sig.bits, "\u{FFFD}".as_bytes());
+        }
+        (Some(raw_sig), source_sig)
+    }
+
     /// The grams of a file's text and of the strings decoded from it, when
     /// the file is UTF-8: text conditions search that text byte for byte.
     /// Other bytes are searched through a view that replaces what is not
     /// UTF-8, which the file's own grams do not describe.
+    #[cfg(test)]
     pub(super) fn source(data: &[u8], report: &crate::types::AnalysisReport) -> Option<Self> {
-        if data.len() > MAX_TEXT_BYTES || std::str::from_utf8(data).is_err() {
-            return None;
-        }
-        let mut signature = Self {
-            bits: [0; 1024],
-            ascii: data.is_ascii(),
-            longest_line: 0,
-        };
-        signature.add_text(data);
-        for s in report
-            .strings
-            .iter()
-            .filter(|s| !s.encoding_chain.is_empty())
-        {
-            if s.value.len() > 1024 * 1024 {
-                return None;
-            }
-            signature.ascii &= s.value.is_ascii();
-            signature.add_text(s.value.as_bytes());
-        }
-        Some(signature)
+        Self::raw_and_source(data, report, true).1
     }
 
     /// Use the same decoded values as the literal evaluator. Each value starts
@@ -214,6 +322,8 @@ impl Signature {
             bits: [0; 1024],
             ascii: true,
             longest_line: 0,
+            total_bytes: 0,
+            total_lines: 0,
         };
         let mut remaining: usize = MAX_TEXT_BYTES;
         for &index in ctx.literal_strings() {
@@ -235,9 +345,37 @@ impl Signature {
             bits: [0; 1024],
             ascii: true,
             longest_line: 0,
+            total_bytes: 0,
+            total_lines: 0,
         };
         signature.add_text(bytes);
         Some(signature)
+    }
+
+    /// Signature over only the decoded string layers (`!encoding_chain.is_empty()`),
+    /// used to skip `eval_text_encoded` on patterns whose required grams or
+    /// minimum length/line counts cannot be met in the decoded strings alone.
+    pub(super) fn encoded(report: &crate::types::AnalysisReport) -> Option<Self> {
+        let mut sig = Self {
+            bits: [0; 1024],
+            ascii: true,
+            longest_line: 0,
+            total_bytes: 0,
+            total_lines: 0,
+        };
+        let mut any = false;
+        let mut remaining = MAX_TEXT_BYTES;
+        for s in report
+            .strings
+            .iter()
+            .filter(|s| !s.encoding_chain.is_empty())
+        {
+            any = true;
+            remaining = remaining.checked_sub(s.value.len())?;
+            sig.ascii &= s.value.is_ascii();
+            sig.add_text(s.value.as_bytes());
+        }
+        any.then_some(sig)
     }
 }
 
@@ -679,6 +817,65 @@ impl RequiredGrams {
         Self::of(clauses)
     }
 
+    fn with_count_min(
+        mut self,
+        count_min: Option<usize>,
+        exact: &Option<String>,
+        substr: &Option<String>,
+        word: &Option<String>,
+        regex: &Option<String>,
+    ) -> Self {
+        let Some(cmin) = count_min.filter(|&c| c >= 2) else {
+            return self;
+        };
+        let (min_single, line_anchored) = if let Some(pattern) = regex {
+            let as_bytes = regex_syntax::ParserBuilder::new()
+                .unicode(false)
+                .utf8(false)
+                .multi_line(true)
+                .build()
+                .parse(pattern)
+                .ok();
+            let Some(hir) = as_bytes.or_else(|| {
+                regex_syntax::ParserBuilder::new()
+                    .multi_line(true)
+                    .build()
+                    .parse(pattern)
+                    .ok()
+            }) else {
+                return self;
+            };
+            let min_len = hir.properties().minimum_len().unwrap_or(0);
+            let mut body = &hir;
+            while let HirKind::Capture(c) = body.kind() {
+                body = &c.sub;
+            }
+            let anchored = !pattern.contains('R')
+                && matches!(
+                    body.kind(),
+                    HirKind::Concat(parts)
+                        if parts.first().is_some_and(|first| matches!(
+                            first.kind(),
+                            HirKind::Look(
+                                regex_syntax::hir::Look::Start | regex_syntax::hir::Look::StartLF
+                            )
+                        ))
+                );
+            (min_len, anchored)
+        } else if let Some(lit) = exact.as_ref().or(substr.as_ref()).or(word.as_ref()) {
+            (lit.len(), false)
+        } else {
+            (0, false)
+        };
+        if min_single >= 1 {
+            self.min_bytes = u32::try_from(cmin.saturating_mul(min_single)).unwrap_or(u32::MAX);
+            if line_anchored {
+                self.min_lines = u32::try_from(cmin).unwrap_or(u32::MAX);
+            }
+        }
+        self
+    }
+
     fn required(
         exact: &Option<String>,
         substr: &Option<String>,
@@ -734,6 +931,73 @@ impl RequiredGrams {
             Some(lit) if lit.is_ascii() => Self {
                 unicode_folding: ci,
                 ..Self::of(clauses_of(&[lit.as_bytes().to_ascii_lowercase()]))
+            },
+            Some(lit) if !ci => Self {
+                unicode_folding: false,
+                ..Self::of(clauses_of(&[lit.as_bytes().to_ascii_lowercase()]))
+            },
+            _ => Self::default(),
+        }
+    }
+
+    /// Sound gram requirements for comment-masked `Condition::Text` queries:
+    /// blanking comments replaces comment characters with ASCII spaces, which
+    /// can never synthesize a gram containing no ASCII whitespace.
+    fn required_whitespace_free(
+        exact: &Option<String>,
+        substr: &Option<String>,
+        word: &Option<String>,
+        regex: &Option<String>,
+        ci: bool,
+    ) -> Self {
+        let non_ws = |mut clauses: Vec<Clause>| {
+            clauses.retain(|clause| {
+                !clause.is_empty()
+                    && clause
+                        .iter()
+                        .all(|gram| !gram.iter().any(u8::is_ascii_whitespace))
+            });
+            clauses
+        };
+        if [exact, substr, word, regex]
+            .iter()
+            .filter(|opt| opt.is_some())
+            .count()
+            != 1
+        {
+            return Self::default();
+        }
+        if let Some(pattern) = regex {
+            let hir = if !unicode_engine(pattern) {
+                regex_syntax::ParserBuilder::new()
+                    .unicode(false)
+                    .utf8(false)
+                    .case_insensitive(ci)
+                    .build()
+                    .parse(pattern)
+                    .ok()
+            } else {
+                regex_syntax::ParserBuilder::new()
+                    .unicode(true)
+                    .utf8(true)
+                    .case_insensitive(ci)
+                    .build()
+                    .parse(pattern)
+                    .ok()
+            };
+            let Some(hir) = hir else {
+                return Self::default();
+            };
+            return Self::of(non_ws(Shape::of(&hir).into_clauses()));
+        }
+        match exact.as_ref().or(substr.as_ref()).or(word.as_ref()) {
+            Some(lit) if lit.is_ascii() => Self {
+                unicode_folding: ci,
+                ..Self::of(non_ws(clauses_of(&[lit.as_bytes().to_ascii_lowercase()])))
+            },
+            Some(lit) if !ci => Self {
+                unicode_folding: false,
+                ..Self::of(non_ws(clauses_of(&[lit.as_bytes().to_ascii_lowercase()])))
             },
             _ => Self::default(),
         }
@@ -922,12 +1186,45 @@ mod tests {
                 "{pattern} should reject {impossible:?}"
             );
         }
-        // No gram is required of a pattern that can match with no fixed text:
-        // any line long enough to hold a match is admitted.
-        let line = " ".repeat(300);
-        for pattern in [r"[A-Za-z0-9+/]{200,}={0,2}", r"\w+\W\w+", r"(a|\w)*", r"x?"] {
-            assert!(possible(pattern, &line), "{pattern}");
+        // A pattern that can match no text at all requires nothing.
+        let spaces = " ".repeat(300);
+        for pattern in [r"(a|\w)*", r"x?", r"[A-Za-z0-9+/]*={0,2}"] {
+            assert!(possible(pattern, &spaces), "{pattern}");
+            assert!(possible(pattern, ""), "{pattern}");
         }
+    }
+
+    /// A class of up to [`MAX_EXACT`] bytes is a clause: a match holds one of
+    /// its members, so text with none is turned away and text with any is
+    /// not. A larger class is too many grams to keep and requires nothing.
+    #[test]
+    fn a_class_rejects_only_text_without_its_members() {
+        let possible = |pattern: &str, input: &str| {
+            let rule = RequiredGrams::required(&None, &None, &None, &Some(pattern.into()), false);
+            Signature::ascii(input.as_bytes()).is_none_or(|s| s.accepts(&rule))
+        };
+        let base64 = r"[A-Za-z0-9+/]{200,}={0,2}";
+        let spaces = " ".repeat(300);
+        assert!(!possible(base64, &spaces));
+        assert!(!possible(base64, &"=".repeat(300)));
+        let re = regex::Regex::new(base64).expect("a valid pattern");
+        // Every member is enough on its own, in a line of the length a match
+        // needs: none was lost in folding case or in capping the clause.
+        for member in ('A'..='Z')
+            .chain('a'..='z')
+            .chain('0'..='9')
+            .chain(['+', '/'])
+        {
+            let run = member.to_string().repeat(200);
+            assert!(re.is_match(&run));
+            assert!(possible(base64, &run), "{member:?}");
+        }
+        // The match may sit anywhere in longer text.
+        let embedded = format!("{spaces}{}\n{spaces}", "QUJD".repeat(50));
+        assert!(possible(base64, &embedded));
+        assert!(possible(r"\w+\W\w+", "a-b"));
+        // Any byte but one is a class of 255: no clause, whatever the text.
+        assert!(possible(r"[^x]{200,}", &spaces));
     }
 
     /// An AST condition is turned away by what its matches must leave in the

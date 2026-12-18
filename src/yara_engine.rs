@@ -766,28 +766,28 @@ impl YaraEngine {
             }
             (compiler.build(), compile_errors)
         };
-        // On a plain thread, which the caller joins. The caller is often a
-        // rayon worker inside this bucket's cell, and a worker waiting in
-        // `install` keeps busy with its own pool's other jobs, any of which
-        // can reach this cell again on the same thread and wait on itself.
-        // A join takes no jobs; the compile pool waits on nothing of ours.
-        let (rules, compile_errors) = std::thread::scope(|scope| {
-            let spawned = std::thread::Builder::new()
-                .name("yara-compile".into())
-                .spawn_scoped(scope, || match warm::compile_pool() {
-                    Some(pool) => pool.install(compile),
-                    None => compile(),
-                });
-            match spawned {
-                Ok(handle) => handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                Err(error) => {
-                    tracing::debug!(%error, "no thread for the YARA compile; compiling in line");
-                    compile()
+        // On a plain thread when called from a Rayon worker so the worker does
+        // not steal jobs that re-enter this cell; direct when off the pool.
+        let run_on_compile_pool = || match warm::compile_pool() {
+            Some(pool) => pool.install(compile),
+            None => compile(),
+        };
+        let (rules, compile_errors) = if rayon::current_thread_index().is_none() {
+            run_on_compile_pool()
+        } else {
+            std::thread::scope(|scope| {
+                match std::thread::Builder::new()
+                    .name("yara-compile".into())
+                    .spawn_scoped(scope, run_on_compile_pool)
+                {
+                    Ok(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                    Err(error) => {
+                        tracing::debug!(%error, "no thread for YARA compile; compiling in line");
+                        compile()
+                    }
                 }
-            }
-        });
+            })
+        };
         drop(bucket_sources);
         tracing::debug!(
             bucket = %bucket,
@@ -943,8 +943,13 @@ impl YaraEngine {
             tier_sources.entry(tier).or_default().extend(s);
         }
 
+        let sharded = if crate::validation_performance::running_fixtures() {
+            tier_sources
+        } else {
+            Self::shard_large_buckets(tier_sources)
+        };
         (
-            Self::shard_large_buckets(tier_sources),
+            sharded,
             rule_contexts,
             inline_namespaces,
             builtin_count,
@@ -1066,7 +1071,10 @@ impl YaraEngine {
                 continue;
             }
             match self.wholes.get(key) {
-                Some(whole) if !self.whole_ready(key, whole) => {
+                Some(whole)
+                    if !crate::validation_performance::running_fixtures()
+                        && !self.whole_ready(key, whole) =>
+                {
                     buckets.extend(whole.shards.iter().cloned());
                 }
                 _ => buckets.push(key.clone()),
@@ -1466,15 +1474,15 @@ impl YaraEngine {
                 let qualified_id = crate::traits_repo::qualify_trait_id(id, prefix.as_deref());
                 let namespace = format!("inline.{qualified_id}");
                 let buckets = Self::classify_inline_trait_yara_tiers(&declared_for);
-                tracing::trace!("Collected inline YARA rule for trait {}", id);
                 tracing::debug!(
                     trait_id = id,
                     buckets = ?buckets,
                     declared_for = ?declared_for,
                     "Classified inline YARA rule"
                 );
+                let gated = sources::hoist_any_of_them_gate(source);
                 for bucket in buckets {
-                    result.push((bucket, namespace.clone(), source.to_string()));
+                    result.push((bucket, namespace.clone(), gated.clone()));
                 }
             }
             result
@@ -1665,10 +1673,15 @@ impl YaraEngine {
         // (which borrows the Scanner) is consumed before the RefCell is released.
         ENGINE_SCANNER_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            // Fixture lanes cover the entire type catalog. Keep the common
-            // tiers hot without retaining 64 Wasm instances on every worker.
+            // Fixture lanes cover the entire type catalog (~91 buckets). On
+            // 16+ GiB hosts keep every bucket's scanner hot per worker; on
+            // low-memory hosts cap at 16 to bound Wasm instance memory.
             let limit = if crate::validation_performance::running_fixtures() {
-                16
+                if crate::memory_tracker::total_memory().is_some_and(|b| b >= 16 << 30) {
+                    96
+                } else {
+                    16
+                }
             } else {
                 ENGINE_SCANNER_CACHE_SIZE
             };

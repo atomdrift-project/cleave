@@ -35,6 +35,8 @@ fn msg_attachments_attach_as_named_members() {
         0,
         None,
         None,
+        None,
+        None,
     );
     assert_eq!(report.target.file_type, "msg");
     let files: Vec<(&str, &str, u32)> = report
@@ -90,6 +92,8 @@ fn packaged_executables_are_analyzed_as_members() {
         0,
         None,
         None,
+        None,
+        None,
     );
     assert_eq!(report.target.file_type, "doc");
     let files: Vec<(&str, &str)> = report
@@ -132,6 +136,8 @@ fn deflated_docx_body_text_reaches_report_strings() {
         &buf.into_inner(),
         &FileType::Ooxml,
         0,
+        None,
+        None,
         None,
         None,
     );

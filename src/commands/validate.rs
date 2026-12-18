@@ -225,7 +225,11 @@ pub fn run_with_options(
     // every analysis worker below reuses this same Arc, so the trait set is
     // parsed from disk exactly once per run.
     let setup_ms = started.elapsed().as_millis();
-    let warm_buckets = result_cache.is_none() && targets.len() >= 1024;
+    let warm_buckets = targets.len() >= 1024;
+    // Begin the validation-performance session before YARA source collection
+    // and bucket warming so `running_fixtures()` skips shard duplication,
+    // filters tiny unused YARA buckets, and sizes scanner caches.
+    let performance = crate::validation_performance::Session::begin();
     let prepare_yara = || {
         let start = Instant::now();
         cleave::prefetch_yara_engine(options.third_party_yara);
@@ -234,16 +238,9 @@ pub fn run_with_options(
         }
         start.elapsed().as_millis()
     };
-    let (mapper, mapper_and_lint_ms, index_ms, yara_ms, early_conflict_digests) =
+    let (mapper, mapper_and_lint_ms, index_ms, yara_ms, early_conflict_digests, early_sources) =
         std::thread::scope(|scope| -> Result<_> {
-            // A large uncached run will use every index. Start YARA and
-            // conflict-candidate hashing while the mapper discovers/parses/lints.
-            // Plain threads leave Rayon available to the mapper and avoid
-            // serializing fixture conflict I/O after validation finishes.
-            let early_yara = warm_buckets.then(|| scope.spawn(prepare_yara));
-            let early_digests = result_cache
-                .is_none()
-                .then(|| scope.spawn(|| conflicting_size_candidate_digests(&targets)));
+            let early_yara = scope.spawn(prepare_yara);
             let start = Instant::now();
             let mapper = Arc::new(
                 CapabilityMapper::load(cleave::LoadOptions {
@@ -253,21 +250,31 @@ pub fn run_with_options(
                 .with_slow_rule_ms(slow_rule_ms),
             );
             let mapper_and_lint_ms = start.elapsed().as_millis();
-            let yara = early_yara.unwrap_or_else(|| scope.spawn(prepare_yara));
+            let early_sources = result_cache
+                .is_some()
+                .then(|| scope.spawn(|| crate::rule_sources::shared(&traits_dir).ok()));
+            let early_digests = result_cache
+                .is_none()
+                .then(|| scope.spawn(|| conflicting_size_candidate_digests(&targets)));
             let start = Instant::now();
             if !cleave::analysis_cache::has_reports_for_current_traits() {
-                mapper.warm_indexes();
+                mapper.warm_every_file_type();
             }
             let index_ms = start.elapsed().as_millis();
-            let yara_ms = yara.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            let yara_ms = early_yara
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
             let conflict_digests =
                 early_digests.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            let sources = early_sources
+                .and_then(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
             Ok((
                 mapper,
                 mapper_and_lint_ms,
                 index_ms,
                 yara_ms,
                 conflict_digests,
+                sources,
             ))
         })?;
 
@@ -285,15 +292,25 @@ pub fn run_with_options(
         .map(|cache| cache.settings().to_vec())
         .unwrap_or_default();
     let incremental = state_path.as_ref().and_then(|path| {
-        let sources = crate::rule_sources::shared(&traits_dir).ok()?;
-        let previous = fixture_state::FixtureState::load(path, engine, &settings, EXPECTATIONS);
+        let sources = match early_sources {
+            Some(s) => s,
+            None => crate::rule_sources::shared(&traits_dir).ok()?,
+        };
+        let any_prev = fixture_state::FixtureState::load_any(path);
         let scopes = mapper.rule_file_scopes();
         let current = fixture_state::CurrentRules::of(&sources);
-        let digests = fixture_state::fixture_digests(&targets);
-        Some((previous, scopes, current, digests))
+        let digests =
+            fixture_state::fixture_digests_incremental(&targets, &traits_dir, any_prev.as_ref());
+        let xz_sizes =
+            fixture_state::reused_uncompressed_sizes(&targets, &traits_dir, any_prev.as_ref());
+        if let Some(rc) = result_cache.as_ref() {
+            rc.seed_key_from_digests(&sources, &targets, &digests);
+        }
+        let previous = any_prev.filter(|s| s.matches_run(engine, &settings, EXPECTATIONS));
+        Some((previous, scopes, current, digests, xz_sizes))
     });
     let plan = match &incremental {
-        Some((previous, scopes, current, digests)) => fixture_state::FixtureState::plan(
+        Some((previous, scopes, current, digests, _)) => fixture_state::FixtureState::plan(
             previous.as_ref(),
             &traits_dir,
             &targets,
@@ -306,7 +323,7 @@ pub fn run_with_options(
     {
         let computed;
         let digests = match &incremental {
-            Some((_, _, _, digests)) => digests,
+            Some((_, _, _, digests, _)) => digests,
             None => match &early_conflict_digests {
                 Some(digests) => digests,
                 None => {
@@ -331,9 +348,11 @@ pub fn run_with_options(
     let plan_ms = plan_started.elapsed().as_millis();
 
     crate::rule_sources::release_unused(&traits_dir);
-    let performance = crate::validation_performance::Session::begin();
-    let analysis_started = Instant::now();
     let selected: Vec<usize> = (0..targets.len()).filter(|&i| plan.run[i]).collect();
+    if !warm_buckets && selected.len() >= 1024 {
+        cleave::prewarm_yara_buckets_background(options.third_party_yara);
+    }
+    let analysis_started = Instant::now();
     // Time rules where an edit can have changed their cost: every rule on a
     // fixture that runs for its own sake, only the edited rules on one that
     // runs because an edited rule reaches it. Their other queries share the
@@ -413,6 +432,11 @@ pub fn run_with_options(
     const SOURCE: usize = 0;
     const ARCHIVE: usize = 1;
     const OTHER: usize = 2;
+    let recorded_uncompressed: Vec<std::sync::atomic::AtomicU64> = targets
+        .iter()
+        .map(|_| std::sync::atomic::AtomicU64::new(u64::MAX))
+        .collect();
+    let reused_xz = incremental.as_ref().map(|(_, _, _, _, xz)| xz.as_slice());
     let queued_items: Vec<(usize, usize, u64, Option<&std::ffi::OsStr>)> = {
         use rayon::prelude::*;
         selected
@@ -427,11 +451,17 @@ pub fn run_with_options(
                 // Even a very small XZ wrapper can expand into a large source file or archive.
                 // An unreadable index leaves the on-disk size as the scheduling estimate.
                 let size = if xz {
-                    std::fs::File::open(path)
-                        .and_then(|file| {
-                            lzma_rust2::xz_uncompressed_size(std::io::BufReader::new(file))
-                        })
-                        .unwrap_or(size)
+                    let unpacked = reused_xz
+                        .and_then(|v| v.get(i).copied().flatten())
+                        .unwrap_or_else(|| {
+                            std::fs::File::open(path)
+                                .and_then(|file| {
+                                    lzma_rust2::xz_uncompressed_size(std::io::BufReader::new(file))
+                                })
+                                .unwrap_or(size)
+                        });
+                    recorded_uncompressed[i].store(unpacked, Ordering::Relaxed);
+                    unpacked
                 } else {
                     size
                 };
@@ -498,7 +528,8 @@ pub fn run_with_options(
     }
     let pending = crate::rayon_nest::PendingPaths::new(queues.iter().map(Vec::len).sum());
     let queues = queues.map(|mut queue| {
-        // Group small fixtures by language so workers reuse their matchers.
+        // First order descending by size so the first representative of each
+        // cohort or identical-(size, ext) group gets wave 0.
         queue.sort_unstable_by_key(|&(i, size, ext)| {
             (
                 std::cmp::Reverse(if size >= 16 * 1024 { size } else { 0 }),
@@ -506,7 +537,78 @@ pub fn run_with_options(
                 i,
             )
         });
-        parking_lot::Mutex::new(queue.into_iter())
+        // Stagger secondary items that share an exact `(size, ext)` or a
+        // specific fixture cohort directory (e.g. control variants of the same
+        // `.vsix` / `.tgz` / `.zip` archive). Wave 0 runs first and populates
+        // `SESSION_REPORTS` and `SESSION_FILES`; later waves run seconds later
+        // (while still ahead of the `< 16 KiB` tail) and hit the in-memory
+        // session memo instead of re-analyzing shared multi-MB archive members
+        // concurrently on neighboring Rayon lanes.
+        let mut exact_seen: rustc_hash::FxHashMap<(u64, Option<&std::ffi::OsStr>), u32> =
+            rustc_hash::FxHashMap::default();
+        let mut cohort_seen: rustc_hash::FxHashMap<
+            (&std::ffi::OsStr, Option<&std::ffi::OsStr>),
+            u32,
+        > = rustc_hash::FxHashMap::default();
+        let mut keyed: Vec<(
+            (u8, u64, Option<&std::ffi::OsStr>, usize),
+            (usize, u64, Option<&std::ffi::OsStr>),
+        )> = Vec::with_capacity(queue.len());
+        for item @ (i, size, ext) in queue {
+            let (tier, effective_size) = if size >= 64 * 1024 {
+                let exact_wave = {
+                    let slot = exact_seen.entry((size, ext)).or_insert(0);
+                    let w = *slot;
+                    *slot = slot.saturating_add(1);
+                    w
+                };
+                let cohort_wave = targets[i]
+                    .path()
+                    .parent()
+                    .and_then(Path::file_name)
+                    .filter(|dir| {
+                        !matches!(
+                            dir.to_str(),
+                            Some(
+                                "hostile"
+                                    | "suspicious"
+                                    | "notable"
+                                    | "baseline"
+                                    | "generated"
+                                    | "samples"
+                                    | "reduced"
+                                    | "controls"
+                                    | "benign"
+                            )
+                        )
+                    })
+                    .map_or(0, |cohort| {
+                        let slot = cohort_seen.entry((cohort, ext)).or_insert(0);
+                        let w = *slot;
+                        *slot = slot.saturating_add(1);
+                        w
+                    });
+                let wave = exact_wave.max(cohort_wave);
+                let tier = match wave {
+                    0 => 3,
+                    1 => 2,
+                    _ => 1,
+                };
+                (tier, size)
+            } else {
+                (0, size)
+            };
+            keyed.push(((tier, effective_size, ext, i), item));
+        }
+        keyed.sort_unstable_by(|a, b| {
+            b.0.0
+                .cmp(&a.0.0)
+                .then_with(|| b.0.1.cmp(&a.0.1))
+                .then_with(|| a.0.2.cmp(&b.0.2))
+                .then_with(|| a.0.3.cmp(&b.0.3))
+        });
+        let sorted: Vec<_> = keyed.into_iter().map(|(_, item)| item).collect();
+        parking_lot::Mutex::new(sorted.into_iter())
     });
     let _saturated = crate::rayon_nest::SaturatedBroadcastGuard::enter();
     rayon::broadcast(|lane| {
@@ -525,13 +627,9 @@ pub fn run_with_options(
         } else {
             [OTHER, ARCHIVE, SOURCE]
         };
-        let mut analyzed = 0usize;
-        loop {
+        let analyzed = std::sync::atomic::AtomicUsize::new(0);
+        let pull_one = || -> bool {
             let job = if small_only {
-                // Use spare workers for the cheapest remaining fixtures while
-                // the primary lanes carry the large parses and archives. Once
-                // small `OTHER` items drain, help drain the small tail of the
-                // remaining queues instead of idling for the last few seconds.
                 let mut other = queues[OTHER].lock();
                 if other
                     .as_slice()
@@ -549,20 +647,20 @@ pub fn run_with_options(
                 order.iter().find_map(|&i| queues[i].lock().next())
             };
             let Some((i, _, _)) = job else {
-                // When each lane ran dry says how long the pool idled behind
-                // the last fixtures: the tail no fixture ordering can hide.
-                tracing::info!(
-                    lane = lane.index(),
-                    analyzed,
-                    at_ms = analysis_started.elapsed().as_millis(),
-                    "validation lane finished"
-                );
-                break;
+                return false;
             };
             pending.admit();
-            analyzed += 1;
+            analyzed.fetch_add(1, Ordering::Relaxed);
             analyze_one(i);
-        }
+            true
+        };
+        crate::rayon_nest::with_wait_work(&pull_one, || while pull_one() {});
+        tracing::info!(
+            lane = lane.index(),
+            analyzed = analyzed.load(Ordering::Relaxed),
+            at_ms = analysis_started.elapsed().as_millis(),
+            "validation lane finished"
+        );
     });
     tracing::info!(
         setup_ms,
@@ -629,7 +727,7 @@ pub fn run_with_options(
 
     // Record what this run learned about each fixture before judging the
     // run: a failing edit loop still narrows the next run to what changed.
-    if let (Some(path), Some((_, scopes, current, digests))) = (&state_path, incremental)
+    if let (Some(path), Some((_, scopes, current, digests, reused_xz))) = (&state_path, incremental)
         && performance_issues.is_empty()
         && crate::yara_engine::yara_degradation().is_none()
     {
@@ -637,10 +735,17 @@ pub fn run_with_options(
             targets.iter().map(|_| None).collect();
         for (i, result) in &results {
             if let Ok(report) = result {
+                let raw_xz = recorded_uncompressed[*i].load(Ordering::Relaxed);
+                let uncompressed_size = if raw_xz != u64::MAX {
+                    Some(raw_xz)
+                } else {
+                    reused_xz.get(*i).copied().flatten()
+                };
                 outcomes[*i] = Some(fixture_state::FixtureOutcome {
                     types: report.types,
                     passed: judged.passed[*i] && report.complete,
                     elapsed_ms: elapsed[*i].load(Ordering::Relaxed),
+                    uncompressed_size,
                 });
             }
         }
@@ -693,7 +798,13 @@ pub fn run_with_options(
         cache.store_if_unchanged(&report.fixtures);
     }
 
-    Ok(format_validate_output(&report, format))
+    let formatted = format_validate_output(&report, format);
+    drop(performance);
+    drop(stage);
+    if crate::validation_performance::cli_exit_fast() {
+        std::mem::forget((results, reports, targets, mapper, edited_only, plan));
+    }
+    Ok(formatted)
 }
 
 /// The slow-rule audit, as a table on the terminal or one JSON document on

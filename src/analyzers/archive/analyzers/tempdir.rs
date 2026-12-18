@@ -608,12 +608,12 @@ impl ArchiveAnalyzer {
             "Starting parallel archive member analysis"
         );
         let parallel = self.members_run_parallel(files.len());
+        let sizes: Vec<u64> = files
+            .iter()
+            .map(|entry| entry.metadata().map_or(0, |m| m.len()))
+            .collect();
         let early = if parallel {
-            early_starts(
-                files
-                    .iter()
-                    .map(|entry| entry.metadata().map_or(0, |m| m.len())),
-            )
+            early_starts(sizes.iter().copied())
         } else {
             Vec::new()
         };
@@ -621,6 +621,7 @@ impl ArchiveAnalyzer {
         // windows.
         let mut acc = fold_members_with_early_starts(
             &files,
+            &sizes,
             &early,
             parallel,
             &self.engine,
@@ -791,7 +792,9 @@ fn early_starts(sizes: impl Iterator<Item = u64>) -> Vec<usize> {
 
 /// Analyze `items` and fold every result in item order, with the members at
 /// the `early` indices (ascending) started at once on a pool of their own,
-/// beside the walk of the rest.
+/// beside the walk of the rest. `sizes` holds each item's bytes, by index:
+/// the walk starts its heavy members first
+/// ([`disk_member_priority`](super::disk_member_priority)).
 ///
 /// Results fold in order, so one member analysed for a long time holds back
 /// every member after it: the walk analyses a window past it and then waits.
@@ -813,6 +816,7 @@ fn early_starts(sizes: impl Iterator<Item = u64>) -> Vec<usize> {
 /// threads that have nothing else to run.
 fn fold_members_with_early_starts<T: Sync>(
     items: &[T],
+    sizes: &[u64],
     early: &[usize],
     parallel: bool,
     engine: &crate::Engine,
@@ -843,7 +847,11 @@ fn fold_members_with_early_starts<T: Sync>(
         par_filter_fold_members(
             &rest,
             parallel,
-            |_| None,
+            |&(index, _)| {
+                sizes
+                    .get(index)
+                    .and_then(|&bytes| disk_member_priority(bytes))
+            },
             |&(index, item)| analyze(item).map(|result| (index, result)),
             |(index, result)| {
                 let _aggregate = crate::mem_profile::phase(crate::mem_profile::Phase::Aggregate);
@@ -1089,6 +1097,12 @@ mod early_start_tests {
             }
         }
         let in_turn = held(in_turn);
+        // Every fifth member is heavy: a serial walk analyses some of those
+        // ahead of their turn, a parallel one ranks them.
+        let sizes: Vec<u64> = items
+            .iter()
+            .map(|&index| if index % 5 == 0 { 1 << 20 } else { 1 << 10 })
+            .collect();
 
         for early in [
             vec![],
@@ -1101,6 +1115,7 @@ mod early_start_tests {
             for parallel in [true, false] {
                 let acc = fold_members_with_early_starts(
                     &items,
+                    &sizes,
                     &early,
                     parallel,
                     &engine,

@@ -439,6 +439,129 @@ fn outlier_fence<C: MeasuredCost>(costs: &BTreeMap<impl Ord, C>) -> Option<(Dura
 }
 
 static FIXTURE_SESSION: AtomicBool = AtomicBool::new(false);
+static CLI_EXIT_FAST: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_cli_exit_fast() {
+    if !cfg!(feature = "memprofile")
+        && !cfg!(feature = "memprofile-win")
+        && std::env::var_os("_RJEM_MALLOC_CONF").is_none()
+    {
+        CLI_EXIT_FAST.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn cli_exit_fast() -> bool {
+    CLI_EXIT_FAST.load(Ordering::Relaxed)
+}
+
+const SESSION_MEMO_SHARDS: usize = 64;
+const SESSION_MEMO_PER_SHARD: usize = 2048;
+const SESSION_REPORT_MAX_FILES: usize = 2048;
+
+type SessionReportShard =
+    lru::LruCache<(String, String), Arc<crate::types::AnalysisReport>, rustc_hash::FxBuildHasher>;
+type SessionFileShard =
+    lru::LruCache<(String, String), Arc<crate::types::FileAnalysis>, rustc_hash::FxBuildHasher>;
+
+static SESSION_REPORTS: LazyLock<[Mutex<SessionReportShard>; SESSION_MEMO_SHARDS]> =
+    LazyLock::new(|| {
+        let cap = std::num::NonZeroUsize::new(SESSION_MEMO_PER_SHARD)
+            .unwrap_or(std::num::NonZeroUsize::MIN);
+        std::array::from_fn(|_| {
+            Mutex::new(lru::LruCache::with_hasher(cap, rustc_hash::FxBuildHasher))
+        })
+    });
+
+static SESSION_FILES: LazyLock<[Mutex<SessionFileShard>; SESSION_MEMO_SHARDS]> =
+    LazyLock::new(|| {
+        let cap = std::num::NonZeroUsize::new(SESSION_MEMO_PER_SHARD)
+            .unwrap_or(std::num::NonZeroUsize::MIN);
+        std::array::from_fn(|_| {
+            Mutex::new(lru::LruCache::with_hasher(cap, rustc_hash::FxBuildHasher))
+        })
+    });
+
+fn session_memo_shard_idx(sha256: &str, opts_hash: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    sha256.hash(&mut h);
+    opts_hash.hash(&mut h);
+    (h.finish() as usize) & (SESSION_MEMO_SHARDS - 1)
+}
+
+#[cfg(feature = "lint")]
+fn clear_session_memos() {
+    for shard in SESSION_REPORTS.iter() {
+        shard.lock().clear();
+    }
+    for shard in SESSION_FILES.iter() {
+        shard.lock().clear();
+    }
+}
+
+/// Reuse a report already measured in this validation session for identical
+/// bytes and options (`validate` forbids conflicting verdicts on identical
+/// bytes; path compatibility is still verified by `cached_report_under`).
+pub(crate) fn lookup_session_report(
+    sha256: &str,
+    opts_hash: &str,
+) -> Option<crate::types::AnalysisReport> {
+    if crate::composite_rules::trait_timing::enabled() {
+        return None;
+    }
+    let idx = session_memo_shard_idx(sha256, opts_hash);
+    let key = (sha256.to_owned(), opts_hash.to_owned());
+    SESSION_REPORTS[idx]
+        .lock()
+        .get(&key)
+        .map(|arc| (**arc).clone())
+}
+
+pub(crate) fn store_session_report(
+    sha256: &str,
+    opts_hash: &str,
+    report: &crate::types::AnalysisReport,
+) {
+    if crate::composite_rules::trait_timing::enabled()
+        || report.files.len() > SESSION_REPORT_MAX_FILES
+    {
+        return;
+    }
+    let idx = session_memo_shard_idx(sha256, opts_hash);
+    SESSION_REPORTS[idx].lock().put(
+        (sha256.to_owned(), opts_hash.to_owned()),
+        Arc::new(report.clone()),
+    );
+}
+
+pub(crate) fn lookup_session_file_analysis(
+    sha256: &str,
+    opts_hash: &str,
+) -> Option<crate::types::FileAnalysis> {
+    if crate::composite_rules::trait_timing::enabled() {
+        return None;
+    }
+    let idx = session_memo_shard_idx(sha256, opts_hash);
+    let key = (sha256.to_owned(), opts_hash.to_owned());
+    SESSION_FILES[idx]
+        .lock()
+        .get(&key)
+        .map(|arc| (**arc).clone())
+}
+
+pub(crate) fn store_session_file_analysis(
+    sha256: &str,
+    opts_hash: &str,
+    fa: crate::types::FileAnalysis,
+) {
+    if crate::composite_rules::trait_timing::enabled() {
+        return;
+    }
+    let idx = session_memo_shard_idx(sha256, opts_hash);
+    SESSION_FILES[idx]
+        .lock()
+        .put((sha256.to_owned(), opts_hash.to_owned()), Arc::new(fa));
+}
 
 pub(crate) fn running_fixtures() -> bool {
     FIXTURE_SESSION.load(Ordering::Relaxed)
@@ -466,6 +589,7 @@ pub(crate) struct Session;
 impl Session {
     pub(crate) fn begin() -> Self {
         FIXTURE_SESSION.store(true, Ordering::Relaxed);
+        clear_session_memos();
         ISSUES.lock().clear();
         for shard in QUERY_COSTS.iter() {
             *shard.lock() = QueryCosts::default();
@@ -530,9 +654,13 @@ impl Drop for Session {
     fn drop(&mut self) {
         FIXTURE_SESSION.store(false, Ordering::Relaxed);
         ACTIVE.0.store(false, Ordering::Relaxed);
-        ISSUES.lock().clear();
-        for shard in QUERY_COSTS.iter() {
-            *shard.lock() = QueryCosts::default();
+        crate::capabilities::derivation_memo::persist();
+        if !cli_exit_fast() {
+            clear_session_memos();
+            ISSUES.lock().clear();
+            for shard in QUERY_COSTS.iter() {
+                *shard.lock() = QueryCosts::default();
+            }
         }
     }
 }

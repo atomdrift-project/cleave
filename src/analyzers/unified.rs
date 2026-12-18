@@ -463,6 +463,62 @@ impl UnifiedSourceAnalyzer {
         file_path: &Path,
         content: &str,
     ) -> AnalysisReport {
+        if crate::validation_performance::active()
+            && !self
+                .cancellation
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            let sha256 = crate::analyzers::utils::calculate_sha256(content.as_bytes());
+            let is_yara_ext = file_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara")
+                });
+            let opts_key = format!(
+                "unified-cfg:{}:{}:{}:{}:{}:{}",
+                self.file_type.label(),
+                crate::analyzers::Lineage::cache_key(self.lineage.as_ref(), self.config.file_type),
+                self.skip_embedded_detection,
+                is_yara_ext,
+                self.engine.compact_members(),
+                self.engine.rules().traits_revision(),
+            );
+            let path_str = file_path.display().to_string();
+            if let Some(mut cached) =
+                crate::validation_performance::lookup_session_report(&sha256, &opts_key)
+                && (cached.target.path == path_str
+                    || crate::shared_resources::adopt_report_under(
+                        &mut cached,
+                        &path_str,
+                        self.engine.rules().as_ref(),
+                    ))
+            {
+                crate::restamp_path_derived_values(&mut cached, file_path);
+                return cached;
+            }
+            let ctx = Some(crate::analysis_context::AnalysisContext::open_with(
+                filefacts::OpenOptions::new().file_type(self.file_type),
+                file_path,
+                content.as_bytes(),
+            ));
+            let report = self.analyze_source_impl(
+                file_path,
+                content,
+                &[],
+                Some(sha256.clone()),
+                false,
+                ctx.as_ref(),
+                Some(content.as_bytes()),
+            );
+            if crate::yara_engine::yara_degradation().is_none()
+                && !crate::analysis_cache::evaluation_incomplete(&report)
+            {
+                crate::validation_performance::store_session_report(&sha256, &opts_key, &report);
+            }
+            return report;
+        }
         let ctx = Some(crate::analysis_context::AnalysisContext::open_with(
             filefacts::OpenOptions::new().file_type(self.file_type),
             file_path,
@@ -540,25 +596,18 @@ impl UnifiedSourceAnalyzer {
         let tree = source_ast.map(|ast| ast.tree);
 
         let mut ast_kind_cache = None;
+        let mut ast_nodes_by_kind = None;
         let mut ast_node_text = crate::composite_rules::evaluators::NodeTextIndex::default();
         let mut seen_strings = SeenStrings::default();
         if let Some(tree) = tree {
-            // One walk for functions, string/number/comment literals and the
-            // trait kind-cache. A second cursor pass in evaluate_and_merge was
-            // pure walk tax.
-            //
-            // Call sites are NOT collected here: filefacts already named every
-            // call while parsing this same tree, and `cleave facts` prints
-            // those names, so a rule author can read the exact string their
-            // matcher must equal off the tool. Naming calls a second way here
-            // gave chained calls two spellings — filefacts `open().read`
-            // versus this walk's `open("/tmp/x","w").read`, which embedded the
-            // caller's argument text and so could never be matched by a fixed
-            // string at all.
+            // One walk for functions, string/number/comment literals,
+            // AstNodesByKind, and the trait kind-cache.
             let mapper = Arc::clone(self.engine.rules());
             let rule_ft = mapper.detect_file_type(self.config.file_type);
             let plan = mapper.ast_kind_cache_plan(rule_ft);
             let mut cache = FxHashMap::default();
+            let mut by_kind =
+                crate::composite_rules::context::AstNodesByKind::for_language(&tree.language());
             self.extract_ast_facts(
                 tree,
                 content,
@@ -567,8 +616,10 @@ impl UnifiedSourceAnalyzer {
                 &plan.call_types,
                 &mut cache,
                 &mut ast_node_text,
+                &mut by_kind,
                 &mut seen_strings,
             );
+            ast_nodes_by_kind = Some(by_kind);
             if !plan.required.is_empty() {
                 ast_kind_cache = Some(cache);
             }
@@ -936,7 +987,8 @@ impl UnifiedSourceAnalyzer {
             rule_bytes,
             crate::capabilities::AnalysisBorrow::with_filefacts(tree, source_ctx)
                 .with_ast_kind_cache(ast_kind_cache.as_ref())
-                .with_ast_node_text(&ast_node_text),
+                .with_ast_node_text(&ast_node_text)
+                .with_ast_nodes_by_kind(ast_nodes_by_kind.as_ref()),
             inline_yara.as_ref(),
             None,
             None,
@@ -964,15 +1016,16 @@ impl UnifiedSourceAnalyzer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn extract_ast_facts<'src>(
+    fn extract_ast_facts<'a, 'src>(
         &self,
-        tree: &tree_sitter::Tree,
+        tree: &'a tree_sitter::Tree,
         content: &'src str,
         report: &mut AnalysisReport,
         required_node_types: &FxHashSet<String>,
         call_node_types: &FxHashSet<&'static str>,
         kind_cache: &mut AstKindCache,
         node_text: &mut crate::composite_rules::evaluators::NodeTextIndex<'src>,
+        nodes_by_kind: &mut crate::composite_rules::context::AstNodesByKind<'a>,
         seen_strings: &mut SeenStrings,
     ) {
         let source = content.as_bytes();
@@ -985,6 +1038,7 @@ impl UnifiedSourceAnalyzer {
             call_node_types,
             kind_cache,
             node_text,
+            nodes_by_kind,
             seen_strings,
         );
         node_text.finish();
@@ -1000,11 +1054,18 @@ impl UnifiedSourceAnalyzer {
         call_node_types: &FxHashSet<&'static str>,
         kind_cache: &mut AstKindCache,
         node_text: &mut crate::composite_rules::evaluators::NodeTextIndex<'src>,
+        nodes_by_kind: &mut crate::composite_rules::context::AstNodesByKind<'a>,
         seen_strings: &mut SeenStrings,
     ) {
+        let byte_limit = source
+            .len()
+            .min(crate::composite_rules::evaluators::AST_QUERY_BYTE_LIMIT);
         let mut depth: u32 = 0;
         loop {
             let node = cursor.node();
+            if node.start_byte() < byte_limit && node.is_named() {
+                nodes_by_kind.record_named(node);
+            }
             let kind = node.kind();
             node_text.record_node(kind, &node, source);
             record_ast_kind_node(
@@ -1554,7 +1615,7 @@ impl Analyzer for UnifiedSourceAnalyzer {
         // analyze (no UTF-16 normalization); otherwise open one on those
         // decoded bytes. The two contexts have different byte lifetimes,
         // so each branch makes its own call rather than merging into one option.
-        let reuse = bytes.as_ref() == input.data;
+        let reuse = matches!(bytes, std::borrow::Cow::Borrowed(_));
         match input.parsed_ctx {
             Some(ctx) if reuse => Ok(this.analyze_with_ctx(input, &content, &bytes, ctx)),
             _ => {

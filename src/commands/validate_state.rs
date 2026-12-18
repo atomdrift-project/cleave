@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-const FORMAT: &str = "cleave-validate-fixtures-v1";
+const FORMAT: &str = "cleave-validate-fixtures-v2";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct FixtureState {
@@ -51,11 +51,33 @@ pub(super) struct RuleFile {
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Fixture {
     digest: [u8; 32],
+    /// `(len, mtime_secs, mtime_nanos)` when recorded, allowing unchanged
+    /// fixtures on incremental runs to reuse `digest` without re-reading
+    /// 33k files from disk.
+    #[serde(default)]
+    stamp: Option<(u64, i64, u32)>,
+    /// Cached uncompressed byte length (for `.xz` scheduling without re-opening
+    /// 31k files on full runs).
+    #[serde(default)]
+    uncompressed_size: Option<u64>,
     /// The types of every file in the fixture's report.
     types: [u64; 4],
     passed: bool,
     /// How long its last analysis took, for scheduling (see `Plan::whales`).
     pub(super) elapsed_ms: u64,
+}
+
+fn metadata_stamp(metadata: Option<&std::fs::Metadata>) -> Option<(u64, i64, u32)> {
+    let meta = metadata?;
+    let modified = meta.modified().ok()?;
+    let (secs, nanos) = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-i64::try_from(d.as_secs()).ok()?, d.subsec_nanos())
+        }
+    };
+    Some((meta.len(), secs, nanos))
 }
 
 /// The trait YAML files and other sources of the current tree, digested.
@@ -151,12 +173,51 @@ fn fixture_key(root: &Path, target: &Target) -> String {
 }
 
 /// Content digests of every fixture, read in parallel.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn fixture_digests(targets: &[Target]) -> Vec<Option<[u8; 32]>> {
+    fixture_digests_incremental(targets, Path::new(""), None)
+}
+
+/// Content digests of every fixture, reusing the recorded digest when a
+/// fixture's `(size, mtime)` metadata stamp matches `previous`.
+pub(super) fn fixture_digests_incremental(
+    targets: &[Target],
+    root: &Path,
+    previous: Option<&FixtureState>,
+) -> Vec<Option<[u8; 32]>> {
     targets
         .par_iter()
         .map(|t| {
+            if let Some(prev) = previous
+                && let Some(cur_stamp) = metadata_stamp(t.metadata.as_ref())
+                && let Some(record) = prev.fixtures.get(&fixture_key(root, t))
+                && record.stamp == Some(cur_stamp)
+            {
+                return Some(record.digest);
+            }
             let bytes = std::fs::read(t.path()).ok()?;
             Some(Sha256::digest(&bytes).into())
+        })
+        .collect()
+}
+
+/// Cached uncompressed sizes for unchanged fixtures from `previous`.
+pub(super) fn reused_uncompressed_sizes(
+    targets: &[Target],
+    root: &Path,
+    previous: Option<&FixtureState>,
+) -> Vec<Option<u64>> {
+    let Some(prev) = previous else {
+        return vec![None; targets.len()];
+    };
+    targets
+        .par_iter()
+        .map(|t| {
+            let cur_stamp = metadata_stamp(t.metadata.as_ref())?;
+            let record = prev.fixtures.get(&fixture_key(root, t))?;
+            (record.stamp == Some(cur_stamp))
+                .then_some(record.uncompressed_size)
+                .flatten()
         })
         .collect()
 }
@@ -171,22 +232,21 @@ impl FixtureState {
         )
     }
 
-    /// The last run's state, if it was recorded by this build under these
-    /// settings and expectations.
-    pub(super) fn load(
-        path: &Path,
-        engine: &str,
-        settings: &[u8],
-        expectations: &str,
-    ) -> Option<Self> {
+    /// Any recorded state matching the current schema format, regardless of
+    /// engine/settings, so unchanged fixture content digests can still be
+    /// reused by `(size, mtime)` stamp across rebuilds.
+    pub(super) fn load_any(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         let (state, _): (Self, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).ok()?;
-        (state.format == FORMAT
-            && state.engine == engine
-            && state.settings == settings
-            && state.expectations == expectations)
-            .then_some(state)
+        (state.format == FORMAT).then_some(state)
+    }
+
+    pub(super) fn matches_run(&self, engine: &str, settings: &[u8], expectations: &str) -> bool {
+        self.format == FORMAT
+            && self.engine == engine
+            && self.settings == settings
+            && self.expectations == expectations
     }
 
     /// Decide what the current run must analyze.
@@ -301,6 +361,8 @@ impl FixtureState {
                 match &outcomes[i] {
                     Some(outcome) => Fixture {
                         digest,
+                        stamp: metadata_stamp(target.metadata.as_ref()),
+                        uncompressed_size: outcome.uncompressed_size,
                         types: outcome.types.words(),
                         passed: outcome.passed,
                         elapsed_ms: outcome.elapsed_ms,
@@ -309,7 +371,13 @@ impl FixtureState {
                 }
             } else {
                 match &plan.previous[i] {
-                    Some(previous) => previous.clone(),
+                    Some(previous) => {
+                        let mut kept = previous.clone();
+                        if kept.stamp.is_none() {
+                            kept.stamp = metadata_stamp(target.metadata.as_ref());
+                        }
+                        kept
+                    }
                     None => continue,
                 }
             };
@@ -343,6 +411,7 @@ pub(super) struct FixtureOutcome {
     pub(super) types: TypeMask,
     pub(super) passed: bool,
     pub(super) elapsed_ms: u64,
+    pub(super) uncompressed_size: Option<u64>,
 }
 
 /// The types of every file in `report`, as the rules see them.

@@ -45,28 +45,69 @@ impl CapabilityMapper {
     #[must_use]
     pub(crate) fn rule_file_scopes(&self) -> BTreeMap<String, TypeMask> {
         let concrete = FileType::all_concrete_variants();
-        let mask_of = |r#for: &[FileType]| -> TypeMask {
+        let mut single_masks: FxHashMap<FileType, TypeMask> = FxHashMap::default();
+        let mut mask_of = |r#for: &[FileType]| -> TypeMask {
             if r#for.is_empty() || r#for.contains(&FileType::All) {
                 TypeMask::ALL
             } else {
-                concrete
-                    .iter()
-                    .filter(|ft| FileType::rule_applies_to(r#for, **ft))
-                    .fold(TypeMask::EMPTY, |acc, ft| acc | ft.type_bit())
+                r#for.iter().fold(TypeMask::EMPTY, |acc, &allowed| {
+                    let single = *single_masks.entry(allowed).or_insert_with(|| {
+                        concrete
+                            .iter()
+                            .filter(|ft| FileType::rule_applies_to(&[allowed], **ft))
+                            .fold(TypeMask::EMPTY, |m, ft| m | ft.type_bit())
+                    });
+                    acc | single
+                })
             }
         };
         // Rules in one numbering: traits first, then composites.
+        // Rules from the same YAML file arrive consecutively, so reuse the
+        // normalized scope key across identical `defined_in` paths.
         let traits = self.rules.trait_count();
         let total = traits + self.rules.composite_count();
         let mut ids: Vec<&str> = Vec::with_capacity(total);
-        let mut files: Vec<String> = Vec::with_capacity(total);
+        let mut file_idx: Vec<u32> = Vec::with_capacity(total);
+        let mut unique_files: Vec<String> = Vec::with_capacity(total / 3);
+        let mut file_table: FxHashMap<String, u32> = FxHashMap::default();
+        let mut last_file: Option<(&Path, u32)> = None;
         for t in self.rules.all_traits() {
             ids.push(&t.id);
-            files.push(scope_key(&t.defined_in));
+            let p = t.defined_in.as_path();
+            let f_id = if let Some((prev, id)) = last_file
+                && prev == p
+            {
+                id
+            } else {
+                let key = scope_key(p);
+                let id = *file_table.entry(key.clone()).or_insert_with(|| {
+                    let next = unique_files.len() as u32;
+                    unique_files.push(key);
+                    next
+                });
+                last_file = Some((p, id));
+                id
+            };
+            file_idx.push(f_id);
         }
         for c in self.rules.all_composites() {
             ids.push(&c.id);
-            files.push(scope_key(&c.defined_in));
+            let p = c.defined_in.as_path();
+            let f_id = if let Some((prev, id)) = last_file
+                && prev == p
+            {
+                id
+            } else {
+                let key = scope_key(p);
+                let id = *file_table.entry(key.clone()).or_insert_with(|| {
+                    let next = unique_files.len() as u32;
+                    unique_files.push(key);
+                    next
+                });
+                last_file = Some((p, id));
+                id
+            };
+            file_idx.push(f_id);
         }
 
         // Rules by id, by the directories their ids lie under, and by their
@@ -167,11 +208,12 @@ impl CapabilityMapper {
 
         let scopes = masks;
 
-        let mut by_file: BTreeMap<String, TypeMask> = BTreeMap::new();
-        for (i, file) in files.into_iter().enumerate() {
-            let entry = by_file.entry(file).or_insert(TypeMask::EMPTY);
-            *entry |= scopes[i];
+        let mut file_masks = vec![TypeMask::EMPTY; unique_files.len()];
+        for (i, f_id) in file_idx.into_iter().enumerate() {
+            file_masks[f_id as usize] |= scopes[i];
         }
+        let by_file: BTreeMap<String, TypeMask> =
+            unique_files.into_iter().zip(file_masks).collect();
         tracing::info!(
             rules = total,
             files = by_file.len(),

@@ -62,6 +62,9 @@ pub(super) struct MatchIndexes {
     pub(super) trait_index: TraitIndex,
     ast_kind_plans:
         parking_lot::RwLock<rustc_hash::FxHashMap<RuleFileType, Arc<evaluate_traits::AstKindPlan>>>,
+    pub(super) path_inputs_by_type: parking_lot::RwLock<
+        rustc_hash::FxHashMap<RuleFileType, Arc<[crate::composite_rules::PathInput]>>,
+    >,
     /// Every trait's string and symbol classification (exact, substr, regex,
     /// symbol), for the users that judge the whole rule set (`eval_flags`,
     /// `doomed_skip`). Built without automata: matching goes through
@@ -166,6 +169,7 @@ impl MatchIndexes {
         Self {
             signatures: (0..traits.trait_count()).map(|_| OnceLock::new()).collect(),
             ast_kind_plans: Default::default(),
+            path_inputs_by_type: Default::default(),
             trait_index,
             kinds,
             raw_content_regex_index,
@@ -235,6 +239,93 @@ impl UnlessIndex {
 
     pub(super) fn is_empty(&self) -> bool {
         self.by_id.is_empty()
+    }
+}
+
+/// Static atomic-trait worklist for one `(file_type, dependent_only)` pair,
+/// plus a reverse `trait_idx -> position` map on dependent passes so fixed-point
+/// rescans intersect nominated indices in `O(|nominated|)` while preserving order.
+#[derive(Debug, Default)]
+pub(super) struct TraitWorklist {
+    pub(super) indices: Vec<usize>,
+    pub(super) positions: rustc_hash::FxHashMap<u32, u32>,
+}
+
+impl std::ops::Deref for TraitWorklist {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        &self.indices
+    }
+}
+
+/// Reverse lookup from newly-added finding IDs (exact, directory prefix, or
+/// short leaf name — mirroring `finding_could_affect_ref`) to the dependent
+/// atomic trait indices that reference them.
+#[derive(Debug, Default)]
+pub(super) struct DependentTraitRefIndex {
+    exact: rustc_hash::FxHashMap<String, Vec<u32>>,
+    short: rustc_hash::FxHashMap<String, Vec<u32>>,
+    dir: rustc_hash::FxHashMap<String, Vec<u32>>,
+}
+
+impl DependentTraitRefIndex {
+    fn build(rules: &store::RuleStore) -> Self {
+        let mut index = Self::default();
+        for (idx, t) in rules.loaded_traits() {
+            #[allow(clippy::cast_possible_truncation)]
+            let idx_u32 = idx as u32;
+            for raw_ref in t.trait_ref_ids() {
+                let r = raw_ref.trim_end_matches('/');
+                index.exact.entry(r.to_owned()).or_default().push(idx_u32);
+                if !r.contains("::") {
+                    if !r.contains('/') {
+                        index.short.entry(r.to_owned()).or_default().push(idx_u32);
+                    } else {
+                        index.dir.entry(r.to_owned()).or_default().push(idx_u32);
+                    }
+                }
+            }
+        }
+        for map in [&mut index.exact, &mut index.short, &mut index.dir] {
+            for list in map.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
+        }
+        index
+    }
+
+    pub(super) fn nominated_by(
+        &self,
+        changed: &[crate::types::Istr],
+    ) -> rustc_hash::FxHashSet<u32> {
+        let mut out = rustc_hash::FxHashSet::default();
+        for f_istr in changed {
+            let f = f_istr.as_str();
+            if let Some(hits) = self.exact.get(f) {
+                out.extend(hits.iter().copied());
+            }
+            for pos in memchr::memchr2_iter(b'/', b':', f.as_bytes()) {
+                let prefix = &f[..pos];
+                if !prefix.is_empty()
+                    && prefix.contains('/')
+                    && !prefix.contains("::")
+                    && let Some(hits) = self.dir.get(prefix)
+                {
+                    out.extend(hits.iter().copied());
+                }
+                let suffix = &f[pos + 1..];
+                if !suffix.is_empty()
+                    && !suffix.contains('/')
+                    && !suffix.contains("::")
+                    && let Some(hits) = self.short.get(suffix)
+                {
+                    out.extend(hits.iter().copied());
+                }
+            }
+        }
+        out
     }
 }
 
@@ -311,10 +402,10 @@ pub struct CapabilityMapper {
     /// previously recomputed per member per pass, with `has_trait_dependency`
     /// walking each trait's unless/downgrade lists every time.
     pub(super) trait_worklists:
-        Arc<parking_lot::RwLock<rustc_hash::FxHashMap<(RuleFileType, bool), Arc<Vec<usize>>>>>,
-    /// `trait_ref_ids()` per trait definition (index-aligned), computed once:
-    /// the per-call version allocates a Vec per (trait x member x rescan).
-    pub(super) trait_ref_ids_memo: Arc<OnceLock<Vec<Vec<String>>>>,
+        Arc<parking_lot::RwLock<rustc_hash::FxHashMap<(RuleFileType, bool), Arc<TraitWorklist>>>>,
+    /// Reverse index from finding IDs / prefixes / short names to dependent
+    /// trait indices, built once for fixed-point rescans.
+    pub(super) trait_ref_ids_memo: Arc<OnceLock<DependentTraitRefIndex>>,
     /// Composite-rule work lists per file type: indices of rules whose
     /// platform and file-type gates can pass, split positive/negative
     /// (`has_negative_conditions`). Those three gates are static per
@@ -684,14 +775,19 @@ impl CapabilityMapper {
                 }
                 match &t.r#if {
                     Condition::Raw(RawQuery { regex: Some(_), .. })
-                    | Condition::Raw(RawQuery { word: Some(_), .. }) => {
+                    | Condition::Raw(RawQuery { word: Some(_), .. })
+                    | Condition::Raw(RawQuery {
+                        substr: Some(_), ..
+                    })
+                    | Condition::Raw(RawQuery { exact: Some(_), .. }) => {
                         bits |= flags::CONTENT_RAW;
                     }
                     Condition::Text(TextQuery { regex: Some(_), .. })
                     | Condition::Text(TextQuery { word: Some(_), .. })
                     | Condition::Text(TextQuery {
                         substr: Some(_), ..
-                    }) => {
+                    })
+                    | Condition::Text(TextQuery { exact: Some(_), .. }) => {
                         bits |= flags::CONTENT_TEXT;
                     }
                     _ => {}
@@ -705,6 +801,18 @@ impl CapabilityMapper {
                     || t.per_kb_max.is_some()
                 {
                     bits |= flags::NEEDS_COUNT;
+                }
+                if t.requires_non_ascii() {
+                    bits |= flags::REQUIRES_NON_ASCII;
+                }
+                if matches!(
+                    &t.r#if,
+                    Condition::Text(TextQuery {
+                        encoding: Some(crate::composite_rules::condition::TextEncodingScope::None),
+                        ..
+                    })
+                ) {
+                    bits |= flags::TEXT_ENCODING_NONE;
                 }
                 (idx, bits)
             })
@@ -933,7 +1041,7 @@ impl CapabilityMapper {
         &self,
         file_type: RuleFileType,
         dependent_only: bool,
-    ) -> Arc<Vec<usize>> {
+    ) -> Arc<TraitWorklist> {
         self.rules.note_file_type(file_type);
         let key = (file_type, dependent_only);
         if let Some(hit) = self.trait_worklists.read().get(&key) {
@@ -945,7 +1053,7 @@ impl CapabilityMapper {
             .applicable(&file_type)
             .into_indices_static()
             .collect();
-        let list: Vec<usize> = applicable
+        let indices: Vec<usize> = applicable
             .into_iter()
             .filter(|&idx| {
                 let t = self.rules.trait_def(idx);
@@ -961,21 +1069,27 @@ impl CapabilityMapper {
                     )
             })
             .collect();
-        let arc = Arc::new(list);
+        let positions = if dependent_only {
+            indices
+                .iter()
+                .enumerate()
+                .map(|(pos, &idx)| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    (idx as u32, pos as u32)
+                })
+                .collect()
+        } else {
+            rustc_hash::FxHashMap::default()
+        };
+        let arc = Arc::new(TraitWorklist { indices, positions });
         self.trait_worklists.write().insert(key, Arc::clone(&arc));
         arc
     }
 
-    /// Index-aligned `trait_ref_ids()` for every trait definition, built once.
-    pub(super) fn trait_ref_ids_for(&self, idx: usize) -> &[String] {
-        let memo = self.trait_ref_ids_memo.get_or_init(|| {
-            let mut memo = vec![Vec::new(); self.rules.trait_count()];
-            for (idx, t) in self.rules.loaded_traits() {
-                memo[idx] = t.trait_ref_ids().into_iter().map(str::to_string).collect();
-            }
-            memo
-        });
-        memo.get(idx).map_or(&[], Vec::as_slice)
+    /// Reverse lookup from newly-added findings to dependent trait definitions, built once.
+    pub(super) fn dependent_trait_ref_index(&self) -> &DependentTraitRefIndex {
+        self.trait_ref_ids_memo
+            .get_or_init(|| DependentTraitRefIndex::build(&self.rules))
     }
 
     /// Composite-rule work lists for `file_type`. Folds the gates that are
@@ -1222,9 +1336,9 @@ impl CapabilityMapper {
     /// [`Self::warm_indexes`] for a scan of a few named files: build what
     /// every analysis needs, and leave the rest to its first use.
     ///
-    /// A fan-out warms every file type's raw-content regex set (139 of them,
-    /// ~0.5 s of CPU) so its workers do not race to build the same ones. A
-    /// scan of one file meets one or two types, and builds just those. The
+    /// A fan-out builds one string and symbol index over every trait and each
+    /// trait's content signature, so its workers do not race to build them. A
+    /// scan of one file meets one or two types, and builds just theirs. The
     /// trait-reference index and path inputs serve archive member folds and
     /// cache sharing, and are likewise built by whichever first needs them.
     pub fn warm_indexes_for_few_files(&self) {
@@ -1251,31 +1365,62 @@ impl CapabilityMapper {
     /// Callers about to fan a scan out across the rayon pool warm them here so the
     /// pool does not perform redundant concurrent builds. Correctness no longer
     /// depends on this — see `Self::match_indexes`. Idempotent and cheap once built.
+    ///
+    /// The raw-content regex sets stay lazy, each built by the first analysis
+    /// of its file type. There are 139 of them and a scan meets a handful:
+    /// building them all held 360 MB a folder scan never read, and took
+    /// longer than the few builds its workers raced.
     pub fn warm_indexes(&self) {
-        // The raw-content regex sets are built per file type on first use,
-        // which a one-shot scan wants; a caller about to fan out wants each
-        // built once, now, rather than raced by every worker that meets it.
+        self.warm_fan_out(false);
+    }
+
+    /// [`Self::warm_indexes`], and every file type's raw-content regex set
+    /// beside it: for a caller that will meet them all, as `validate`'s
+    /// fixtures do, where each set left lazy is raced by every worker.
+    pub fn warm_every_file_type(&self) {
+        self.warm_fan_out(true);
+    }
+
+    fn warm_fan_out(&self, every_file_type: bool) {
         let indexes = self.match_indexes();
         rayon::join(
-            || indexes.raw_content_regex_index.warm(),
             || {
-                self.rules.par_loaded_traits().for_each(|(idx, _)| {
-                    self.signature(idx);
-                });
+                rayon::join(
+                    || {
+                        if every_file_type {
+                            indexes.raw_content_regex_index.warm();
+                        }
+                    },
+                    || {
+                        self.rules.par_loaded_traits().for_each(|(idx, _)| {
+                            self.signature(idx);
+                        });
+                    },
+                );
+            },
+            || {
+                rayon::join(
+                    // One string and symbol index over every trait: a fan-out
+                    // meets many file types, and per-type indexes would
+                    // repeat shared patterns. It is built on one thread, so
+                    // it runs beside the regex sets and not after them.
+                    || {
+                        let _ = self.all_text_indexes();
+                    },
+                    // The doomed-skip index and evaluation flags are also
+                    // lazily built on the first analysis; left out of the
+                    // warm-up they land inside the first job while that job
+                    // holds the worker's cleave gate and everything else
+                    // queues.
+                    || self.warm_for_analysis(),
+                );
             },
         );
-        // One string and symbol index over every trait: a fan-out meets many
-        // file types, and per-type indexes would repeat shared patterns.
-        let _ = self.all_text_indexes();
-        // The doomed-skip index and evaluation flags are also lazily built on
-        // the first analysis; left out of the warm-up they land inside the
-        // first job while that job holds the worker's cleave gate and
-        // everything else queues.
-        self.warm_for_analysis();
         // The trait-reference index (end-strip / member-fold `retain`) is
         // also lazy; cold it costs ~70 ms inside the first archive's member
         // fold, which holds the fold lock while every other member waits.
         let _ = self.trait_ref_index();
+        let _ = self.dependent_trait_ref_index();
         // Warm the direct path inputs used to validate cache sharing.
         let _ = self.path_inputs();
     }
@@ -1477,27 +1622,43 @@ pub(super) fn build_string_prefilter(
 /// `kind: member`/`bind`/`identifier` trait could never become a candidate
 /// (its literal would never appear in the haystack) and would be silently
 /// skipped — the prefilter must see the same facts the evaluators do.
-pub(super) fn build_all_symbols(report: &crate::types::AnalysisReport) -> Vec<&str> {
+pub(super) fn build_all_symbols<'a>(report: &'a crate::types::AnalysisReport) -> Vec<&'a str> {
     let filefacts_len = report.filefacts.as_ref().map_or(0, |v| v.symbols.len());
-    let mut all = Vec::with_capacity(
-        report.imports.len() + report.exports.len() + report.functions.len() + filefacts_len,
-    );
-    all.extend(report.imports.iter().map(|i| i.symbol.as_str()));
-    all.extend(report.exports.iter().map(|e| e.symbol.as_str()));
+    let cap = report.imports.len() + report.exports.len() + report.functions.len() + filefacts_len;
+    let mut all = Vec::with_capacity(cap.min(4096));
+    let mut seen =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(cap.min(4096), rustc_hash::FxBuildHasher);
+    let mut push = |sym: &'a str| {
+        if !sym.is_empty() && seen.insert(sym) {
+            all.push(sym);
+        }
+    };
+    for i in &report.imports {
+        push(i.symbol.as_str());
+    }
+    for e in &report.exports {
+        push(e.symbol.as_str());
+    }
     // Binary function names come from the typed `report.functions` (the view
     // only mirrors source-AST kinds); source-AST names come from the view.
-    all.extend(report.functions.iter().map(|f| f.name.as_str()));
+    for f in &report.functions {
+        push(f.name.as_str());
+    }
     if let Some(view) = report.filefacts.as_ref() {
-        all.extend(view.symbols.iter().filter_map(|s| s.name()));
+        for sym in view.symbols.iter().filter_map(|s| s.name()) {
+            push(sym);
+        }
         // Provenance predicates also match canonical targets (for example
         // net/http.Post behind a Go import alias). The candidate index must
         // include them or it can discard a rule before its evaluator runs.
         if let Some(flow) = &view.flow {
-            all.extend(
-                flow.values
-                    .iter()
-                    .filter_map(|value| value.target.as_deref()),
-            );
+            for sym in flow
+                .values
+                .iter()
+                .filter_map(|value| value.target.as_deref())
+            {
+                push(sym);
+            }
         }
     }
     all
@@ -1505,31 +1666,7 @@ pub(super) fn build_all_symbols(report: &crate::types::AnalysisReport) -> Vec<&s
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod flow_prefilter_tests {
-    #[test]
-    fn includes_canonical_targets_without_changing_raw_symbols() {
-        use crate::types::{AnalysisReport, FilefactsView, TargetInfo};
-        let source = b"package p\nimport client \"net/http\"\nfunc run(){client.Post(\"url\",\"text/plain\",nil)}";
-        let parsed = filefacts::OpenOptions::new()
-            .path(std::path::Path::new("a.go"))
-            .open(source);
-        let mut report = AnalysisReport::new(TargetInfo {
-            path: "a.go".into(),
-            file_type: "go".into(),
-            size_bytes: source.len() as u64,
-            sha256: String::new(),
-            architectures: None,
-        });
-        report.filefacts = Some(FilefactsView {
-            flow: parsed.flow().cloned(),
-            symbols: parsed.symbols().into_iter().cloned().collect(),
-            ..Default::default()
-        });
-        let names = super::build_all_symbols(&report);
-        assert!(names.contains(&"net/http.Post"));
-        assert!(names.contains(&"client.Post"));
-    }
-}
+mod flow_prefilter_tests;
 
 /// Map a symbol name to its file-offset (hex string such as `"0x1234"`),
 /// drawn from the report's imports and exports. The symbol-match index works
@@ -1627,22 +1764,7 @@ pub(crate) mod lookup;
 pub(crate) mod store;
 pub(crate) mod tables;
 
-/// Bit names for [`CapabilityMapper::trait_eval_flags`].
-pub(super) mod flags {
-    pub(super) const SIMPLE_EXACT: u16 = 1 << 0;
-    pub(super) const SIMPLE_SUBSTR: u16 = 1 << 1;
-    pub(super) const IDX_EXACT: u16 = 1 << 2;
-    pub(super) const IDX_SUBSTR: u16 = 1 << 3;
-    pub(super) const IDX_REGEX: u16 = 1 << 4;
-    pub(super) const IDX_SYMBOL: u16 = 1 << 5;
-    pub(super) const CONTENT_RAW: u16 = 1 << 6;
-    pub(super) const CONTENT_TEXT: u16 = 1 << 7;
-    pub(super) const RAW_INDEXED: u16 = 1 << 8;
-    pub(super) const NEEDS_COUNT: u16 = 1 << 9;
-    pub(super) const NEEDS_LOCATIONS: u16 = 1 << 10;
-    pub(super) const IDX_LITERAL: u16 = 1 << 11;
-    pub(super) const IDX_HEX: u16 = 1 << 12;
-}
+pub(super) use helpers::flags;
 
 #[cfg(test)]
 mod proximity_offset_tests {

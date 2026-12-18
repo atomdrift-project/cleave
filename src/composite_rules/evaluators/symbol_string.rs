@@ -210,6 +210,19 @@ pub(crate) fn match_count_needed() -> bool {
     NEEDS_MATCH_COUNT.with(std::cell::Cell::get) || NEEDS_MATCH_LOCATIONS.with(std::cell::Cell::get)
 }
 
+/// Whether the current trait itself requires an exact count (ignoring proximity
+/// location flags, for evaluators like `eval_hex` that never store more than
+/// `MAX_EVIDENCE_PER_TRAIT` locations).
+pub(crate) fn trait_needs_exact_count() -> bool {
+    NEEDS_MATCH_COUNT.with(std::cell::Cell::get)
+}
+
+/// The current trait's own count/density floor bound (ignoring proximity
+/// location flags).
+pub(crate) fn trait_count_bound() -> usize {
+    MATCH_COUNT_BOUND.with(std::cell::Cell::get)
+}
+
 /// RAII guard that sets the per-thread `NEEDS_MATCH_COUNT` flag for the duration
 /// of a trait's evaluation and restores the previous value on drop — so a nested
 /// trait reference (`Condition::Trait`) can't clobber the outer trait's setting.
@@ -1012,38 +1025,56 @@ pub(crate) fn eval_text<'a, 'b>(
 ) -> ConditionResult {
     let _mp = crate::mem_profile::phase(crate::mem_profile::Phase::EvalText);
     if ctx.file_type.uses_raw_text_search_in(ctx.report) {
-        let masked_source = if params.exclude_comments {
-            ctx.comment_free_source()
-        } else if params.exclude_html_comments {
-            ctx.html_comment_free_source()
+        let skip_raw = ctx
+            .current_trait_idx
+            .and_then(|idx| ctx.raw_skip?.get(&idx))
+            .is_some_and(|&indexed| {
+                params
+                    .regex
+                    .map(String::as_str)
+                    .or(params.word.map(String::as_str))
+                    .or(params.substr.map(String::as_str))
+                    == Some(indexed)
+            });
+        let raw = if skip_raw {
+            ConditionResult {
+                precision: string_match_precision(params),
+                ..ConditionResult::no_match()
+            }
         } else {
-            None
+            let masked_source = if params.exclude_comments {
+                ctx.comment_free_source()
+            } else if params.exclude_html_comments {
+                ctx.html_comment_free_source()
+            } else {
+                None
+            };
+            let comment_free_context = masked_source.map(|source| ctx.with_masked_source(source));
+            let raw_context = comment_free_context.as_ref().unwrap_or(ctx);
+            let location = ContentLocationParams {
+                section: params.section.cloned(),
+                offset: params.offset,
+                offset_range: params.offset_range,
+                section_offset: params.section_offset,
+                section_offset_range: params.section_offset_range,
+                arch_clamp: params.arch_clamp,
+            };
+            eval_raw(
+                TextPattern {
+                    exact: params.exact,
+                    substr: params.substr,
+                    regex: params.regex,
+                    word: params.word,
+                    case_insensitive: params.case_insensitive,
+                },
+                (params.length_min, params.length_max),
+                params.is_check,
+                trait_not,
+                &location,
+                raw_context,
+                trait_id,
+            )
         };
-        let comment_free_context = masked_source.map(|source| ctx.with_masked_source(source));
-        let raw_context = comment_free_context.as_ref().unwrap_or(ctx);
-        let location = ContentLocationParams {
-            section: params.section.cloned(),
-            offset: params.offset,
-            offset_range: params.offset_range,
-            section_offset: params.section_offset,
-            section_offset_range: params.section_offset_range,
-            arch_clamp: params.arch_clamp,
-        };
-        let raw = eval_raw(
-            TextPattern {
-                exact: params.exact,
-                substr: params.substr,
-                regex: params.regex,
-                word: params.word,
-                case_insensitive: params.case_insensitive,
-            },
-            (params.length_min, params.length_max),
-            params.is_check,
-            trait_not,
-            &location,
-            raw_context,
-            trait_id,
-        );
         // Second pass over decoded string layers (base64/xor/…). The raw pass
         // above already covers plain text and plain string literals, so this
         // scans only strings carrying an `encoding_chain` — content the raw bytes
@@ -1081,6 +1112,7 @@ pub(crate) fn eval_text<'a, 'b>(
                 .map(String::as_str)
                 .or(params.word.map(String::as_str))
                 .or(params.substr.map(String::as_str))
+                .or(params.exact.map(String::as_str))
                 == Some(indexed)
         {
             super::raw_window_stats::bump(&super::raw_window_stats::DECODED_SKIPPED);
@@ -1216,14 +1248,15 @@ pub(crate) fn eval_text<'a, 'b>(
         _ => None,
     };
 
-    if candidate_strings.map_or(ctx.report.strings.len(), <[u32]>::len) == 0 {
+    let batch_len = candidate_strings.map_or(ctx.report.strings.len(), <[u32]>::len);
+    if batch_len == 0 {
         return ConditionResult {
             precision: string_match_precision(params),
             ..ConditionResult::no_match()
         };
     }
     let matcher = StringMatcher::resolve(params);
-    matcher.with_batch(ctx.report.strings.len(), |matcher| {
+    matcher.with_batch(batch_len, |matcher| {
         let mut visit = |string_info: &crate::types::StringInfo| -> bool {
             if skip_decoded && !string_info.encoding_chain.is_empty() {
                 return true;

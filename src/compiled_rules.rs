@@ -623,7 +623,7 @@ impl CompiledRules {
             trait_lines,
             &failed,
             |t: &mut TraitDefinition, defined_in| {
-                t.defined_in = root.join(defined_in);
+                t.defined_in = joined(root, &defined_in);
                 // Runtime YARA bindings are not serialized; restore them as a
                 // YAML load would.
                 if matches!(t.r#if, Condition::Yara { .. }) {
@@ -635,7 +635,7 @@ impl CompiledRules {
             composite_lines,
             &failed,
             |c: &mut CompositeTrait, defined_in| {
-                c.defined_in = root.join(defined_in);
+                c.defined_in = joined(root, &defined_in);
                 c.compile_yara();
             },
         );
@@ -706,6 +706,16 @@ fn line_seq(line: &[u8]) -> Option<usize> {
     let digits = line.strip_prefix(b"[")?;
     let end = digits.iter().position(|b| !b.is_ascii_digit())?;
     std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
+/// `root.join(relative)` in an allocation of exactly its length. `join`
+/// copies `root` and then grows the copy, which leaves spare capacity on
+/// each of some 200k rules.
+fn joined(root: &Path, relative: &Path) -> PathBuf {
+    let mut path = PathBuf::with_capacity(root.as_os_str().len() + 1 + relative.as_os_str().len());
+    path.push(root);
+    path.push(relative);
+    path
 }
 
 /// Parse `lines`, already in load order, into rules in that order, each

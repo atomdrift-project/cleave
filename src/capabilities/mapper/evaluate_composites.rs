@@ -1594,24 +1594,15 @@ impl super::CapabilityMapper {
             (None, pending)
         } else {
             let raw_text = rule_file_type.uses_raw_text_search_in(container_report);
-            let absent = self
-                .text_indexes(rule_file_type)
-                .string_match_index
-                .absent_container_atoms(
-                    raw_text.then_some(container_bytes),
-                    &container_report.strings,
-                );
-            // Where each indexed regex's atoms sit in the container's bytes, as the
-            // atomic pass over a file has them: a raw regex then searches windows
-            // around its own atoms instead of the whole container, once per trait.
+            let text = self.text_indexes(rule_file_type);
+            let absent = text.string_match_index.absent_container_atoms(
+                raw_text.then_some(container_bytes),
+                &container_report.strings,
+            );
             let raw_hits =
-                (raw_text && indexes.raw_content_regex_index.has_patterns()).then(|| {
-                    indexes.raw_content_regex_index.find_matches_detailed(
-                        container_bytes,
-                        &rule_file_type,
-                        true,
-                    )
-                });
+                self.precompute_raw_regex_matches(container_bytes, &rule_file_type, raw_text);
+            let hex_hits = (!text.hex_match_index.is_empty())
+                .then(|| text.hex_match_index.find_matches(container_bytes));
             let no_decoded_strings = container_report
                 .strings
                 .iter()
@@ -1626,9 +1617,19 @@ impl super::CapabilityMapper {
                     {
                         return false;
                     }
+                    if let Some(hex) = &hex_hits
+                        && text.hex_match_index.is_indexed_trait(idx)
+                        && !hex.contains(&idx)
+                    {
+                        return false;
+                    }
                     if let Some(hits) = &raw_hits
-                        && no_decoded_strings
                         && indexes.raw_content_regex_index.is_indexed_trait(idx)
+                        && ((raw_text && no_decoded_strings)
+                            || matches!(
+                                self.rules.trait_def(idx).r#if,
+                                crate::composite_rules::Condition::Raw(_)
+                            ))
                         && !hits.traits.contains(&idx)
                     {
                         return false;

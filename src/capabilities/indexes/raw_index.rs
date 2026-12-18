@@ -46,6 +46,10 @@ pub(crate) struct RawGateHits {
     /// when nothing decoded; `eval_text` skips its decoded-layer pass for an
     /// indexed trait absent from this set.
     pub decoded_candidates: Option<FxHashSet<usize>>,
+    /// Subset of `decoded_candidates` whose mandatory raw-byte atoms were
+    /// absent from `binary_data` before the decoded union: `eval_text` can
+    /// skip `eval_raw` for their `if:` pattern and scan only decoded strings.
+    pub decoded_only_traits: Option<FxHashSet<usize>>,
 }
 
 /// First-N atom starts per trait during a gate scan. Hitting the cap drops
@@ -56,7 +60,7 @@ pub(crate) struct RawGateHits {
 /// "http") overflows precisely in the large members where the full scan is
 /// most expensive. Windows are merged after sorting, so a dense atom degrades toward one big
 /// window — i.e. toward today's full scan — never past it.
-pub(super) const MAX_ATOM_OFFSETS: usize = 512;
+pub(super) const MAX_ATOM_OFFSETS: usize = 2048;
 
 pub(super) struct OffsetRecorder {
     pub(super) map: FxHashMap<usize, Vec<u32>>,
@@ -486,13 +490,8 @@ impl FileTypeRegexSet {
             ));
         }
 
-        self.assemble_matches(
-            words,
-            substr,
-            &literal_candidates,
-            &self.no_literal_pass(content),
-            content,
-        )
+        let no_lit = self.no_literal_pass(content);
+        self.assemble_matches(words, substr, &literal_candidates, &no_lit, content)
     }
 
     pub(super) fn ac_record_offsets(
@@ -994,10 +993,26 @@ impl RawContentRegexIndex {
                         }
                     }
                 }
+                Condition::Raw(RawQuery {
+                    substr: Some(literal),
+                    word: None,
+                    regex: None,
+                    exact: None,
+                    case_insensitive,
+                    ..
+                })
+                | Condition::Raw(RawQuery {
+                    exact: Some(literal),
+                    word: None,
+                    regex: None,
+                    substr: None,
+                    case_insensitive,
+                    ..
+                })
                 // For these literals the candidate test is just a substring
                 // search. Masking comments can synthesize whitespace, so those
                 // queries still evaluate their masked source directly.
-                Condition::Text(TextQuery {
+                | Condition::Text(TextQuery {
                     substr: Some(literal),
                     word: None,
                     regex: None,
@@ -1006,7 +1021,20 @@ impl RawContentRegexIndex {
                     exclude_comments: false,
                     case_insensitive,
                     ..
-                }) if literal.is_ascii() && literal.len() >= 3 => {
+                })
+                | Condition::Text(TextQuery {
+                    exact: Some(literal),
+                    word: None,
+                    regex: None,
+                    substr: None,
+                    exclude_html_comments: false,
+                    exclude_comments: false,
+                    case_insensitive,
+                    ..
+                }) if literal.len() >= 3
+                    && (literal.is_ascii()
+                        || (!*case_insensitive && !literal.contains('\u{fffd}'))) =>
+                {
                     let pattern = WordPattern {
                         word: literal.clone(),
                         case_insensitive: *case_insensitive,
@@ -1028,14 +1056,17 @@ impl RawContentRegexIndex {
                     case_insensitive,
                     ..
                 }) => {
-                    // Gate on a mandatory *any-of* atom set (alternation-aware,
-                    // `(?i)`-aware — see `mandatory_atom_set`), not just a
-                    // prefix — otherwise ~half of `type: text` patterns are
-                    // ungated and re-scan every source file. Multiple entries
-                    // sharing a trait_idx give any-of semantics for free: a hit
-                    // on any atom marks the trait a candidate. Non-UTF-8 or
-                    // inextractable sets stay ungated (eval_raw scans directly).
-                    let atoms = super::super::derivation_memo::shared_atom_set(regex_str);
+                    let flagged;
+                    let lookup = if *case_insensitive {
+                        flagged = format!("(?i){regex_str}");
+                        flagged.as_str()
+                    } else {
+                        regex_str.as_str()
+                    };
+                    let atoms =
+                        super::super::derivation_memo::shared_atom_set(lookup).or_else(|| {
+                            super::super::derivation_memo::shared_extended_atom_set(lookup)
+                        });
                     if let Some(atoms) = atoms {
                         for (literal, atom_ci) in atoms.iter() {
                             let make = || WordPattern {
@@ -1129,8 +1160,8 @@ impl RawContentRegexIndex {
         })
     }
 
-    /// Build every file type's set now, in parallel. For callers about to fan
-    /// a scan out across the pool (see `CapabilityMapper::warm_indexes`): left
+    /// Build every file type's set now, in parallel. For callers that will
+    /// meet every type (see `CapabilityMapper::warm_every_file_type`): left
     /// lazy, every worker that meets a type before its set is kept builds its
     /// own copy, and after a trait edit `validate`'s fixtures did exactly that.
     pub(crate) fn warm(&self) {
@@ -1169,27 +1200,27 @@ impl RawContentRegexIndex {
         let mut ci_literals = Vec::new();
         let mut patterns_without_literals: Vec<usize> = Vec::new();
         for (pattern_idx, pattern) in pattern_strs.iter().enumerate() {
-            match super::super::derivation_memo::prefix_literal(pattern) {
-                Some(literal) if pattern.starts_with("(?i)") => {
-                    ci_literals.push((literal.to_lowercase(), pattern_idx));
-                }
-                Some(literal) => cs_literals.push((literal, pattern_idx)),
-                None => {
-                    if let Some(atoms) = super::super::derivation_memo::shared_atom_set(pattern)
-                        && !atoms.is_empty()
-                        && atoms.iter().all(|(a, _)| !a.is_empty())
-                    {
-                        let pattern_ci = pattern.starts_with("(?i)");
-                        for (literal, atom_ci) in atoms.iter() {
-                            if pattern_ci || *atom_ci {
-                                ci_literals.push((literal.to_ascii_lowercase(), pattern_idx));
-                            } else {
-                                cs_literals.push((literal.clone(), pattern_idx));
-                            }
-                        }
+            let atoms = super::super::derivation_memo::shared_atom_set(pattern)
+                .or_else(|| super::super::derivation_memo::shared_extended_atom_set(pattern));
+            if let Some(atoms) = atoms
+                && !atoms.is_empty()
+                && atoms.iter().all(|(a, _)| !a.is_empty())
+            {
+                let pattern_ci = pattern.starts_with("(?i)");
+                for (literal, atom_ci) in atoms.iter() {
+                    if pattern_ci || *atom_ci {
+                        ci_literals.push((literal.to_ascii_lowercase(), pattern_idx));
                     } else {
-                        patterns_without_literals.push(pattern_idx);
+                        cs_literals.push((literal.clone(), pattern_idx));
                     }
+                }
+            } else {
+                match super::super::derivation_memo::prefix_literal(pattern) {
+                    Some(literal) if pattern.starts_with("(?i)") => {
+                        ci_literals.push((literal.to_lowercase(), pattern_idx));
+                    }
+                    Some(literal) => cs_literals.push((literal, pattern_idx)),
+                    None => patterns_without_literals.push(pattern_idx),
                 }
             }
         }
@@ -1395,6 +1426,7 @@ impl RawContentRegexIndex {
                 traits,
                 atom_offsets: FxHashMap::default(),
                 decoded_candidates: None,
+                decoded_only_traits: None,
             };
         }
         let sets: Vec<&FileTypeRegexSet> = self
@@ -1417,6 +1449,7 @@ impl RawContentRegexIndex {
             traits,
             atom_offsets: rec.finish(),
             decoded_candidates: None,
+            decoded_only_traits: None,
         }
     }
 

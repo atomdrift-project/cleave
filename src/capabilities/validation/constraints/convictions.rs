@@ -40,6 +40,76 @@ pub(super) fn leg_fact_key(cond: &Condition) -> Option<(&'static str, &str)> {
     }
 }
 
+#[derive(Clone)]
+enum SimpleLeg<'a> {
+    Exact { text: &'a str, ci: bool },
+    Substr { text: &'a str, ci: bool },
+    Other,
+}
+
+fn simple_leg(cond: &Condition) -> SimpleLeg<'_> {
+    let (exact, substr, regex, ci) = match cond {
+        Condition::Kv(q) => (
+            q.exact.as_deref(),
+            q.substr.as_deref(),
+            q.regex.as_deref(),
+            q.case_insensitive,
+        ),
+        Condition::Path(q) => (
+            q.exact.as_deref(),
+            q.substr.as_deref(),
+            q.regex.as_deref(),
+            q.case_insensitive,
+        ),
+        _ => return SimpleLeg::Other,
+    };
+    match (exact, substr, regex) {
+        (Some(text), None, None) if text.is_ascii() => SimpleLeg::Exact { text, ci },
+        (None, Some(text), None) if text.is_ascii() => SimpleLeg::Substr { text, ci },
+        _ => SimpleLeg::Other,
+    }
+}
+
+fn fast_same_evidence(a: &SimpleLeg<'_>, b: &SimpleLeg<'_>) -> Option<bool> {
+    let contains = |hay: &str, needle: &str, ci: bool| {
+        if ci {
+            hay.to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        } else {
+            hay.contains(needle)
+        }
+    };
+    match (a, b) {
+        (SimpleLeg::Exact { text: a, ci: ca }, SimpleLeg::Exact { text: b, ci: cb }) => {
+            Some(if *ca || *cb {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            })
+        }
+        (SimpleLeg::Substr { text: a, ci: ca }, SimpleLeg::Substr { text: b, ci: cb })
+            if ca == cb =>
+        {
+            Some(contains(a, b, *ca) || contains(b, a, *ca))
+        }
+        (
+            SimpleLeg::Exact {
+                text: exact,
+                ci: ce,
+            },
+            SimpleLeg::Substr { text: sub, ci: cs },
+        )
+        | (
+            SimpleLeg::Substr { text: sub, ci: cs },
+            SimpleLeg::Exact {
+                text: exact,
+                ci: ce,
+            },
+        ) if ce == cs => Some(contains(exact, sub, *ce)),
+        _ => None,
+    }
+}
+
 /// The set of values a leg accepts, written as one regex.
 ///
 /// `exact` is pinned to the whole value, `substr` floats, and `regex` is taken
@@ -272,7 +342,7 @@ pub(crate) fn find_one_fact_convictions(
     let mut cache: HashMap<String, Vec<&str>> = HashMap::new();
     // Pairs that pass the cheap tests, in report order, each carrying the two
     // value patterns still to be compared.
-    let mut pairs: Vec<((String, String, String, String), usize, usize)> = Vec::new();
+    let mut pairs: Vec<((String, String, String, String), usize, usize, Option<bool>)> = Vec::new();
     let mut pattern_slot: HashMap<String, usize> = HashMap::new();
     let mut patterns: Vec<String> = Vec::new();
     for rule in composite_rules {
@@ -330,6 +400,7 @@ pub(crate) fn find_one_fact_convictions(
                 else {
                     continue;
                 };
+                let fast = fast_same_evidence(&simple_leg(&a.r#if), &simple_leg(&b.r#if));
                 let mut slot = |pattern: String| {
                     *pattern_slot.entry(pattern).or_insert_with_key(|pattern| {
                         patterns.push(pattern.clone());
@@ -351,6 +422,7 @@ pub(crate) fn find_one_fact_convictions(
                     ),
                     slot_a,
                     slot_b,
+                    fast,
                 ));
             }
         }
@@ -370,14 +442,16 @@ pub(crate) fn find_one_fact_convictions(
     };
     let known: Vec<Option<bool>> = pairs
         .iter()
-        .map(|&(_, slot_a, slot_b)| {
-            facts
-                .as_ref()
-                .and_then(|facts| facts.get::<bool>(&verdict_key(slot_a, slot_b)))
+        .map(|&(_, slot_a, slot_b, fast)| {
+            fast.or_else(|| {
+                facts
+                    .as_ref()
+                    .and_then(|facts| facts.get::<bool>(&verdict_key(slot_a, slot_b)))
+            })
         })
         .collect();
     let mut needed = vec![false; patterns.len()];
-    for (&(_, slot_a, slot_b), known) in pairs.iter().zip(&known) {
+    for (&(_, slot_a, slot_b, _), known) in pairs.iter().zip(&known) {
         if known.is_none() {
             needed[slot_a] = true;
             needed[slot_b] = true;
@@ -391,7 +465,7 @@ pub(crate) fn find_one_fact_convictions(
     pairs
         .into_par_iter()
         .zip(known)
-        .filter_map(|((finding, slot_a, slot_b), known)| {
+        .filter_map(|((finding, slot_a, slot_b, _), known)| {
             let same_evidence = known.unwrap_or_else(|| {
                 // The same evidence, either because the two matchers can match
                 // one span or because one leg's values are all already

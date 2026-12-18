@@ -1019,9 +1019,11 @@ pub fn analyze_embedded_string(
         engine,
         current_depth,
         host_file_type,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_embedded_haystack(
     parent_path: &str,
     value: &str,
@@ -1031,6 +1033,7 @@ fn analyze_embedded_haystack(
     engine: &crate::Engine,
     current_depth: usize,
     host_file_type: Option<&FileType>,
+    existing_leaves: Option<&FxHashMap<String, (usize, usize)>>,
 ) -> Result<FileAnalysis> {
     if current_depth >= MAX_DECODE_DEPTH {
         // Encoded code this deep is not analyzed, but it is reported as an
@@ -1101,6 +1104,12 @@ fn analyze_embedded_haystack(
         file_type.label().to_owned()
     };
     let virtual_path = leaf_path(parent_path, &kind, offset);
+    if existing_leaves
+        .and_then(|map| map.get(&virtual_path))
+        .is_some_and(|&(_, kept_len)| value.len() >= kept_len)
+    {
+        anyhow::bail!("Shorter unescaped literal already analyzed at leaf path");
+    }
 
     // Create analyzer for detected language; disable embedded detection to prevent recursion.
     let analyzer = UnifiedSourceAnalyzer::for_file_type(&file_type)
@@ -1386,7 +1395,9 @@ pub(crate) fn process_all_strings_with_host(
     if let Some(host) = host_plain {
         sorted.push(EmbedCand::HostPlain(host));
     }
-    sorted.sort_by_key(|cand| std::cmp::Reverse(cand.score()));
+    // Tie-break equal scores by ascending byte length so the shorter unescaped
+    // value at a literal offset is analyzed before its longer escaped spelling.
+    sorted.sort_by_key(|cand| (std::cmp::Reverse(cand.score()), cand.value().len()));
 
     let mut detection_attempts = 0;
     let max_detection_attempts = sorted.len().min(256);
@@ -1584,6 +1595,7 @@ pub(crate) fn process_all_strings_with_host(
             engine,
             current_depth,
             host_file_type,
+            Some(&leaf_at_path),
         ) {
             Ok(leaf) => {
                 // A path names one file, but one string literal arrives twice

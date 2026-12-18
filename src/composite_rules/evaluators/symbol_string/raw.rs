@@ -117,11 +117,6 @@ pub(super) fn source_raw_windows(
     search_end: usize,
 ) -> Option<Vec<(usize, usize)>> {
     use super::super::raw_window_stats as ws;
-    if !ctx.file_type.uses_raw_text_search_in(ctx.report) {
-        ws::bump(&ws::NOT_SOURCE_TYPE);
-        ws::LAST_REASON.with(|r| r.set(3));
-        return None;
-    }
     let Some(idx) = ctx.current_trait_idx else {
         ws::bump(&ws::NO_TRAIT_IDX);
         ws::LAST_REASON.with(|r| r.set(3));
@@ -198,6 +193,7 @@ pub(crate) fn eval_raw<'a>(
         not,
         needs_count: match_count_needed(),
         needs_locations: super::match_locations_needed(),
+        count_bound: super::match_count_bound(),
     };
 
     let mut evidence = Vec::new();
@@ -422,6 +418,9 @@ struct RawScan<'s, 'c> {
     /// them a word whose first occurrence lies outside the proximity window
     /// fails a rule its later occurrences satisfy.
     needs_locations: bool,
+    /// Floor-only match ceiling from [`super::match_count_bound`]; `usize::MAX`
+    /// whenever exact counts or all locations are required.
+    count_bound: usize,
 }
 
 /// Most offsets one literal-match evidence row carries for proximity.
@@ -476,15 +475,22 @@ impl RawScan<'_, '_> {
     /// (see `raw_word_match_offsets`); `\bword\b` matches can't overlap, so
     /// the offset set equals the regex's.
     fn word(&self, w: &str, case_insensitive: bool, evidence: &mut Vec<Evidence>) -> usize {
+        let max_offsets = if !self.needs_count {
+            if self.filtered() {
+                MAX_MATCHES_TO_PROCESS
+            } else {
+                1
+            }
+        } else if !self.filtered() && !self.needs_locations {
+            self.count_bound.min(MAX_MATCHES_TO_PROCESS)
+        } else {
+            MAX_MATCHES_TO_PROCESS
+        };
         let offsets = crate::composite_rules::condition::raw_word_match_offsets(
             self.data,
             w,
             case_insensitive,
-            if self.needs_count || self.filtered() {
-                MAX_MATCHES_TO_PROCESS
-            } else {
-                1
-            },
+            max_offsets,
         );
         let mut match_count = 0;
         let mut value = None;
@@ -499,7 +505,7 @@ impl RawScan<'_, '_> {
             }
             self.keep_offset(&mut kept, (self.start + start) as u64);
             match_count += 1;
-            if !self.needs_count {
+            if !self.needs_count || match_count >= self.count_bound {
                 break;
             }
         }
@@ -578,8 +584,9 @@ impl RawScan<'_, '_> {
                 match_count += 1;
                 // No density constraint and nobody needs later locations:
                 // stop at the first passing match instead of scanning the
-                // whole file.
-                self.needs_count
+                // whole file. Floor-only count constraints stop once the floor
+                // and evidence cap are both satisfied.
+                self.needs_count && match_count < self.count_bound.max(MAX_EVIDENCE_PER_TRAIT)
             };
             // Reuse atom offsets the raw-content gate already paid for. No
             // second memmem. Missing offsets / unbounded / PE → full scan.
@@ -633,7 +640,7 @@ impl RawScan<'_, '_> {
                     }
                     record_raw_match(evidence, text, self.start + start, text.len());
                     match_count += 1;
-                    self.needs_count
+                    self.needs_count && match_count < self.count_bound.max(MAX_EVIDENCE_PER_TRAIT)
                 });
             }
         }
@@ -702,7 +709,7 @@ impl RawScan<'_, '_> {
                     if value.is_none() {
                         value = Some(line_value);
                     }
-                    if !self.needs_count {
+                    if !self.needs_count || match_count >= self.count_bound {
                         break;
                     }
                 }
@@ -748,7 +755,7 @@ impl RawScan<'_, '_> {
                 for_each_ascii_ci_substr(data, substr_str, false, |abs_pos, _len| {
                     self.keep_offset(&mut kept, (self.start + abs_pos) as u64);
                     match_count += 1;
-                    self.needs_count
+                    self.needs_count && match_count < self.count_bound
                 });
             } else {
                 // Shared searcher per needle: building a memmem `Searcher`
@@ -763,7 +770,7 @@ impl RawScan<'_, '_> {
                 } else {
                     kept.extend(iter.clone().next().map(|o| (self.start + o) as u64));
                     match_count = if self.needs_count {
-                        iter.count()
+                        iter.take(self.count_bound).count()
                     } else {
                         kept.len()
                     };
@@ -781,7 +788,7 @@ impl RawScan<'_, '_> {
                     self.keep_offset(&mut kept, (self.start + abs_pos) as u64);
                     match_count += 1;
                 }
-                self.needs_count || match_count == 0
+                (self.needs_count && match_count < self.count_bound) || match_count == 0
             });
         } else {
             let finder = crate::composite_rules::condition::cached_finder(substr_str);
@@ -792,7 +799,7 @@ impl RawScan<'_, '_> {
                     self.keep_offset(&mut kept, (self.start + abs_pos) as u64);
                     match_count += 1;
                 }
-                if !self.needs_count && match_count > 0 {
+                if (!self.needs_count && match_count > 0) || match_count >= self.count_bound {
                     break;
                 }
                 pos = abs_pos + 1;
@@ -855,7 +862,10 @@ impl RawScan<'_, '_> {
                 (self.start + o) as u64
             }));
             let match_count = if self.needs_count {
-                search_content.matches(search_pattern.as_ref()).count()
+                search_content
+                    .matches(search_pattern.as_ref())
+                    .take(self.count_bound)
+                    .count()
             } else {
                 kept.len()
             };
@@ -876,7 +886,7 @@ impl RawScan<'_, '_> {
                 self.keep_offset(&mut kept, (self.start + match_start) as u64);
                 match_count += 1;
             }
-            if !self.needs_count && match_count > 0 {
+            if (!self.needs_count && match_count > 0) || match_count >= self.count_bound {
                 break;
             }
             start = search_content[abs_pos..]

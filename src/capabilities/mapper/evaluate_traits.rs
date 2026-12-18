@@ -27,9 +27,57 @@ pub(crate) struct AstKindPlan {
 /// Per-file 1/2/3-gram bitsets cached across independent and dependent trait
 /// evaluation passes so a file is not rescanned for every pass.
 pub(crate) struct FileSignatures {
+    pub(super) raw: Option<super::content_signature::Signature>,
     pub(super) source: Option<super::content_signature::Signature>,
+    pub(super) encoded: Option<super::content_signature::Signature>,
     pub(super) path: Option<super::content_signature::Signature>,
     pub(super) literals: Option<super::content_signature::Signature>,
+}
+
+/// Compact L1d-resident bitsets mirroring the Aho-Corasick match sets on
+/// [`TraitEvalCache`], shared across independent and dependent passes so the
+/// ~11k-trait pre-gate avoids repeated pointer-chasing `FxHashSet` probes.
+pub(crate) struct CachedEvalBits {
+    string_matched: crate::capabilities::indexes::TraitBitSet,
+    regex_candidates: crate::capabilities::indexes::TraitBitSet,
+    symbol_matched: crate::capabilities::indexes::TraitBitSet,
+    literal_candidates: Option<crate::capabilities::indexes::TraitBitSet>,
+    hex_matched: Option<crate::capabilities::indexes::TraitBitSet>,
+    raw_regex_matches: Option<crate::capabilities::indexes::TraitBitSet>,
+}
+
+impl CachedEvalBits {
+    fn from_set(
+        num_traits: usize,
+        set: &FxHashSet<usize>,
+    ) -> crate::capabilities::indexes::TraitBitSet {
+        let mut bs = crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        for &idx in set {
+            bs.insert(idx);
+        }
+        bs
+    }
+
+    fn build(num_traits: usize, cache: &TraitEvalCache<'_>) -> Self {
+        Self {
+            string_matched: Self::from_set(num_traits, cache.string_matched_traits),
+            regex_candidates: Self::from_set(num_traits, cache.regex_candidates),
+            symbol_matched: Self::from_set(num_traits, cache.symbol_matched_traits),
+            literal_candidates: cache.literal_candidates.map(|map| {
+                let mut bs = crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+                for &idx in map.keys() {
+                    bs.insert(idx);
+                }
+                bs
+            }),
+            hex_matched: cache
+                .hex_matched_traits
+                .map(|set| Self::from_set(num_traits, set)),
+            raw_regex_matches: cache
+                .raw_regex_matches
+                .map(|set| Self::from_set(num_traits, set)),
+        }
+    }
 }
 
 /// Pre-computed caches passed to trait evaluation to avoid redundant work.
@@ -39,6 +87,9 @@ pub(crate) struct TraitEvalCache<'a> {
     /// Indexed traits whose atoms occur in the member's decoded string
     /// layers; see `RawGateHits::decoded_candidates`.
     pub decoded_candidates: Option<&'a FxHashSet<usize>>,
+    /// Indexed traits whose raw-byte atoms were absent from `binary_data`
+    /// and matched only in `decoded_candidates`; see `RawGateHits::decoded_only_traits`.
+    pub decoded_only_traits: Option<&'a FxHashSet<usize>>,
     pub section_map: &'a SectionMap,
     pub string_matched_traits: &'a FxHashSet<usize>,
     pub symbol_matched_traits: &'a FxHashSet<usize>,
@@ -54,6 +105,8 @@ pub(crate) struct TraitEvalCache<'a> {
     pub hex_matched_traits: Option<&'a FxHashSet<usize>>,
     /// Lazily-built per-file gram signatures shared across Pass 1 and Pass 2+.
     pub file_signatures: &'a OnceLock<FileSignatures>,
+    /// Lazily-built dense bitsets mirroring the match sets above across passes.
+    pub eval_bits: &'a OnceLock<CachedEvalBits>,
     pub arch_ranges: Option<&'a [(Arch, std::ops::Range<usize>)]>,
     pub ast_node_text: Option<&'a crate::composite_rules::evaluators::NodeTextIndex<'a>>,
     pub ast_kind_cache: Option<&'a AstKindCache>,
@@ -190,29 +243,6 @@ pub(crate) fn log_raw_gate_stats() {
         skipped = RAW_GATE_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
         "raw-content gate stats"
     );
-}
-
-/// Whether newly-added finding id `f` could satisfy the `trait:` reference `r`
-/// — mirrors `eval_trait`'s exact/suffix/prefix semantics (the
-/// Exception-criticality narrowing is deliberately ignored: erring toward
-/// re-evaluation is always safe).
-fn finding_could_affect_ref(r: &str, f: &str) -> bool {
-    let r = r.trim_end_matches('/');
-    if f == r {
-        return true;
-    }
-    // Specific references (`dir::id`) match exactly only.
-    if r.contains("::") {
-        return false;
-    }
-    if !r.contains('/') {
-        // Short name: same-directory suffix reference.
-        return f.len() > r.len()
-            && f.ends_with(r)
-            && matches!(f.as_bytes()[f.len() - r.len() - 1], b':' | b'/');
-    }
-    // Directory path: any trait under it.
-    f.len() > r.len() && f.starts_with(r) && matches!(f.as_bytes()[r.len()], b':' | b'/')
 }
 
 /// Record one AST node into the kind cache if a `kind:`/`node:` trait needs it.
@@ -452,7 +482,6 @@ impl super::CapabilityMapper {
         dependent_only: bool,
         use_string_prefilters: bool,
         is_raw_text: bool,
-        raw_regex_prefilter_enabled: bool,
         base_cached_evidence: Option<&'a rustc_hash::FxHashMap<usize, Vec<Evidence>>>,
     ) -> Option<Finding> {
         // Check cancellation before each trait — this is the innermost
@@ -480,131 +509,35 @@ impl super::CapabilityMapper {
         // When the raw file was scanned as one haystack, skip-if-absent is
         // sound. The evidence fast path below is PE-only — it would replace
         // `eval_raw` evidence with extracted-string hits.
-        if use_string_prefilters {
-            // `encoding: none` is invisible to the string prefilter, whose
-            // evidence does not record which layer each hit came from. A
-            // condition that has opted out of the decoded layers must be
-            // evaluated properly, or `analyze` synthesizes a finding here that
-            // `test-rules` and `test match` -- neither of which has this fast
-            // path -- correctly report as unmatched.
-            if !dependent_only
-                && !is_raw_text
-                && (tf & (super::flags::SIMPLE_EXACT | super::flags::SIMPLE_SUBSTR)) != 0
-                && !matches!(
-                    &trait_def.r#if,
-                    crate::composite_rules::Condition::Text(crate::composite_rules::TextQuery {
-                        encoding: Some(crate::composite_rules::condition::TextEncodingScope::None),
-                        ..
-                    })
-                )
+        if use_string_prefilters
+            && !dependent_only
+            && !is_raw_text
+            && (tf & (super::flags::SIMPLE_EXACT | super::flags::SIMPLE_SUBSTR)) != 0
+            && (tf & super::flags::TEXT_ENCODING_NONE) == 0
+        {
+            // Simple exact/substr string trait: cached evidence is the
+            // whole answer (hit -> synthesized finding, miss -> None).
+            if let Some(evidence) = cache.cached_evidence.get(&idx)
+                && !evidence.is_empty()
             {
-                // Simple exact/substr string trait: cached evidence is the
-                // whole answer (hit -> synthesized finding, miss -> None).
-                if let Some(evidence) = cache.cached_evidence.get(&idx)
-                    && !evidence.is_empty()
-                {
-                    return Some(Finding {
-                        precomputed_spans: None,
-                        src: None,
-                        id: trait_def.shared_id(),
-                        desc: trait_def.shared_desc(),
-                        conf: trait_def.conf,
-                        crit: trait_def.crit,
-                        mbc: trait_def.mbc.as_deref().map(Into::into),
-                        attack: trait_def.attack.as_deref().map(Into::into),
-                        evidence: evidence.clone(),
-                        match_count: 0,
-                        kind: FindingKind::Capability,
-                        trait_refs: vec![],
-                        source_file: crate::composite_rules::traits::rule_source_file(
-                            &trait_def.defined_in,
-                        ),
-                        downgraded: false,
-                    });
-                }
-                return None;
-            }
-
-            // Skip indexed exact traits that weren't matched
-            if tf & super::flags::IDX_EXACT != 0 && !cache.string_matched_traits.contains(&idx) {
-                return None;
-            }
-
-            // Source raw-haystack prefilter is exact-only. Substr/regex
-            // skips stay PE-only (extracted-string haystack).
-            if !is_raw_text {
-                if tf & super::flags::IDX_SUBSTR != 0 && !cache.string_matched_traits.contains(&idx)
-                {
-                    return None;
-                }
-
-                if tf & super::flags::IDX_REGEX != 0 && !cache.regex_candidates.contains(&idx) {
-                    return None;
-                }
-            }
-        }
-
-        // `type: symbol` searches imports/exports/functions plus the
-        // filefacts names `build_all_symbols` already fed the index (see
-        // the flag builder for why this skip is sound on all file types).
-        if !dependent_only
-            && tf & super::flags::IDX_SYMBOL != 0
-            && !cache.symbol_matched_traits.contains(&idx)
-        {
-            return None;
-        }
-
-        // `type: literal` atom gate: sound in both passes (an absent needle or
-        // mandatory atom cannot match regardless of other findings).
-        if tf & super::flags::IDX_LITERAL != 0
-            && cache
-                .literal_candidates
-                .is_some_and(|cands| !cands.contains_key(&idx))
-        {
-            return None;
-        }
-
-        // `type: hex` byte-atom gate: sound in both passes (an absent mandatory
-        // byte sequence cannot match regardless of offset/section/other findings).
-        if tf & super::flags::IDX_HEX != 0
-            && cache
-                .hex_matched_traits
-                .is_some_and(|hits| !hits.contains(&idx))
-        {
-            return None;
-        }
-
-        // Raw-content atom gate: `type: raw` always; `type: text` only on
-        // raw-text files. Sound on every file type and in the dependent
-        // pass (an absent mandatory atom can't match regardless of other
-        // findings).
-        let has_content_regex = tf & super::flags::CONTENT_RAW != 0
-            || (tf & super::flags::CONTENT_TEXT != 0
-                && is_raw_text
-                && (cache.decoded_candidates.is_some() || trait_ctx.encoded_strings().is_empty()));
-        if has_content_regex && gate_stats_enabled() {
-            RAW_GATE_ELIGIBLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if tf & super::flags::RAW_INDEXED != 0 {
-                RAW_GATE_INDEXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        if has_content_regex
-            && raw_regex_prefilter_enabled
-            && tf & super::flags::RAW_INDEXED != 0
-            && cache.raw_regex_matches.is_some_and(|s| !s.contains(&idx))
-        {
-            if gate_stats_enabled() {
-                RAW_GATE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            return None;
-        }
-        // A pattern that needs a non-ASCII byte cannot match ASCII-only
-        // content. These patterns have no literal atom to index, so without
-        // this they full-scan every source member: 103 such traits reach C#,
-        // ~1.3M full scans on one 12.5k-member module zip.
-        if has_content_regex && cache.content_is_ascii && trait_def.requires_non_ascii() {
-            if gate_stats_enabled() {
-                RAW_GATE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(Finding {
+                    precomputed_spans: None,
+                    src: None,
+                    id: trait_def.shared_id(),
+                    desc: trait_def.shared_desc(),
+                    conf: trait_def.conf,
+                    crit: trait_def.crit,
+                    mbc: trait_def.mbc.as_deref().map(Into::into),
+                    attack: trait_def.attack.as_deref().map(Into::into),
+                    evidence: evidence.clone(),
+                    match_count: 0,
+                    kind: FindingKind::Capability,
+                    trait_refs: vec![],
+                    source_file: crate::composite_rules::traits::rule_source_file(
+                        &trait_def.defined_in,
+                    ),
+                    downgraded: false,
+                });
             }
             return None;
         }
@@ -811,7 +744,8 @@ impl super::CapabilityMapper {
             .find_matches_detailed(
                 binary_data,
                 &file_type,
-                file_type.uses_raw_text_search_in(report),
+                file_type.uses_raw_text_search_in(report)
+                    || binary_data.len() <= super::evaluate_merged::RAW_GATE_MAX_BYTES,
             );
         let literal_candidates = text.literal_match_index.find_candidates(report);
         let hex_matched_traits = if text.hex_match_index.is_empty() {
@@ -820,11 +754,13 @@ impl super::CapabilityMapper {
             Some(text.hex_match_index.find_matches(binary_data))
         };
         let file_signatures = OnceLock::new();
+        let eval_bits = OnceLock::new();
 
         let cache = TraitEvalCache {
             raw_regex_matches: Some(&raw_regex_hits.traits),
             raw_atom_offsets: Some(&raw_regex_hits.atom_offsets),
             decoded_candidates: None,
+            decoded_only_traits: None,
             section_map: &section_map,
             string_matched_traits: &string_matched_traits,
             symbol_matched_traits: &symbol_matched_traits,
@@ -834,6 +770,7 @@ impl super::CapabilityMapper {
             literal_candidates: Some(&literal_candidates),
             hex_matched_traits: hex_matched_traits.as_ref(),
             file_signatures: &file_signatures,
+            eval_bits: &eval_bits,
             arch_ranges: None,
             ast_kind_cache: ast_kind_cache.as_ref(),
             source_text_prefiltered,
@@ -1001,6 +938,7 @@ impl super::CapabilityMapper {
             Some(text.hex_match_index.find_matches(binary_data))
         };
         let file_signatures = OnceLock::new();
+        let eval_bits = OnceLock::new();
 
         self.evaluate_traits_filtered_with_cache(
             report,
@@ -1018,6 +956,7 @@ impl super::CapabilityMapper {
                 raw_regex_matches: Some(&raw_regex_hits.traits),
                 raw_atom_offsets: Some(&raw_regex_hits.atom_offsets),
                 decoded_candidates: None,
+                decoded_only_traits: None,
                 section_map: &section_map,
                 string_matched_traits: &string_matched_traits,
                 symbol_matched_traits: &symbol_matched_traits,
@@ -1027,6 +966,7 @@ impl super::CapabilityMapper {
                 literal_candidates: Some(&literal_candidates),
                 hex_matched_traits: hex_matched_traits.as_ref(),
                 file_signatures: &file_signatures,
+                eval_bits: &eval_bits,
                 arch_ranges: None,
                 ast_kind_cache: None,
                 source_text_prefiltered,
@@ -1102,9 +1042,7 @@ impl super::CapabilityMapper {
         if let Some(ranges) = cache.arch_ranges {
             ctx = ctx.with_arch_ranges(ranges);
         }
-        if file_type.uses_raw_text_search_in(report) {
-            ctx = ctx.with_raw_atom_offsets(cache.raw_atom_offsets);
-        }
+        ctx = ctx.with_raw_atom_offsets(cache.raw_atom_offsets);
 
         // Further filter by dependency status; on fixed-point re-iterations,
         // additionally to the worklist — traits already settled, or whose
@@ -1114,29 +1052,28 @@ impl super::CapabilityMapper {
         // dependency class — comes from the per-(file type, pass) memo
         // (`trait_worklist`); only the fixed-point rescan narrowing is
         // dynamic.
-        let rescan_keep = |idx: usize| -> bool {
-            let trait_def = self.rules.trait_def(idx);
-            let Some(changed) = changed_ids else {
-                return true;
-            };
-            if settled_ids.is_some_and(|s| s.contains(trait_def.id.as_str())) {
-                return false;
-            }
-            self.trait_ref_ids_for(idx)
-                .iter()
-                .any(|r| changed.iter().any(|f| finding_could_affect_ref(r, f)))
-        };
         let worklist = self.trait_worklist(file_type, dependent_only);
         let rescan_vec: Vec<usize>;
-        let filtered_indices: &[usize] = if changed_ids.is_some() {
-            rescan_vec = worklist
-                .iter()
-                .copied()
-                .filter(|&idx| rescan_keep(idx))
+        let filtered_indices: &[usize] = if let Some(changed) = changed_ids {
+            let nominated = self.dependent_trait_ref_index().nominated_by(changed);
+            let mut pairs: Vec<(u32, usize)> = nominated
+                .into_iter()
+                .filter_map(|t_idx| {
+                    let &pos = worklist.positions.get(&t_idx)?;
+                    let idx = t_idx as usize;
+                    if settled_ids
+                        .is_some_and(|s| s.contains(self.rules.trait_def(idx).id.as_str()))
+                    {
+                        return None;
+                    }
+                    Some((pos, idx))
+                })
                 .collect();
+            pairs.sort_unstable_by_key(|&(pos, _)| pos);
+            rescan_vec = pairs.into_iter().map(|(_, idx)| idx).collect();
             &rescan_vec
         } else {
-            &worklist
+            &worklist.indices
         };
 
         if filtered_indices.is_empty() {
@@ -1201,28 +1138,166 @@ impl super::CapabilityMapper {
 
         let doomed_index = self.doomed_skip_index();
         let indexes = self.match_indexes();
-        let file_sigs = cache.file_signatures.get_or_init(|| FileSignatures {
-            source: if file_type.uses_raw_text_search_in(report) {
-                super::content_signature::Signature::source(binary_data, report)
-            } else {
-                None
-            },
-            // Every spelling matched by a path condition is a slice of the target path.
-            path: super::content_signature::Signature::ascii(report.target.path.as_bytes()),
-            literals: super::content_signature::Signature::literals(&ctx),
+        let eval_flags = self.trait_eval_flags();
+        let is_raw_text = file_type.uses_raw_text_search_in(report);
+        let can_gate_raw_text =
+            is_raw_text && (cache.decoded_candidates.is_some() || ctx.encoded_strings().is_empty());
+        let gate_stats = gate_stats_enabled();
+        let bits = (cache.eval_bits.get().is_some() || filtered_indices.len() >= 128).then(|| {
+            cache
+                .eval_bits
+                .get_or_init(|| CachedEvalBits::build(self.rules.trait_count(), cache))
         });
-        let source_sig = file_sigs.source.as_ref();
-        let path_sig = file_sigs.path.as_ref();
-        let literals_sig = file_sigs.literals.as_ref();
+        let init_file_sigs = || {
+            cache.file_signatures.get_or_init(|| {
+                let build_source = is_raw_text;
+                let build_raw = build_source || binary_data.len() >= 1024;
+                let (raw, source) = if build_raw {
+                    super::content_signature::Signature::raw_and_source(
+                        binary_data,
+                        report,
+                        build_source,
+                    )
+                } else {
+                    (None, None)
+                };
+                FileSignatures {
+                    raw,
+                    source,
+                    encoded: build_source
+                        .then(|| super::content_signature::Signature::encoded(report))
+                        .flatten(),
+                    // Every spelling matched by a path condition is a slice of the target path.
+                    path: super::content_signature::Signature::ascii(report.target.path.as_bytes()),
+                    literals: super::content_signature::Signature::literals(&ctx),
+                }
+            })
+        };
         let trait_sigs = &indexes.signatures;
         let mut doomed_indices: Vec<usize> = Vec::new();
-        let mut rest_indices: Vec<usize> = Vec::with_capacity(filtered_indices.len() / 4);
+        let mut rest_indices: Vec<usize> = Vec::with_capacity(filtered_indices.len() / 8);
         for &idx in filtered_indices {
+            let tf = eval_flags[idx];
+            if use_string_prefilters {
+                if !dependent_only
+                    && !is_raw_text
+                    && (tf & (super::flags::SIMPLE_EXACT | super::flags::SIMPLE_SUBSTR)) != 0
+                    && (tf & super::flags::TEXT_ENCODING_NONE) == 0
+                    && !cache
+                        .cached_evidence
+                        .get(&idx)
+                        .is_some_and(|e| !e.is_empty())
+                {
+                    continue;
+                }
+                if tf & super::flags::IDX_EXACT != 0 {
+                    let hit = match bits {
+                        Some(b) => b.string_matched.contains(idx),
+                        None => cache.string_matched_traits.contains(&idx),
+                    };
+                    if !hit {
+                        continue;
+                    }
+                }
+                if !is_raw_text {
+                    if tf & super::flags::IDX_SUBSTR != 0 {
+                        let hit = match bits {
+                            Some(b) => b.string_matched.contains(idx),
+                            None => cache.string_matched_traits.contains(&idx),
+                        };
+                        if !hit {
+                            continue;
+                        }
+                    }
+                    if tf & super::flags::IDX_REGEX != 0 {
+                        let hit = match bits {
+                            Some(b) => b.regex_candidates.contains(idx),
+                            None => cache.regex_candidates.contains(&idx),
+                        };
+                        if !hit {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !dependent_only && tf & super::flags::IDX_SYMBOL != 0 {
+                let hit = match bits {
+                    Some(b) => b.symbol_matched.contains(idx),
+                    None => cache.symbol_matched_traits.contains(&idx),
+                };
+                if !hit {
+                    continue;
+                }
+            }
+            if tf & super::flags::IDX_LITERAL != 0 {
+                let miss = match bits {
+                    Some(b) => b
+                        .literal_candidates
+                        .as_ref()
+                        .is_some_and(|bs| !bs.contains(idx)),
+                    None => cache
+                        .literal_candidates
+                        .is_some_and(|cands| !cands.contains_key(&idx)),
+                };
+                if miss {
+                    continue;
+                }
+            }
+            if tf & super::flags::IDX_HEX != 0 {
+                let miss = match bits {
+                    Some(b) => b.hex_matched.as_ref().is_some_and(|bs| !bs.contains(idx)),
+                    None => cache
+                        .hex_matched_traits
+                        .is_some_and(|hits| !hits.contains(&idx)),
+                };
+                if miss {
+                    continue;
+                }
+            }
+            let has_content_regex = tf & super::flags::CONTENT_RAW != 0
+                || (tf & super::flags::CONTENT_TEXT != 0 && can_gate_raw_text);
+            if has_content_regex {
+                if gate_stats {
+                    RAW_GATE_ELIGIBLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if tf & super::flags::RAW_INDEXED != 0 {
+                        RAW_GATE_INDEXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if raw_regex_prefilter_enabled && tf & super::flags::RAW_INDEXED != 0 {
+                    let miss = match bits {
+                        Some(b) => b
+                            .raw_regex_matches
+                            .as_ref()
+                            .is_some_and(|bs| !bs.contains(idx)),
+                        None => cache.raw_regex_matches.is_some_and(|s| !s.contains(&idx)),
+                    };
+                    if miss {
+                        if gate_stats {
+                            RAW_GATE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                }
+                if cache.content_is_ascii && tf & super::flags::REQUIRES_NON_ASCII != 0 {
+                    if gate_stats {
+                        RAW_GATE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    continue;
+                }
+            }
             let req = trait_sigs[idx].get_or_init(|| {
                 super::content_signature::Requirement::of(self.rules.trait_def(idx))
             });
-            if !req.accepts(source_sig, path_sig, literals_sig) {
-                continue;
+            if !matches!(req, super::content_signature::Requirement::None) {
+                let file_sigs = init_file_sigs();
+                if !req.accepts(
+                    file_sigs.raw.as_ref(),
+                    file_sigs.source.as_ref(),
+                    file_sigs.path.as_ref(),
+                    file_sigs.literals.as_ref(),
+                ) {
+                    continue;
+                }
             }
             if doomed_index.should_skip(idx, &self.rules, &self.platforms, &ctx, indexes, cache) {
                 doomed_indices.push(idx);
@@ -1231,21 +1306,11 @@ impl super::CapabilityMapper {
             }
         }
 
-        // Static per-trait classification comes from the precomputed flag
-        // vector (`trait_eval_flags`) — one indexed load replaces the deep
-        // `matches!` walks and five hash-set probes this closure used to run
-        // per (trait x member). Only `current_trait_idx` / `cached_evidence`
-        // vary per trait, so one mutable context serves a bounded trait chunk.
-        //
-        // Do not use `par_iter().map_init(|| ctx.clone(), ...)` here. Rayon
-        // initializes that state per split job, not once per durable worker;
-        // member-heavy archives consequently spent most of their CPU cloning
-        // and dropping the context's Arc-backed lazy caches. Explicit chunks
-        // bound clones to ceil(traits / chunk) while preserving fine-grained
-        // load balancing.
-        let eval_flags = self.trait_eval_flags();
+        if rest_indices.is_empty() && doomed_indices.is_empty() {
+            return vec![];
+        }
+
         let base_cached_evidence = ctx.cached_evidence;
-        let is_raw_text = file_type.uses_raw_text_search_in(report);
         let trait_chunk = PARALLEL_TRAIT_CHUNK;
 
         // Decoded-layer skip map for `eval_text`: indexed `type: text` traits
@@ -1253,19 +1318,66 @@ impl super::CapabilityMapper {
         // string value. Keyed by trait index and carrying the `if:` pattern
         // text, so only that pattern's evaluation skips — an `unless:` or
         // extra regex sharing the trait index still sweeps the layers.
-        let decoded_skip: Option<FxHashMap<usize, &str>> = match cache.decoded_candidates {
-            Some(cands)
-                if is_raw_text && report.strings.iter().any(|s| !s.encoding_chain.is_empty()) =>
-            {
+        let decoded_skip: Option<FxHashMap<usize, &str>> = if is_raw_text
+            && !ctx.encoded_strings().is_empty()
+        {
+            use crate::composite_rules::{Condition, TextQuery};
+            let encoded_sig = init_file_sigs().encoded.as_ref();
+            let cands = cache.decoded_candidates;
+            let map: FxHashMap<usize, &str> = rest_indices
+                .iter()
+                .chain(&doomed_indices)
+                .copied()
+                .filter(|&idx| {
+                    let tf = eval_flags[idx];
+                    if tf & super::flags::CONTENT_TEXT == 0 {
+                        return false;
+                    }
+                    let atom_miss = tf & super::flags::RAW_INDEXED != 0
+                        && cands.is_some_and(|c| !c.contains(&idx));
+                    if atom_miss {
+                        return true;
+                    }
+                    let req = trait_sigs[idx].get_or_init(|| {
+                        super::content_signature::Requirement::of(self.rules.trait_def(idx))
+                    });
+                    !req.accepts_encoded(encoded_sig)
+                })
+                .filter_map(|idx| match &self.rules.trait_def(idx).r#if {
+                    Condition::Text(TextQuery { regex: Some(r), .. }) => Some((idx, r.as_str())),
+                    Condition::Text(TextQuery { word: Some(w), .. }) => Some((idx, w.as_str())),
+                    Condition::Text(TextQuery {
+                        substr: Some(s), ..
+                    }) => Some((idx, s.as_str())),
+                    Condition::Text(TextQuery { exact: Some(e), .. }) => Some((idx, e.as_str())),
+                    _ => None,
+                })
+                .collect();
+            Some(map)
+        } else {
+            None
+        };
+        if let Some(map) = decoded_skip.as_ref() {
+            ctx = ctx.with_decoded_skip(Some(map));
+        }
+
+        // Symmetric raw-byte skip map for `eval_text`: indexed `type: text`
+        // traits admitted only through `decoded_candidates` whose mandatory
+        // atoms were proven absent from `binary_data`. Keyed by trait index
+        // and `if:` pattern text so `unless:` conditions sharing the trait
+        // index still run `eval_raw`.
+        let raw_skip: Option<FxHashMap<usize, &str>> = match cache.decoded_only_traits {
+            Some(decoded_only) if is_raw_text && !decoded_only.is_empty() => {
                 use crate::composite_rules::{Condition, TextQuery};
                 let map: FxHashMap<usize, &str> = rest_indices
                     .iter()
+                    .chain(&doomed_indices)
                     .copied()
                     .filter(|&idx| {
                         let tf = eval_flags[idx];
                         tf & super::flags::RAW_INDEXED != 0
                             && tf & super::flags::CONTENT_TEXT != 0
-                            && !cands.contains(&idx)
+                            && decoded_only.contains(&idx)
                     })
                     .filter_map(|idx| match &self.rules.trait_def(idx).r#if {
                         Condition::Text(TextQuery { regex: Some(r), .. }) => {
@@ -1278,12 +1390,12 @@ impl super::CapabilityMapper {
                         _ => None,
                     })
                     .collect();
-                Some(map)
+                (!map.is_empty()).then_some(map)
             }
             _ => None,
         };
-        if let Some(map) = decoded_skip.as_ref() {
-            ctx = ctx.with_decoded_skip(Some(map));
+        if let Some(map) = raw_skip.as_ref() {
+            ctx = ctx.with_raw_skip(Some(map));
         }
 
         // Candidate string lists for `eval_text` on extracted strings: an
@@ -1426,7 +1538,6 @@ impl super::CapabilityMapper {
                                 dependent_only,
                                 use_string_prefilters,
                                 is_raw_text,
-                                raw_regex_prefilter_enabled,
                                 base_cached_evidence,
                             ),
                         )
@@ -1451,7 +1562,6 @@ impl super::CapabilityMapper {
                         dependent_only,
                         use_string_prefilters,
                         is_raw_text,
-                        raw_regex_prefilter_enabled,
                         base_cached_evidence,
                     )
                 })

@@ -37,10 +37,10 @@ use std::sync::{Arc, OnceLock};
 // v3 stopped prefix literals at the last whole UTF-8 character; v4 is v3's
 // content as bincode, split from the tree-sitter half; v5 picks atom sets by
 // expected hit rate.
-const REGEX_FILE: &str = "regex-derivations-v5.bin";
+const REGEX_FILE: &str = "regex-derivations-v6.bin";
 /// The regex half's version, which derivations shipped in `rules.compiled`
 /// carry: a build reads only its own. Bump it with [`REGEX_FILE`].
-pub(crate) const REGEX_VERSION: &str = "regex-derivations-v5";
+pub(crate) const REGEX_VERSION: &str = "regex-derivations-v6";
 const AST_FILE: &str = "ast-derivations-v1.bin";
 /// The single JSON file both halves were read from before the split. Read
 /// once to migrate, then removed.
@@ -372,6 +372,43 @@ pub(crate) fn with_mandatory_atom_set<R>(
     })
 }
 
+/// Process-wide memo of [`crate::composite_rules::evaluators::extended_index_atom_set`]
+/// for patterns where [`shared_atom_set`] returned `None`.
+pub(crate) fn shared_extended_atom_set(pattern: &str) -> Option<AtomSet> {
+    static EXT_SETS: OnceLock<RwLock<FxHashMap<Box<str>, Option<AtomSet>>>> = OnceLock::new();
+    let cache = EXT_SETS.get_or_init(|| RwLock::new(FxHashMap::default()));
+    if let Some(hit) = cache.read().get(pattern) {
+        return hit.clone();
+    }
+    let computed =
+        crate::composite_rules::evaluators::extended_index_atom_set(pattern).map(Arc::from);
+    cache
+        .write()
+        .entry(Box::from(pattern))
+        .or_insert_with(|| computed.clone())
+        .clone()
+}
+
+thread_local! {
+    static LOCAL_EXT_ATOM_SETS: std::cell::RefCell<FxHashMap<Box<str>, Option<AtomSet>>> =
+        std::cell::RefCell::new(FxHashMap::default());
+}
+
+/// Borrow the memoized extended atom set of `pattern` from thread-local storage.
+pub(crate) fn with_extended_atom_set<R>(
+    pattern: &str,
+    f: impl FnOnce(Option<&[(String, bool)]>) -> R,
+) -> R {
+    LOCAL_EXT_ATOM_SETS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(pattern) {
+            let shared = shared_extended_atom_set(pattern);
+            map.insert(Box::from(pattern), shared);
+        }
+        f(map.get(pattern).and_then(Option::as_deref))
+    })
+}
+
 /// Run `f` over the literals `query` requires, if a process that compiled it
 /// recorded them.
 pub(crate) fn with_ast_literals<R>(query: &str, f: impl FnOnce(&AstLiterals) -> R) -> Option<R> {
@@ -462,8 +499,11 @@ fn write_file(name: &str, bytes: &[u8]) -> bool {
     let Some(path) = memo_path(name) else {
         return true;
     };
-    // pid-suffixed so two cold processes never interleave writes into one tmp.
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    // pid+seq-suffixed so concurrent processes and concurrent workers in one
+    // process never interleave writes into the same temporary path.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let written = std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok();
     if written {
         tracing::debug!(

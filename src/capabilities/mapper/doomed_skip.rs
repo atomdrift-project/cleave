@@ -204,15 +204,7 @@ impl DoomedSkipIndex {
             }
             applies = true;
             if !consumer.other_partners.iter().any(|&p| {
-                partner_cannot_match(
-                    p,
-                    rules,
-                    mapper_platforms,
-                    file_type,
-                    raw_text,
-                    indexes,
-                    cache,
-                )
+                partner_cannot_match(p, rules, mapper_platforms, ctx, raw_text, indexes, cache)
             }) {
                 return false;
             }
@@ -402,16 +394,36 @@ fn partner_cannot_match(
     partner_idx: usize,
     rules: &super::store::RuleStore,
     mapper_platforms: &[Platform],
-    file_type: FileType,
+    ctx: &crate::composite_rules::EvaluationContext<'_>,
     raw_text: bool,
     indexes: &MatchIndexes,
     cache: &TraitEvalCache<'_>,
 ) -> bool {
+    let file_type = ctx.file_type;
     let Some(def) = rules.get_trait(partner_idx) else {
         return true;
     };
     if !trait_applies_to_file(def, mapper_platforms, file_type) {
         return true;
+    }
+    let file_len = ctx.binary_data.len();
+    if def.size_min.is_some_and(|min| file_len < min)
+        || def.size_max.is_some_and(|max| file_len > max)
+    {
+        return true;
+    }
+    if let Some(sigs) = cache.file_signatures.get()
+        && let Some(slot) = indexes.signatures.get(partner_idx)
+    {
+        let req = slot.get_or_init(|| super::content_signature::Requirement::of(def));
+        if !req.accepts(
+            sigs.raw.as_ref(),
+            sigs.source.as_ref(),
+            sigs.path.as_ref(),
+            sigs.literals.as_ref(),
+        ) {
+            return true;
+        }
     }
     if indexes
         .kinds
@@ -421,11 +433,48 @@ fn partner_cannot_match(
     {
         return true;
     }
+    if indexes
+        .kinds
+        .literal_match_index
+        .is_indexed_trait(partner_idx)
+        && cache
+            .literal_candidates
+            .is_some_and(|cands| !cands.contains_key(&partner_idx))
+    {
+        return true;
+    }
+    if indexes.kinds.hex_match_index.is_indexed_trait(partner_idx)
+        && cache
+            .hex_matched_traits
+            .is_some_and(|hits| !hits.contains(&partner_idx))
+    {
+        return true;
+    }
+    if let Condition::Yara {
+        namespace: Some(ns),
+        ..
+    } = &def.r#if
+        && ctx
+            .inline_yara_results
+            .is_some_and(|m| !m.get(ns.as_str()).is_some_and(|v| !v.is_empty()))
+    {
+        return true;
+    }
     let has_content_regex = match &def.r#if {
         Condition::Raw(RawQuery { regex: Some(_), .. })
-        | Condition::Raw(RawQuery { word: Some(_), .. }) => true,
+        | Condition::Raw(RawQuery { word: Some(_), .. })
+        | Condition::Raw(RawQuery {
+            substr: Some(_), ..
+        })
+        | Condition::Raw(RawQuery { exact: Some(_), .. }) => true,
         Condition::Text(TextQuery { regex: Some(_), .. })
-        | Condition::Text(TextQuery { word: Some(_), .. }) => raw_text,
+        | Condition::Text(TextQuery { word: Some(_), .. })
+        | Condition::Text(TextQuery {
+            substr: Some(_), ..
+        })
+        | Condition::Text(TextQuery { exact: Some(_), .. }) => {
+            raw_text && (cache.decoded_candidates.is_some() || ctx.encoded_strings().is_empty())
+        }
         _ => false,
     };
     if has_content_regex
@@ -437,6 +486,9 @@ fn partner_cannot_match(
             .raw_regex_matches
             .is_some_and(|s| !s.contains(&partner_idx))
     {
+        return true;
+    }
+    if has_content_regex && cache.content_is_ascii && def.requires_non_ascii() {
         return true;
     }
     let use_string_index = cache.source_text_prefiltered || !raw_text;

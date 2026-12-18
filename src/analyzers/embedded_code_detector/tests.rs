@@ -58,6 +58,7 @@ traits:
         &engine,
         0,
         Some(&FileType::Python),
+        None,
     )
     .unwrap();
     let leaf = plain_leaf(result);
@@ -107,6 +108,7 @@ traits:
             &engine,
             0,
             Some(&host_type),
+            None,
         )
         .unwrap();
         plain_leaf(result)

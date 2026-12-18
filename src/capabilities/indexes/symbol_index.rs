@@ -13,50 +13,42 @@ use super::*;
 ///   Regexes with no extractable literal are batched into a single `RegexSet` so the
 ///   fallback path is O(symbol_len × set_cost) instead of O(symbols × patterns).
 #[derive(Clone, Default, Debug)]
+pub(super) struct CsSymbolSlot {
+    pub(super) substr_traits: Vec<usize>,
+    pub(super) regex_traits: Vec<usize>,
+    pub(super) fallbacks: Vec<u32>,
+}
+
+#[derive(Clone, Default, Debug)]
 pub(crate) struct SymbolMatchIndex {
     /// Case-sensitive exact symbol -> trait indices
     pub(super) exact_symbols: FxHashMap<String, Vec<usize>>,
     /// Set of all trait indices with symbol patterns (for lookup)
     pub(super) symbol_trait_indices: FxHashSet<usize>,
 
-    /// Aho-Corasick automaton for substr symbol patterns (normalized).
-    pub(super) substr_automaton: Option<AhoCorasick>,
-    /// Maps AC pattern index -> trait indices.
-    pub(super) substr_to_traits: Vec<Vec<usize>>,
+    /// Unified case-sensitive Aho-Corasick automaton covering `substr` patterns,
+    /// mandatory `regex` literal atoms, and case-sensitive fallback atoms in one sweep.
+    pub(super) cs_automaton: Option<AhoCorasick>,
+    /// Per-AC-pattern targets for [`Self::cs_automaton`].
+    pub(super) cs_slots: Vec<CsSymbolSlot>,
 
-    /// Aho-Corasick automaton over regex literal prefixes (normalized).
-    pub(super) regex_literal_automaton: Option<AhoCorasick>,
-    /// Maps AC pattern index -> trait indices that share that literal.
-    pub(super) regex_literal_to_traits: Vec<Vec<usize>>,
     /// Per-trait pattern and verifier regex, compiled on its first
-    /// literal-prefilter hit by [`compile_once`]. Compiling all ~1.2k symbol
-    /// regexes and ~0.5k fallbacks up front cost ~0.3 s, serially, in every
-    /// process that built the match indexes, though most never see a
-    /// candidate symbol and text files have no symbols at all.
-    /// Dense Vec indexed by trait_idx (None = not a regex trait). Vec lookup is
-    /// ~3× faster than a hashmap here because trait_idx is a dense usize range.
+    /// literal-prefilter hit by [`compile_once`].
     pub(super) trait_regex: Vec<Option<(String, OnceLock<Option<Arc<TraitRegex>>>)>>,
 
-    /// Regex traits with no extractable literal prefix, compiled individually
-    /// (str-based, unlike the bytes-based raw-content regexes elsewhere in
-    /// this module). A `RegexSet` here ran the PikeVM with every pattern live
-    /// on every symbol; per-pattern `is_match` uses the lazy DFA and, looped
-    /// pattern-major, reuses its cache across the whole symbol list.
-    /// `regex_fallback_traits[i]` is the trait index for pattern `i`, whose
-    /// regex compiles on the first symbol list to reach it; a pattern that
-    /// fails to compile stays `None` (warned once).
+    /// Regex traits with no single extractable literal atom, compiled individually.
     pub(super) regex_fallback_patterns: Vec<String>,
     pub(super) regex_fallback_regexes: Vec<OnceLock<Option<ScratchRegex>>>,
     pub(super) regex_fallback_traits: Vec<usize>,
-    /// Any-of atom gate for the fallbacks (`mandatory_atom_set`: every match
-    /// contains one of the pattern's atoms). Most fallbacks are literal
-    /// alternations such as `^(exec|execSync)$`; with the gate they verify
-    /// only the symbols one sweep nominated instead of every symbol.
-    /// `[cs, ci]` automata map pattern -> fallback positions;
-    /// `regex_fallback_gated[i]` marks fallbacks that run on candidates only.
-    pub(super) fallback_atom_automata: [Option<AhoCorasick>; 2],
-    pub(super) fallback_atom_to_fallbacks: [Vec<Vec<u32>>; 2],
+    /// Case-insensitive any-of atom gate for fallbacks (case-sensitive atoms
+    /// share [`Self::cs_automaton`]).
+    pub(super) ci_fallback_automaton: Option<AhoCorasick>,
+    pub(super) ci_fallback_to_fallbacks: Vec<Vec<u32>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) regex_fallback_gated: Vec<bool>,
+    /// Fallback positions where `!regex_fallback_gated[fi]`, avoiding a scan
+    /// over all gated fallbacks on every symbol list.
+    pub(super) ungated_fallbacks: Vec<u32>,
 }
 
 impl SymbolMatchIndex {
@@ -179,14 +171,6 @@ impl SymbolMatchIndex {
             }
         }
 
-        let substr_automaton = (!substr_patterns.is_empty())
-            .then(|| build_index_automaton(&substr_patterns, false))
-            .flatten();
-
-        let regex_literal_automaton = (!regex_literals.is_empty())
-            .then(|| build_index_automaton(&regex_literals, false))
-            .flatten();
-
         let regex_fallback_regexes = regex_fallback_patterns
             .iter()
             .map(|_| OnceLock::new())
@@ -201,7 +185,9 @@ impl SymbolMatchIndex {
             [FxHashMap::default(), FxHashMap::default()];
         let mut fallback_atom_to_fallbacks: [Vec<Vec<u32>>; 2] = [Vec::new(), Vec::new()];
         for (fi, pattern) in regex_fallback_patterns.iter().enumerate() {
-            let Some(atoms) = super::super::derivation_memo::shared_atom_set(pattern) else {
+            let Some(atoms) = super::super::derivation_memo::shared_atom_set(pattern)
+                .or_else(|| super::super::derivation_memo::shared_extended_atom_set(pattern))
+            else {
                 continue;
             };
             if atoms.is_empty() || atoms.iter().any(|(a, _)| a.is_empty()) {
@@ -225,18 +211,76 @@ impl SymbolMatchIndex {
                         slot
                     }
                 };
+                #[allow(clippy::cast_possible_truncation)]
                 fallback_atom_to_fallbacks[k][slot].push(fi as u32);
             }
         }
-        let mut fallback_atom_automata = [
-            build_index_automaton(&atom_patterns[0], false),
-            build_index_automaton(&atom_patterns[1], true),
-        ];
-        if (0..2).any(|k| fallback_atom_automata[k].is_none() && !atom_patterns[k].is_empty()) {
-            fallback_atom_automata = [None, None];
-            fallback_atom_to_fallbacks = [Vec::new(), Vec::new()];
+
+        // Merge substr_patterns, regex_literals, and CS fallback atoms into a
+        // single case-sensitive Aho-Corasick automaton so each symbol is swept
+        // once instead of three times.
+        let mut cs_patterns: Vec<String> = Vec::with_capacity(
+            substr_patterns.len() + regex_literals.len() + atom_patterns[0].len(),
+        );
+        let mut cs_map: FxHashMap<String, usize> = FxHashMap::default();
+        let mut cs_slots: Vec<CsSymbolSlot> = Vec::new();
+        fn ensure_cs_slot<'a>(
+            pat: &str,
+            cs_patterns: &mut Vec<String>,
+            cs_map: &mut FxHashMap<String, usize>,
+            cs_slots: &'a mut Vec<CsSymbolSlot>,
+        ) -> &'a mut CsSymbolSlot {
+            let idx = if let Some(&idx) = cs_map.get(pat) {
+                idx
+            } else {
+                let idx = cs_patterns.len();
+                let owned = pat.to_owned();
+                cs_map.insert(owned.clone(), idx);
+                cs_patterns.push(owned);
+                cs_slots.push(CsSymbolSlot::default());
+                idx
+            };
+            &mut cs_slots[idx]
+        }
+        for (pat, traits_for_pat) in substr_patterns.iter().zip(&substr_to_traits) {
+            ensure_cs_slot(pat, &mut cs_patterns, &mut cs_map, &mut cs_slots)
+                .substr_traits
+                .extend_from_slice(traits_for_pat);
+        }
+        for (pat, traits_for_pat) in regex_literals.iter().zip(&regex_literal_to_traits) {
+            ensure_cs_slot(pat, &mut cs_patterns, &mut cs_map, &mut cs_slots)
+                .regex_traits
+                .extend_from_slice(traits_for_pat);
+        }
+        for (pat, fbs) in atom_patterns[0].iter().zip(&fallback_atom_to_fallbacks[0]) {
+            ensure_cs_slot(pat, &mut cs_patterns, &mut cs_map, &mut cs_slots)
+                .fallbacks
+                .extend_from_slice(fbs);
+        }
+
+        let cs_automaton = (!cs_patterns.is_empty())
+            .then(|| build_index_automaton(&cs_patterns, false))
+            .flatten();
+        let mut ci_fallback_automaton = build_index_automaton(&atom_patterns[1], true);
+        let mut ci_fallback_to_fallbacks = std::mem::take(&mut fallback_atom_to_fallbacks[1]);
+        if (cs_automaton.is_none() && !cs_patterns.is_empty() && !atom_patterns[0].is_empty())
+            || (ci_fallback_automaton.is_none() && !atom_patterns[1].is_empty())
+        {
+            ci_fallback_automaton = None;
+            ci_fallback_to_fallbacks.clear();
+            for slot in &mut cs_slots {
+                slot.fallbacks.clear();
+            }
             regex_fallback_gated.iter_mut().for_each(|g| *g = false);
         }
+        let ungated_fallbacks: Vec<u32> = regex_fallback_gated
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, &gated)| {
+                #[allow(clippy::cast_possible_truncation)]
+                (!gated).then_some(fi as u32)
+            })
+            .collect();
         tracing::debug!(
             gated = regex_fallback_gated.iter().filter(|g| **g).count(),
             fallbacks = regex_fallback_gated.len(),
@@ -254,17 +298,16 @@ impl SymbolMatchIndex {
         Self {
             exact_symbols,
             symbol_trait_indices,
-            substr_automaton,
-            substr_to_traits,
-            regex_literal_automaton,
-            regex_literal_to_traits,
+            cs_automaton,
+            cs_slots,
             trait_regex,
             regex_fallback_patterns,
             regex_fallback_regexes,
             regex_fallback_traits,
-            fallback_atom_automata,
-            fallback_atom_to_fallbacks,
+            ci_fallback_automaton,
+            ci_fallback_to_fallbacks,
             regex_fallback_gated,
+            ungated_fallbacks,
         }
     }
 
@@ -274,8 +317,8 @@ impl SymbolMatchIndex {
         const PARALLEL_THRESHOLD: usize = 4096;
         if symbols.len() >= PARALLEL_THRESHOLD
             && crate::rayon_nest::inner_work_parallel()
-            && (self.substr_automaton.is_some()
-                || self.regex_literal_automaton.is_some()
+            && (self.cs_automaton.is_some()
+                || self.ci_fallback_automaton.is_some()
                 || !self.regex_fallback_regexes.is_empty())
         {
             return self.find_matches_parallel_inner(symbols, false).0;
@@ -317,8 +360,8 @@ impl SymbolMatchIndex {
         const PARALLEL_THRESHOLD: usize = 4096;
         if symbols.len() >= PARALLEL_THRESHOLD
             && crate::rayon_nest::inner_work_parallel()
-            && (self.substr_automaton.is_some()
-                || self.regex_literal_automaton.is_some()
+            && (self.cs_automaton.is_some()
+                || self.ci_fallback_automaton.is_some()
                 || !self.regex_fallback_regexes.is_empty())
         {
             return self.find_matches_parallel_inner(symbols, true);
@@ -333,25 +376,9 @@ impl SymbolMatchIndex {
     ) -> (FxHashSet<usize>, FxHashMap<usize, Vec<Evidence>>) {
         let mut matched: FxHashSet<usize> = FxHashSet::default();
         let mut evidence: FxHashMap<usize, Vec<Evidence>> = FxHashMap::default();
-        // Reused across symbols to avoid per-symbol allocation.
-        let mut seen_candidates: FxHashSet<usize> = FxHashSet::default();
-        // (trait, symbol position) pairs the literal prefilter nominated,
-        // verified pattern-major after the sweep: one scratch checkout per
-        // regex instead of one per candidate. Per-candidate `is_match` thrashed
-        // the thread's hot scratch slot (a different regex nearly every call)
-        // and spent more in checkout/park bookkeeping than in the search —
-        // ~45% of this function's time on the benign corpus. Each trait holds
-        // exactly one pattern kind, so its evidence order (symbol order) is
-        // unchanged.
         let mut regex_candidates: Vec<(usize, u32)> = Vec::new();
-        // (fallback position, symbol position) pairs nominated by the
-        // fallback atom gate; deduped per symbol by `seen_fallbacks`.
         let mut fallback_candidates: Vec<(u32, u32)> = Vec::new();
-        let mut seen_fallbacks: FxHashSet<u32> = FxHashSet::default();
 
-        // Rule loading strips up to two leading underscores. Report symbols
-        // are normally pre-normalized, but normalize here for edge cases.
-        // A named fn because the fallback pass below iterates pattern-major.
         fn normalize(symbol: &str) -> &str {
             let n = symbol.strip_prefix('_').unwrap_or(symbol);
             n.strip_prefix('_').unwrap_or(n)
@@ -362,6 +389,8 @@ impl SymbolMatchIndex {
             if normalized.is_empty() {
                 continue;
             }
+            #[allow(clippy::cast_possible_truncation)]
+            let pos_u32 = pos as u32;
 
             // Exact: O(1) hashmap lookup.
             if let Some(trait_indices) = self.exact_symbols.get(normalized) {
@@ -373,83 +402,60 @@ impl SymbolMatchIndex {
                 }
             }
 
-            // Substr: one AC pass covers all substr patterns at once.
-            if let Some(ref ac) = self.substr_automaton {
+            // Unified case-sensitive AC pass: substr + regex literals + CS fallback atoms.
+            if let Some(ref ac) = self.cs_automaton {
                 for mat in ac.find_overlapping_iter(normalized) {
-                    let idx = mat.pattern().as_usize();
-                    // Safety: idx from AC always < substr_to_traits.len().
-                    for &trait_idx in &self.substr_to_traits[idx] {
+                    let slot = &self.cs_slots[mat.pattern().as_usize()];
+                    for &trait_idx in &slot.substr_traits {
                         matched.insert(trait_idx);
                         if collect_evidence {
                             Self::push_evidence(&mut evidence, trait_idx, symbol);
                         }
                     }
-                }
-            }
-
-            // Regex literal prefilter; verification is deferred (see above).
-            if let Some(ref ac) = self.regex_literal_automaton {
-                seen_candidates.clear();
-                for mat in ac.find_overlapping_iter(normalized) {
-                    let idx = mat.pattern().as_usize();
-                    for &trait_idx in &self.regex_literal_to_traits[idx] {
-                        if !seen_candidates.insert(trait_idx) {
-                            continue;
-                        }
-                        regex_candidates.push((trait_idx, pos as u32));
+                    for &trait_idx in &slot.regex_traits {
+                        regex_candidates.push((trait_idx, pos_u32));
+                    }
+                    for &fi in &slot.fallbacks {
+                        fallback_candidates.push((fi, pos_u32));
                     }
                 }
             }
 
-            if self.fallback_atom_automata.iter().any(Option::is_some) {
-                seen_fallbacks.clear();
-                for (k, ac) in self.fallback_atom_automata.iter().enumerate() {
-                    let Some(ac) = ac else { continue };
-                    for mat in ac.find_overlapping_iter(normalized) {
-                        for &fi in &self.fallback_atom_to_fallbacks[k][mat.pattern().as_usize()] {
-                            if seen_fallbacks.insert(fi) {
-                                fallback_candidates.push((fi, pos as u32));
-                            }
-                        }
+            if let Some(ref ac) = self.ci_fallback_automaton {
+                for mat in ac.find_overlapping_iter(normalized) {
+                    for &fi in &self.ci_fallback_to_fallbacks[mat.pattern().as_usize()] {
+                        fallback_candidates.push((fi, pos_u32));
                     }
                 }
             }
         }
-        // Stable: each fallback's symbols stay in sweep order.
-        fallback_candidates.sort_by_key(|&(fi, _)| fi);
+        // Lexicographic unstable sort + dedup groups each pattern's symbol positions
+        // in ascending sweep order without per-symbol FxHashSet clears.
+        fallback_candidates.sort_unstable();
+        fallback_candidates.dedup();
+        regex_candidates.sort_unstable();
+        regex_candidates.dedup();
 
-        // Pattern-major verification of the nominated (trait, symbol) pairs.
-        // Stable sort keeps each trait's symbols in sweep order.
-        regex_candidates.sort_by_key(|&(trait_idx, _)| trait_idx);
-        let fallback_nominated = |fi: usize| -> &[(u32, u32)] {
-            let start = fallback_candidates.partition_point(|&(f, _)| (f as usize) < fi);
-            let end = fallback_candidates.partition_point(|&(f, _)| (f as usize) <= fi);
-            &fallback_candidates[start..end]
-        };
-        let fallback_gated =
-            |fi: usize| self.regex_fallback_gated.get(fi).copied().unwrap_or(false);
-
-        // First-use compiles are most of a cold verification, and each is
-        // independent: ~30 ms serially on a first Mach-O. A caller allowed
-        // inner parallelism compiles the ones this sweep needs across the
-        // pool, and the loops below find them compiled.
         if crate::rayon_nest::inner_work_parallel() {
             let traits: Vec<usize> = regex_candidates
                 .chunk_by(|a, b| a.0 == b.0)
                 .map(|group| group[0].0)
-                .filter(|&t| matches!(self.trait_regex.get(t), Some(Some((_, slot))) if slot.get().is_none()))
+                .filter(|&t| {
+                    matches!(self.trait_regex.get(t), Some(Some((_, slot))) if slot.get().is_none())
+                })
                 .collect();
             let fallbacks: Vec<usize> = if symbols.is_empty() {
                 Vec::new()
             } else {
-                self.regex_fallback_regexes
-                    .iter()
-                    .enumerate()
-                    .filter(|&(fi, slot)| {
-                        slot.get().is_none()
-                            && (!fallback_gated(fi) || !fallback_nominated(fi).is_empty())
+                fallback_candidates
+                    .chunk_by(|a, b| a.0 == b.0)
+                    .map(|group| group[0].0 as usize)
+                    .chain(self.ungated_fallbacks.iter().map(|&fi| fi as usize))
+                    .filter(|&fi| {
+                        self.regex_fallback_regexes
+                            .get(fi)
+                            .is_some_and(|slot| slot.get().is_none())
                     })
-                    .map(|(fi, _)| fi)
                     .collect()
             };
             if traits.len() + fallbacks.len() > 1 {
@@ -489,49 +495,50 @@ impl SymbolMatchIndex {
             }
         }
 
-        // Regex fallback (no-literal patterns), pattern-major: each regex's
-        // lazy-DFA cache stays hot across the whole symbol list instead of
-        // being re-entered per symbol.
         if !symbols.is_empty() {
-            for (fi, &trait_idx) in self.regex_fallback_traits.iter().enumerate() {
+            // 1. Verify only the gated fallbacks actually nominated by an atom hit.
+            for group in fallback_candidates.chunk_by(|a, b| a.0 == b.0) {
+                let fi = group[0].0 as usize;
+                let trait_idx = self.regex_fallback_traits[fi];
                 if !collect_evidence && matched.contains(&trait_idx) {
                     continue;
                 }
-                let gated = fallback_gated(fi);
-                let nominated: &[(u32, u32)] = if gated {
-                    let nominated = fallback_nominated(fi);
-                    if nominated.is_empty() {
-                        continue;
-                    }
-                    nominated
-                } else {
-                    &[]
-                };
                 let Some(re) = self.fallback_regex(fi) else {
                     continue;
                 };
                 re.with_matcher(|is_match| {
-                    let mut check = |symbol: &str| -> bool {
+                    for &(_, pos) in group {
+                        let symbol = symbols[pos as usize];
                         let normalized = normalize(symbol);
                         if !normalized.is_empty() && is_match(normalized) {
                             matched.insert(trait_idx);
                             if collect_evidence {
                                 Self::push_evidence(&mut evidence, trait_idx, symbol);
                             } else {
-                                return true;
-                            }
-                        }
-                        false
-                    };
-                    if gated {
-                        for &(_, pos) in nominated {
-                            if check(symbols[pos as usize]) {
                                 break;
                             }
                         }
-                    } else {
-                        for &symbol in symbols {
-                            if check(symbol) {
+                    }
+                });
+            }
+            // 2. Sweep only the truly ungated fallbacks across the symbol list.
+            for &fi_u32 in &self.ungated_fallbacks {
+                let fi = fi_u32 as usize;
+                let trait_idx = self.regex_fallback_traits[fi];
+                if !collect_evidence && matched.contains(&trait_idx) {
+                    continue;
+                }
+                let Some(re) = self.fallback_regex(fi) else {
+                    continue;
+                };
+                re.with_matcher(|is_match| {
+                    for &symbol in symbols {
+                        let normalized = normalize(symbol);
+                        if !normalized.is_empty() && is_match(normalized) {
+                            matched.insert(trait_idx);
+                            if collect_evidence {
+                                Self::push_evidence(&mut evidence, trait_idx, symbol);
+                            } else {
                                 break;
                             }
                         }

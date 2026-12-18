@@ -146,10 +146,19 @@ fn main() -> std::process::ExitCode {
     jemalloc::configure_tree_sitter();
     // cleave owns its terminal: waits show as one transient status line.
     cleave::progress::enable();
+    cleave::enable_cli_fast_exit();
     let result = run();
     cleave::flush_analysis_cache();
     match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => {
+            if cleave::cli_fast_exit_enabled() {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                std::process::exit(0);
+            }
+            std::process::ExitCode::SUCCESS
+        }
         Err(error) => {
             let rendered = format!("Error: {error:#}\n");
             eprint!("{}", cleave::output::sanitize_terminal_output(&rendered));

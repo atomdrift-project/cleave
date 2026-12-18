@@ -283,10 +283,11 @@ pub(crate) struct FileEvalCaches {
     encoded_string_indices: Arc<OnceLock<Vec<u32>>>,
     literal_string_indices: Arc<OnceLock<Vec<u32>>>,
     flow_call_index: Arc<OnceLock<FxHashMap<(u64, usize), Vec<usize>>>>,
+    call_sites: Arc<OnceLock<FxHashMap<Box<str>, Vec<usize>>>>,
     flow_targets: Arc<OnceLock<Vec<String>>>,
     html_comment_free_source: Arc<OnceLock<Scanned<Option<Vec<u8>>>>>,
     comment_free_source: Arc<OnceLock<Scanned<Option<Vec<u8>>>>>,
-    commentless_ast: Arc<once_cell::sync::OnceCell<Option<tree_sitter::Tree>>>,
+    commentless_ast: Arc<once_cell::sync::OnceCell<Option<super::evaluators::CommentFreeAst>>>,
 }
 
 /// Pre-order index of named AST nodes in a parsed `tree_sitter::Tree`,
@@ -300,6 +301,26 @@ pub(crate) struct AstNodesByKind<'a> {
 }
 
 impl<'a> AstNodesByKind<'a> {
+    /// Allocate empty per-`kind_id` buckets for `language`.
+    pub(crate) fn for_language(language: &tree_sitter::Language) -> Self {
+        Self {
+            by_kind: vec![Vec::new(); language.node_kind_count()].into_boxed_slice(),
+            overflow: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    /// Record one named pre-order node into its `kind_id` bucket.
+    #[inline]
+    pub(crate) fn record_named(&mut self, node: tree_sitter::Node<'a>) {
+        let kind_id = node.kind_id();
+        if let Some(slot) = self.by_kind.get_mut(usize::from(kind_id)) {
+            slot.push(node);
+        } else {
+            self.overflow.entry(kind_id).or_default().push(node);
+        }
+    }
+
+    /// Finish building by converting inner vectors if needed.
     /// Named nodes with `kind_id` in pre-order.
     pub(crate) fn get(&self, kind_id: u16) -> &[tree_sitter::Node<'a>] {
         if let Some(nodes) = self.by_kind.get(usize::from(kind_id)) {
@@ -381,6 +402,9 @@ pub(crate) struct EvaluationContext<'a> {
     pub literal_string_indices: Arc<OnceLock<Vec<u32>>>,
     /// Call candidates by source offset and arity, in flow-value order.
     pub flow_call_index: Arc<OnceLock<FxHashMap<(u64, usize), Vec<usize>>>>,
+    /// The file's call symbols by written target, each list in symbol order
+    /// (see `eval_call`).
+    pub call_sites: Arc<OnceLock<FxHashMap<Box<str>, Vec<usize>>>>,
     /// Distinct, sorted call targets of the filefacts flow graph (see
     /// `origin_matches`).
     pub flow_targets: Arc<OnceLock<Vec<String>>>,
@@ -392,7 +416,8 @@ pub(crate) struct EvaluationContext<'a> {
     pub cached_comment_free_source: Arc<OnceLock<Scanned<Option<Vec<u8>>>>>,
     /// Offset-preserving AST view for queries that explicitly ignore comments.
     /// Only successful views (including no comments) are cached per input.
-    pub cached_commentless_ast: Arc<once_cell::sync::OnceCell<Option<tree_sitter::Tree>>>,
+    pub cached_commentless_ast:
+        Arc<once_cell::sync::OnceCell<Option<super::evaluators::CommentFreeAst>>>,
     /// Named AST nodes of `cached_ast` (with `start_byte < AST_QUERY_BYTE_LIMIT`)
     /// bucketed by `node.kind_id()` in pre-order. Built once per file when
     /// per-query AST evaluation runs so unanchored `root_kinds` queries jump
@@ -433,6 +458,10 @@ pub(crate) struct EvaluationContext<'a> {
     /// whose atoms are absent from every decoded string layer of this member.
     /// `eval_text` skips its decoded-layer pass for exactly that pattern.
     pub decoded_skip: Option<&'a rustc_hash::FxHashMap<usize, &'a str>>,
+    /// Indexed `type: text` traits (by index, with their `if:` pattern text)
+    /// whose mandatory raw-byte atoms are absent from `binary_data` (admitted
+    /// only via decoded string layers). `eval_text` skips `eval_raw` for that pattern.
+    pub raw_skip: Option<&'a rustc_hash::FxHashMap<usize, &'a str>>,
     /// Literal-bearing regex `type: text` traits (by index, with their `if:`
     /// pattern text) and the ascending `report.strings` indices that hold
     /// the regex's prefix literal. `eval_text` runs exactly that pattern
@@ -544,6 +573,7 @@ impl<'a> EvaluationContext<'a> {
             encoded_string_indices: Arc::new(OnceLock::new()),
             literal_string_indices: Arc::new(OnceLock::new()),
             flow_call_index: Arc::new(OnceLock::new()),
+            call_sites: Arc::new(OnceLock::new()),
             flow_targets: Arc::new(OnceLock::new()),
             cached_html_comment_free_source: Arc::new(OnceLock::new()),
             cached_comment_free_source: Arc::new(OnceLock::new()),
@@ -559,6 +589,7 @@ impl<'a> EvaluationContext<'a> {
             for_mask: TypeMask::ALL,
             raw_atom_offsets: None,
             decoded_skip: None,
+            raw_skip: None,
             regex_candidate_strings: None,
             literal_candidate_strings: None,
             cached_source_utf8,
@@ -577,6 +608,7 @@ impl<'a> EvaluationContext<'a> {
         self.encoded_string_indices = Arc::clone(&caches.encoded_string_indices);
         self.literal_string_indices = Arc::clone(&caches.literal_string_indices);
         self.flow_call_index = Arc::clone(&caches.flow_call_index);
+        self.call_sites = Arc::clone(&caches.call_sites);
         self.flow_targets = Arc::clone(&caches.flow_targets);
         self.cached_html_comment_free_source = Arc::clone(&caches.html_comment_free_source);
         self.cached_comment_free_source = Arc::clone(&caches.comment_free_source);
@@ -990,6 +1022,7 @@ impl<'a> EvaluationContext<'a> {
             encoded_string_indices: Arc::new(OnceLock::new()),
             literal_string_indices: Arc::new(OnceLock::new()),
             flow_call_index: Arc::new(OnceLock::new()),
+            call_sites: Arc::new(OnceLock::new()),
             flow_targets: Arc::new(OnceLock::new()),
             cached_html_comment_free_source: Arc::new(OnceLock::new()),
             cached_comment_free_source: Arc::new(OnceLock::new()),
@@ -1005,6 +1038,7 @@ impl<'a> EvaluationContext<'a> {
             for_mask: TypeMask::ALL,
             raw_atom_offsets: None,
             decoded_skip: None,
+            raw_skip: None,
             regex_candidate_strings: None,
             literal_candidate_strings: None,
             cached_source_utf8: None,
@@ -1090,6 +1124,16 @@ impl<'a> EvaluationContext<'a> {
         skip: Option<&'a rustc_hash::FxHashMap<usize, &'a str>>,
     ) -> Self {
         self.decoded_skip = skip;
+        self
+    }
+
+    /// Attach the raw-byte skip map (see `raw_skip`).
+    #[must_use]
+    pub(crate) fn with_raw_skip(
+        mut self,
+        skip: Option<&'a rustc_hash::FxHashMap<usize, &'a str>>,
+    ) -> Self {
+        self.raw_skip = skip;
         self
     }
 

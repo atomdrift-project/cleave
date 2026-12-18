@@ -44,6 +44,147 @@ pub(crate) struct DeadException {
     pub(crate) problem: String,
 }
 
+type PatternDfaShard = parking_lot::Mutex<rustc_hash::FxHashMap<String, Vec<Lazy>>>;
+
+struct PatternDfaPool {
+    shards: [PatternDfaShard; 64],
+}
+
+impl PatternDfaPool {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                parking_lot::Mutex::new(rustc_hash::FxHashMap::default())
+            }),
+        }
+    }
+
+    fn shard(&self, pattern: &str) -> &PatternDfaShard {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        pattern.hash(&mut h);
+        &self.shards[(h.finish() as usize) % self.shards.len()]
+    }
+
+    fn checkout(&self, pattern: &str) -> Option<Lazy> {
+        let reused = self
+            .shard(pattern)
+            .lock()
+            .get_mut(pattern)
+            .and_then(Vec::pop);
+        reused.or_else(|| match_language(pattern))
+    }
+
+    fn checkin(&self, pattern: String, lazy_dfa: Lazy) {
+        let mut guard = self.shard(&pattern).lock();
+        let slot = guard.entry(pattern).or_default();
+        if slot.len() < 4 {
+            slot.push(lazy_dfa);
+        }
+        drop(guard);
+    }
+}
+
+type CanApplyShard = parking_lot::Mutex<rustc_hash::FxHashMap<(String, String), Option<bool>>>;
+
+struct CanApplyMemo {
+    shards: [CanApplyShard; 64],
+}
+
+impl CanApplyMemo {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                parking_lot::Mutex::new(rustc_hash::FxHashMap::default())
+            }),
+        }
+    }
+
+    fn shard(&self, pattern: &str, ex_key: &str) -> &CanApplyShard {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        pattern.hash(&mut h);
+        ex_key.hash(&mut h);
+        &self.shards[(h.finish() as usize) % self.shards.len()]
+    }
+
+    fn get(&self, pattern: &str, ex_key: &str) -> Option<Option<bool>> {
+        self.shard(pattern, ex_key)
+            .lock()
+            .get(&(pattern.to_owned(), ex_key.to_owned()))
+            .copied()
+    }
+
+    fn insert(&self, pattern: &str, ex_key: &str, value: Option<bool>) {
+        self.shard(pattern, ex_key)
+            .lock()
+            .insert((pattern.to_owned(), ex_key.to_owned()), value);
+    }
+}
+
+fn exception_cache_key(exception: &NotException) -> String {
+    match exception {
+        NotException::Shorthand(s) => format!("S:{s}"),
+        NotException::Structured(NotExceptionStructured {
+            exact: Some(e),
+            regex: None,
+            substr: None,
+            ..
+        }) => format!("E:{e}"),
+        NotException::Structured(NotExceptionStructured {
+            exact: None,
+            regex: None,
+            substr: Some(s),
+            ..
+        }) => format!("U:{s}"),
+        NotException::Structured(NotExceptionStructured {
+            exact: None,
+            regex: Some(r),
+            substr: None,
+            ..
+        }) => format!("R:{r}"),
+        NotException::Structured(_) => format!("O:{}", exception.shown()),
+    }
+}
+
+fn rule_fact_key(
+    rule: &RuleConditions<'_>,
+) -> crate::capabilities::validation::facts_cache::FactKey {
+    let mut buf = Vec::with_capacity(256);
+    if let Some(rule_nots) = rule.not {
+        buf.extend_from_slice(&(rule_nots.len() as u32).to_le_bytes());
+        for ex in rule_nots {
+            let k = exception_cache_key(ex);
+            buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            buf.extend_from_slice(k.as_bytes());
+        }
+    } else {
+        buf.extend_from_slice(&0u32.to_le_bytes());
+    }
+    buf.extend_from_slice(&(rule.conditions.len() as u32).to_le_bytes());
+    for &cond in &rule.conditions {
+        let tn = cond.type_name();
+        buf.extend_from_slice(&(tn.len() as u32).to_le_bytes());
+        buf.extend_from_slice(tn.as_bytes());
+        buf.push(u8::from(takes_rule_not(cond)));
+        if let Some((pattern, own)) = matcher(cond) {
+            buf.push(1);
+            buf.extend_from_slice(&(pattern.len() as u32).to_le_bytes());
+            buf.extend_from_slice(pattern.as_bytes());
+            let own_slice = own.map_or(&[][..], Vec::as_slice);
+            buf.extend_from_slice(&(own_slice.len() as u32).to_le_bytes());
+            for ex in own_slice {
+                let k = exception_cache_key(ex);
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+            }
+        } else {
+            buf.push(0);
+        }
+    }
+    crate::capabilities::validation::facts_cache::key("dead-regex-exceptions-v1", &[&buf])
+}
+
 /// Every regex or `word:` condition, wherever it sits, whose `not:`
 /// exceptions are dead or exclude every match, and every rule-level `not:`
 /// that applies to none of its rule's matches.
@@ -73,17 +214,24 @@ pub(crate) fn find_dead_regex_exceptions(
         let rule_nots = r.not.map_or(0, <[NotException]>::len);
         std::cmp::Reverse(own_nots + rule_nots * r.conditions.len())
     });
+    let facts = crate::capabilities::validation::facts_cache::active();
+    let memo = CanApplyMemo::new();
+    let pool = PatternDfaPool::new();
     targets
         .par_iter()
         .with_max_len(1)
         .flat_map_iter(|rule| {
-            rule_problems(rule)
-                .into_iter()
-                .map(|problem| DeadException {
-                    rule: rule.id.to_owned(),
-                    file: rule.file.display().to_string(),
-                    problem,
-                })
+            let problems = match &facts {
+                Some(facts) => {
+                    facts.memoized(rule_fact_key(rule), || rule_problems(rule, &memo, &pool))
+                }
+                None => rule_problems(rule, &memo, &pool),
+            };
+            problems.into_iter().map(|problem| DeadException {
+                rule: rule.id.to_owned(),
+                file: rule.file.display().to_string(),
+                problem,
+            })
         })
         .collect()
 }
@@ -214,7 +362,11 @@ fn takes_rule_not(condition: &Condition) -> bool {
 /// What is wrong with one rule's exceptions. A condition's own `not:` is
 /// judged against that condition's matches; a rule-level `not:` applies to
 /// every leg that takes it, so it is dead only when it can apply to none.
-fn rule_problems(rule: &RuleConditions<'_>) -> Vec<String> {
+fn rule_problems(
+    rule: &RuleConditions<'_>,
+    memo: &CanApplyMemo,
+    pool: &PatternDfaPool,
+) -> Vec<String> {
     let rule_not: Vec<&NotException> = rule.not.into_iter().flatten().collect();
     // Per rule-level exception: `Some(false)` while no leg it applies to was
     // found to admit it, `Some(true)` once one does, `None` when some leg
@@ -233,13 +385,23 @@ fn rule_problems(rule: &RuleConditions<'_>) -> Vec<String> {
             if own.is_empty() && inherited.is_empty() {
                 return Some(());
             }
-            let mut matched = match_language(&pattern)?;
-            problems.extend(leg_problems(&pattern, &mut matched, &own, inherited));
+            let mut matched = pool.checkout(&pattern)?;
+            let mut prefixes: Option<Vec<LazyStateID>> = None;
+            problems.extend(leg_problems(
+                &pattern,
+                &mut matched,
+                &mut prefixes,
+                &own,
+                inherited,
+                memo,
+            ));
             for (state, exception) in applies.iter_mut().zip(inherited) {
                 if *state == Some(false) {
-                    *state = can_apply(&mut matched, exception);
+                    *state =
+                        can_apply_cached(&pattern, &mut matched, &mut prefixes, exception, memo);
                 }
             }
+            pool.checkin(pattern.clone(), matched);
             if !inherited.is_empty() {
                 judged_against.push(pattern);
             }
@@ -351,15 +513,35 @@ fn matcher(condition: &Condition) -> Option<(String, Option<&Vec<NotException>>)
 /// What is wrong with one condition's exceptions: each of its `own` that can
 /// never apply, or, when none is dead, `own` and `inherited` together
 /// excluding every match.
+fn can_apply_cached(
+    pattern: &str,
+    matched: &mut Lazy,
+    prefixes: &mut Option<Vec<LazyStateID>>,
+    exception: &NotException,
+    memo: &CanApplyMemo,
+) -> Option<bool> {
+    let ex_key = exception_cache_key(exception);
+    if let Some(cached) = memo.get(pattern, &ex_key) {
+        return cached;
+    }
+    let outcome = can_apply(matched, prefixes, exception);
+    memo.insert(pattern, &ex_key, outcome);
+    outcome
+}
+
 fn leg_problems(
     pattern: &str,
     matched: &mut Lazy,
+    prefixes: &mut Option<Vec<LazyStateID>>,
     own: &[&NotException],
     inherited: &[&NotException],
+    memo: &CanApplyMemo,
 ) -> Vec<String> {
     let problems: Vec<String> = own
         .iter()
-        .filter(|exception| can_apply(matched, exception) == Some(false))
+        .filter(|exception| {
+            can_apply_cached(pattern, matched, prefixes, exception, memo) == Some(false)
+        })
         .map(|exception| dead_message(exception, pattern))
         .collect();
     if !problems.is_empty() {
@@ -535,9 +717,10 @@ fn can_reach_accept(matched: &mut Lazy, start_state: LazyStateID) -> Option<bool
         .collect();
     let mut seen = rustc_hash::FxHashSet::default();
     seen.insert(start_state);
-    let mut stack = vec![start_state];
+    let mut queue = std::collections::VecDeque::with_capacity(32);
+    queue.push_back(start_state);
     let mut budget = 64_000usize;
-    while let Some(state) = stack.pop() {
+    while let Some(state) = queue.pop_front() {
         budget = budget.checked_sub(1)?;
         for &byte in &alphabet {
             let next = matched.next(state, byte)?;
@@ -548,7 +731,7 @@ fn can_reach_accept(matched: &mut Lazy, start_state: LazyStateID) -> Option<bool
                 return Some(true);
             }
             if seen.insert(next) {
-                stack.push(next);
+                queue.push_back(next);
             }
         }
     }
@@ -581,23 +764,71 @@ fn try_match_needle_from(
     Some(state)
 }
 
+/// Up to 16 shallow reachable states from `matched.start()`, computed lazily
+/// only when a direct probe at `start_a` fails.
+fn reachable_prefix_states(matched: &mut Lazy) -> Vec<LazyStateID> {
+    let Some(start) = matched.start() else {
+        return Vec::new();
+    };
+    let mut seen_classes = rustc_hash::FxHashSet::default();
+    let alphabet: Vec<u8> = (0..=127u8)
+        .filter(|&byte| seen_classes.insert(matched.dfa.byte_classes().get(byte)))
+        .collect();
+    let mut visited = rustc_hash::FxHashSet::default();
+    visited.insert(start);
+    let mut out = Vec::with_capacity(16);
+    out.push(start);
+    let mut idx = 0usize;
+    while idx < out.len() && out.len() < 16 {
+        let state = out[idx];
+        idx += 1;
+        for &byte in &alphabet {
+            let Some(next) = matched.next(state, byte) else {
+                return out;
+            };
+            if next.is_dead() || next.is_quit() {
+                continue;
+            }
+            if visited.insert(next) {
+                out.push(next);
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Lockstep walk of `matched` against an ASCII substring KMP automaton. Exact
 /// equivalent of `walk(matched, containing(...), ...)` without compiling a
 /// regex NFA/DFA or running `remaining_bytes` BFS.
-fn walk_kmp(matched: &mut Lazy, kmp: &AsciiKmp) -> Option<bool> {
+fn walk_kmp(
+    matched: &mut Lazy,
+    prefixes: &mut Option<Vec<LazyStateID>>,
+    kmp: &AsciiKmp,
+) -> Option<bool> {
     use std::cmp::Reverse;
     let start_a = matched.start()?;
     let target = kmp.needle.len();
     if target == 0 {
         return can_reach_accept(matched, start_a);
     }
-    // Fast probe: most live substring exceptions match directly from start
-    // (or after a short prefix). Settling here avoids building the product
-    // alphabet and determinizing all 20-40 byte classes at every state.
+    // Fast probe at start state first (zero extra determinization).
     if let Some(end) = try_match_needle_from(matched, start_a, kmp)
         && can_reach_accept(matched, end) == Some(true)
     {
         return Some(true);
+    }
+    // Lazily probe up to 15 shallow prefix states before building the full
+    // product alphabet and priority queue.
+    let states = prefixes.get_or_insert_with(|| reachable_prefix_states(matched));
+    for &q in states.iter().skip(1) {
+        if let Some(end) = try_match_needle_from(matched, q, kmp)
+            && can_reach_accept(matched, end) == Some(true)
+        {
+            return Some(true);
+        }
     }
     let mut seen_classes = rustc_hash::FxHashSet::default();
     let alphabet: Vec<u8> = (0..=255u8)
@@ -799,7 +1030,11 @@ fn extract_ascii_branch_literal(hir: &Hir) -> Option<AsciiBranchLiteral> {
     })
 }
 
-fn can_apply_ascii_branch(matched: &mut Lazy, lit: &AsciiBranchLiteral) -> Option<bool> {
+fn can_apply_ascii_branch(
+    matched: &mut Lazy,
+    prefixes: &mut Option<Vec<LazyStateID>>,
+    lit: &AsciiBranchLiteral,
+) -> Option<bool> {
     if lit.anchored_start {
         // Walk prefix directly from start state. For CI letters, branch over
         // lower/upper (typically 1 active path in `matched`).
@@ -849,7 +1084,7 @@ fn can_apply_ascii_branch(matched: &mut Lazy, lit: &AsciiBranchLiteral) -> Optio
     }
     if !lit.anchored_end {
         let kmp = AsciiKmp::new(&lit.bytes, lit.case_insensitive);
-        return walk_kmp(matched, &kmp);
+        return walk_kmp(matched, prefixes, &kmp);
     }
     None
 }
@@ -916,7 +1151,11 @@ fn containing_hir(branch: &Hir, utf8: bool) -> Option<Lazy> {
 
 /// Whether `exception` applies to some string in `matched`; `None` when the
 /// automata cannot settle it.
-fn can_apply(matched: &mut Lazy, exception: &NotException) -> Option<bool> {
+fn can_apply(
+    matched: &mut Lazy,
+    prefixes: &mut Option<Vec<LazyStateID>>,
+    exception: &NotException,
+) -> Option<bool> {
     match exception {
         // Exact exception: simply test whether `matched` accepts `text` whole.
         NotException::Structured(NotExceptionStructured {
@@ -940,7 +1179,7 @@ fn can_apply(matched: &mut Lazy, exception: &NotException) -> Option<bool> {
             ..
         }) if text.is_ascii() && !text.is_empty() => {
             let kmp = AsciiKmp::new(text.as_bytes(), true);
-            walk_kmp(matched, &kmp)
+            walk_kmp(matched, prefixes, &kmp)
         }
         NotException::Structured(NotExceptionStructured {
             regex: Some(regex), ..
@@ -977,7 +1216,7 @@ fn can_apply(matched: &mut Lazy, exception: &NotException) -> Option<bool> {
             literal_branches.sort_by_key(|(lit, _)| lit.bytes.len());
             let mut any_uncertain = false;
             for (lit, branch) in literal_branches {
-                match can_apply_ascii_branch(matched, &lit) {
+                match can_apply_ascii_branch(matched, prefixes, &lit) {
                     Some(true) => return Some(true),
                     Some(false) => continue,
                     None => complex_branches.push(branch),
@@ -1267,7 +1506,7 @@ fn lazy(dfa: dfa::DFA) -> Lazy {
 fn dfa_config() -> dfa::Config {
     dfa::Config::new()
         .match_kind(regex_automata::MatchKind::All)
-        .cache_capacity(1 << 24)
+        .cache_capacity(4 << 20)
         .minimum_cache_clear_count(Some(0))
 }
 

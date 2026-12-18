@@ -102,8 +102,12 @@ pub(super) fn build(
         .set_language(&original.language())
         .map_err(|_language_error| ViewError::ParseChanged)?;
     let mut interrupted = None;
+    let mut parse_steps = 0usize;
     let mut progress = |_state: &tree_sitter::ParseState| {
-        if let Err(reason) = stopped() {
+        parse_steps += 1;
+        if (cpu_budget.is_zero() || parse_steps.is_multiple_of(64))
+            && let Err(reason) = stopped()
+        {
             interrupted = Some(reason);
             ControlFlow::Break(())
         } else {

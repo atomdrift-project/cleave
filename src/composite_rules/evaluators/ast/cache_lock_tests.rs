@@ -16,12 +16,15 @@ fn ast_cache_hit_does_not_wait_for_compiler() {
     let query = tree_sitter::Query::new(&language, pattern).unwrap();
     let compiled = Arc::new(CompiledAstQuery {
         literals: RequiredLiterals::of(&query, pattern),
+        required_kind_ids: RequiredNodes::of(&language, &query, pattern)
+            .common_required_kind_ids(&language),
         nodes: RequiredNodes::of(&language, &query, pattern),
         subqueries: RequiredSubqueries::default(),
         ignore_comments: false,
         has_match_predicates: false,
         deferred: DeferredPredicates::of(&query, pattern),
-        root_kinds: per_root_kinds(&language, &query, pattern),
+        root_kinds: roots::per_root_kinds(&language, &query, pattern),
+        sibling_kinds: None,
         anchors: None,
         anchor_checks: std::sync::atomic::AtomicU32::new(0),
         multi_wildcard: false,

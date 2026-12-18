@@ -13,6 +13,8 @@
 //! that did not happen.
 
 use crate::capabilities::indexes::StringMatchIndex;
+use crate::composite_rules::condition::{Engine, shared_node_match};
+use crate::composite_rules::regex_scratch::with_batch_cache;
 use std::sync::Arc;
 use tree_sitter::{CaptureQuantifier, Query};
 
@@ -371,7 +373,7 @@ enum NodePredicateValue {
     Present,
     Exact(String),
     OneOf(Box<[Box<str>]>),
-    Regex(regex::bytes::Regex),
+    Regex(Arc<Engine>),
 }
 
 /// A whole-node regex with a small finite language can use the same hash
@@ -606,15 +608,12 @@ impl RequiredNodes {
                             }
                             let predicate = match op {
                                 Op::Eq => NodePredicateValue::Exact(arg),
-                                // The tree-sitter Rust binding uses this same regex engine
-                                // and flags for #match?. Failed compilation cannot gate.
+                                // A pattern that does not compile cannot gate.
                                 Op::Match => {
                                     if let Some(literals) = whole_node_literals(&arg) {
                                         NodePredicateValue::OneOf(literals)
                                     } else {
-                                        NodePredicateValue::Regex(
-                                            regex::bytes::Regex::new(&arg).ok()?,
-                                        )
+                                        NodePredicateValue::Regex(shared_node_match(&arg)?)
                                     }
                                 }
                             };
@@ -676,6 +675,31 @@ impl RequiredNodes {
         self.0.is_empty() || (0..self.0.len()).any(|pattern| self.pattern_may_match(pattern, index))
     }
 
+    /// Named non-supertype `kind_id`s required by *every* pattern in this query.
+    pub(super) fn common_required_kind_ids(&self, language: &tree_sitter::Language) -> Box<[u16]> {
+        let Some((first, rest)) = self.0.split_first() else {
+            return Box::new([]);
+        };
+        let to_id = |kind: &str| -> Option<u16> {
+            if kind == "pair:key" || kind == "_" {
+                return None;
+            }
+            let id = language.id_for_node_kind(kind, true);
+            (language.node_kind_for_id(id) == Some(kind) && !language.node_kind_is_supertype(id))
+                .then_some(id)
+        };
+        let mut common: Vec<u16> = first.iter().filter_map(|p| to_id(&p.kind)).collect();
+        common.sort_unstable();
+        common.dedup();
+        for pat in rest {
+            common.retain(|&id| pat.iter().any(|p| to_id(&p.kind) == Some(id)));
+            if common.is_empty() {
+                break;
+            }
+        }
+        common.into_boxed_slice()
+    }
+
     pub(super) fn pattern_may_match(&self, pattern: usize, index: &NodeTextIndex<'_>) -> bool {
         self.0.get(pattern).is_none_or(|pattern| {
             pattern.iter().all(|p| {
@@ -691,8 +715,14 @@ impl RequiredNodes {
                     NodePredicateValue::OneOf(literals) => literals
                         .iter()
                         .any(|literal| values.contains(literal.as_ref())),
+                    // One lease of the regex's scratch for every value.
                     NodePredicateValue::Regex(regex) => {
-                        values.iter().any(|v| regex.is_match(v.as_bytes()))
+                        with_batch_cache(regex.id, &regex.re, |cache| {
+                            values.iter().any(|v| {
+                                let input = regex_automata::Input::new(v.as_bytes()).earliest(true);
+                                regex.re.search_half_with(cache, &input).is_some()
+                            })
+                        })
                     }
                 }
             })
@@ -747,20 +777,9 @@ fn query_token_spans(source: &str) -> Vec<(&str, usize, usize)> {
     tokens
 }
 
-/// The named node kind each pattern of `source` is rooted at, when every
-/// pattern is one node pattern, optionally captured and optionally grouped
-/// with predicates, as in `(call_expression ...) @call` or
-/// `((identifier) @id (#match? @id "x"))`. Such a query can run once per node
-/// of those kinds instead of once over the whole tree (see
-/// `eval_ast_query_once`). `None` for anything else -- sibling patterns,
-/// alternation or wildcard roots, anonymous roots, quantified roots -- and
-/// for syntax this reader does not understand: unknown shapes get the whole
-/// tree walk, never a root set that could miss a match.
-pub(super) fn pattern_root_kinds(source: &str) -> Option<Vec<&str>> {
-    let tokens = query_tokens(source);
-    if tokens.is_empty() {
-        return None;
-    }
+/// Where each bracket of `tokens` closes, by the index it opens at. `None`
+/// when they do not balance.
+fn bracket_closes(tokens: &[&str]) -> Option<Vec<usize>> {
     let mut closes = vec![usize::MAX; tokens.len()];
     let mut stack = Vec::new();
     for (i, &token) in tokens.iter().enumerate() {
@@ -770,77 +789,147 @@ pub(super) fn pattern_root_kinds(source: &str) -> Option<Vec<&str>> {
             _ => {}
         }
     }
-    if !stack.is_empty() {
+    stack.is_empty().then_some(closes)
+}
+
+/// The index past the captures at `i`.
+fn after_captures(tokens: &[&str], mut i: usize) -> usize {
+    while tokens.get(i).is_some_and(|t| t.starts_with('@')) {
+        i += 1;
+    }
+    i
+}
+
+/// Whether the token at `i` repeats what precedes it or makes it optional.
+fn is_quantifier(tokens: &[&str], i: usize) -> bool {
+    matches!(tokens.get(i), Some(&"?" | &"*" | &"+"))
+}
+
+/// The node kind the list opening at `open` names, unless it is a wildcard, a
+/// group, a predicate, or syntax this reader does not know.
+fn named_kind<'a>(tokens: &[&'a str], open: usize) -> Option<&'a str> {
+    let head = *tokens.get(open + 1)?;
+    (head != "_" && !head.is_empty() && head.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .then_some(head)
+}
+
+fn is_predicate(tokens: &[&str], open: usize) -> bool {
+    tokens.get(open + 1).is_some_and(|t| t.starts_with('#'))
+}
+
+/// The named node kinds the patterns of `source` are rooted at, when every
+/// pattern is one node pattern or an alternation of them, optionally captured
+/// and optionally grouped with predicates, as in `(call_expression ...) @call`
+/// or `([(identifier) (string)] @id (#match? @id "x"))`. Such a query can run
+/// once per node of those kinds instead of once over the whole tree (see
+/// `eval_ast_query_once`). `None` for anything else -- sibling patterns,
+/// wildcard roots, anonymous roots, quantified roots -- and for syntax this
+/// reader does not understand: unknown shapes get the whole tree walk, never
+/// a root set that could miss a match.
+pub(super) fn pattern_root_kinds(source: &str) -> Option<Vec<&str>> {
+    let tokens = query_tokens(source);
+    if tokens.is_empty() {
         return None;
     }
-    // A pattern's optional captures, then a quantifier that would make it
-    // a sibling sequence rather than one node.
-    let after_captures = |mut i: usize| {
-        while tokens.get(i).is_some_and(|t| t.starts_with('@')) {
-            i += 1;
-        }
-        i
-    };
-    let quantified = |i: usize| matches!(tokens.get(i), Some(&"?" | &"*" | &"+"));
-    fn root_of_list<'a>(
+    let closes = bracket_closes(&tokens)?;
+    /// Add the kinds the list opening at `open` can be rooted at.
+    fn add_roots<'a>(
         tokens: &[&'a str],
         closes: &[usize],
         open: usize,
-        after_captures: &dyn Fn(usize) -> usize,
-        quantified: &dyn Fn(usize) -> bool,
-    ) -> Option<&'a str> {
-        let head = *tokens.get(open + 1)?;
-        if head != "(" {
-            return (head != "_"
-                && !head.is_empty()
-                && head.chars().all(|c| c.is_alphanumeric() || c == '_'))
-            .then_some(head);
+        kinds: &mut Vec<&'a str>,
+    ) -> Option<()> {
+        let alternation = tokens[open] == "[";
+        if !alternation && !matches!(tokens.get(open + 1), Some(&"(" | &"[")) {
+            kinds.push(named_kind(tokens, open)?);
+            return Some(());
         }
-        // A group: exactly one node pattern beside its predicates.
-        let close = closes[open];
-        let mut root = None;
+        // An alternation's branches, or a group: exactly one node pattern
+        // beside its predicates.
+        let mut nodes = 0;
         let mut i = open + 1;
-        while i < close {
-            let token = tokens[i];
-            if token == "(" {
-                let inner_close = closes[i];
-                if tokens.get(i + 1).is_some_and(|t| t.starts_with('#')) {
-                    i = inner_close + 1;
-                    continue;
-                }
-                if root.is_some() {
-                    return None;
-                }
-                root = Some(root_of_list(tokens, closes, i, after_captures, quantified)?);
-                i = after_captures(inner_close + 1);
-                if quantified(i) {
-                    return None;
-                }
+        while i < closes[open] {
+            if !matches!(tokens[i], "(" | "[") {
+                return None;
+            }
+            if is_predicate(tokens, i) {
+                i = closes[i] + 1;
                 continue;
             }
-            return None;
+            nodes += 1;
+            if nodes > 1 && !alternation {
+                return None;
+            }
+            add_roots(tokens, closes, i, kinds)?;
+            i = after_captures(tokens, closes[i] + 1);
+            if is_quantifier(tokens, i) {
+                return None;
+            }
         }
-        root
+        (nodes > 0).then_some(())
     }
     let mut kinds = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
-        if tokens[i] != "(" {
+        if !matches!(tokens[i], "(" | "[") {
             return None;
         }
-        kinds.push(root_of_list(
-            &tokens,
-            &closes,
-            i,
-            &after_captures,
-            &quantified,
-        )?);
-        i = after_captures(closes[i] + 1);
-        if quantified(i) {
+        add_roots(&tokens, &closes, i, &mut kinds)?;
+        i = after_captures(&tokens, closes[i] + 1);
+        if is_quantifier(&tokens, i) {
             return None;
         }
     }
     Some(kinds)
+}
+
+/// For each pattern of `source`, the named kinds of which every match has a
+/// node among its siblings, when every pattern is a group of two or more
+/// siblings, as in `((comment) . (call_expression) @call (#eq? ...))`. The
+/// siblings share a parent, so the query can run under the parents of one
+/// such kind. Optional siblings and alternations name nothing. `None` for any
+/// other shape, and when a pattern names no kind.
+pub(super) fn pattern_sibling_kinds(source: &str) -> Option<Vec<Vec<&str>>> {
+    let tokens = query_tokens(source);
+    let closes = bracket_closes(&tokens)?;
+    let mut patterns = Vec::new();
+    let mut open = 0;
+    while open < tokens.len() {
+        if tokens[open] != "(" {
+            return None;
+        }
+        let mut kinds = Vec::new();
+        let mut siblings = 0;
+        let mut i = open + 1;
+        while i < closes[open] {
+            match tokens[i] {
+                "." => i += 1,
+                "(" if is_predicate(&tokens, i) => i = closes[i] + 1,
+                "(" | "[" => {
+                    siblings += 1;
+                    let after = after_captures(&tokens, closes[i] + 1);
+                    let optional = matches!(tokens.get(after), Some(&"?" | &"*"));
+                    if tokens[i] == "("
+                        && !optional
+                        && let Some(kind) = named_kind(&tokens, i)
+                    {
+                        kinds.push(kind);
+                    }
+                    i = after + usize::from(is_quantifier(&tokens, after));
+                }
+                _ => return None,
+            }
+        }
+        if siblings < 2 || kinds.is_empty() {
+            return None;
+        }
+        patterns.push(kinds);
+        open = after_captures(&tokens, closes[open] + 1);
+        if is_quantifier(&tokens, open) {
+            return None;
+        }
+    }
+    (!patterns.is_empty()).then_some(patterns)
 }
 
 /// Necessary named node kinds, even when the query does not capture them.

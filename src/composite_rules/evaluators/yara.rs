@@ -504,6 +504,174 @@ fn mandatory_hex_atoms(segments: &[HexSegment]) -> Option<Vec<HexAtom<'_>>> {
     best
 }
 
+#[derive(Clone, Debug)]
+struct OwnedHexAtom {
+    bytes: Box<[u8]>,
+    prefix_min: usize,
+    prefix_max: usize,
+}
+
+impl OwnedHexAtom {
+    fn as_borrowed(&self) -> HexAtom<'_> {
+        HexAtom {
+            bytes: &self.bytes,
+            prefix_min: self.prefix_min,
+            prefix_max: self.prefix_max,
+        }
+    }
+}
+
+const MAX_SYNTH_HEX_ATOMS: usize = 24;
+
+fn segment_exact_strings(segment: &HexSegment) -> Option<Vec<Vec<u8>>> {
+    match segment {
+        HexSegment::Bytes(b) if !b.is_empty() => Some(vec![b.clone()]),
+        HexSegment::ByteSet(bs) if !bs.is_empty() && bs.len() <= MAX_SYNTH_HEX_ATOMS => {
+            Some(bs.iter().map(|&b| vec![b]).collect())
+        }
+        HexSegment::Alternative(branches)
+            if !branches.is_empty() && branches.len() <= MAX_SYNTH_HEX_ATOMS =>
+        {
+            let mut out = Vec::new();
+            for branch in branches {
+                let branch_strs = sequence_exact_strings(branch)?;
+                if out.len() + branch_strs.len() > MAX_SYNTH_HEX_ATOMS {
+                    return None;
+                }
+                out.extend(branch_strs);
+            }
+            out.sort_unstable();
+            out.dedup();
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn sequence_exact_strings(segments: &[HexSegment]) -> Option<Vec<Vec<u8>>> {
+    let mut acc: Vec<Vec<u8>> = vec![Vec::new()];
+    for seg in segments {
+        let next = segment_exact_strings(seg)?;
+        if acc.len().saturating_mul(next.len()) > MAX_SYNTH_HEX_ATOMS {
+            return None;
+        }
+        let mut combined = Vec::with_capacity(acc.len() * next.len());
+        for prefix in &acc {
+            for suffix in &next {
+                let mut v = Vec::with_capacity(prefix.len() + suffix.len());
+                v.extend_from_slice(prefix);
+                v.extend_from_slice(suffix);
+                combined.push(v);
+            }
+        }
+        combined.sort_unstable();
+        combined.dedup();
+        acc = combined;
+    }
+    (!acc.is_empty() && acc.iter().all(|b| !b.is_empty())).then_some(acc)
+}
+
+/// Collapse superstring atoms in a disjunctive set: if `longer` contains
+/// `shorter` at offset `k`, widening `shorter`'s prefix bounds by `k` covers
+/// every occurrence of `longer` with fewer `memmem` passes.
+fn collapse_superstring_hex_atoms(mut atoms: Vec<OwnedHexAtom>) -> Vec<OwnedHexAtom> {
+    atoms.sort_unstable_by(|a, b| {
+        a.bytes
+            .len()
+            .cmp(&b.bytes.len())
+            .then_with(|| a.bytes.cmp(&b.bytes))
+    });
+    let mut kept: Vec<OwnedHexAtom> = Vec::with_capacity(atoms.len());
+    'outer: for cand in atoms {
+        for existing in &mut kept {
+            if let Some(rel) = memchr::memmem::find(&cand.bytes, &existing.bytes) {
+                existing.prefix_min = existing.prefix_min.min(cand.prefix_min + rel);
+                existing.prefix_max = existing.prefix_max.max(cand.prefix_max + rel);
+                continue 'outer;
+            }
+        }
+        kept.push(cand);
+    }
+    kept
+}
+
+fn mandatory_owned_hex_atoms(segments: &[HexSegment]) -> Option<Vec<OwnedHexAtom>> {
+    let rank = |atoms: &[OwnedHexAtom]| {
+        (
+            atoms.iter().map(|a| a.bytes.len()).min().unwrap_or(0),
+            std::cmp::Reverse(atoms.len()),
+        )
+    };
+    let mut best: Option<Vec<OwnedHexAtom>> = mandatory_hex_atoms(segments).map(|atoms| {
+        atoms
+            .into_iter()
+            .map(|a| OwnedHexAtom {
+                bytes: a.bytes.into(),
+                prefix_min: a.prefix_min,
+                prefix_max: a.prefix_max,
+            })
+            .collect()
+    });
+
+    let mut prefixes = Vec::with_capacity(segments.len());
+    let (mut p_min, mut p_max) = (0usize, 0usize);
+    for seg in segments {
+        prefixes.push((p_min, p_max));
+        let (lo, hi) = segment_length_bounds(seg);
+        p_min += lo;
+        p_max += hi;
+    }
+
+    for i in 0..segments.len() {
+        let Some(mut acc) = segment_exact_strings(&segments[i]) else {
+            continue;
+        };
+        let (start_min, start_max) = prefixes[i];
+        let mut consider = |strings: &[Vec<u8>]| {
+            let candidate = collapse_superstring_hex_atoms(
+                strings
+                    .iter()
+                    .map(|b| OwnedHexAtom {
+                        bytes: b.clone().into_boxed_slice(),
+                        prefix_min: start_min,
+                        prefix_max: start_max,
+                    })
+                    .collect(),
+            );
+            if !candidate.is_empty()
+                && best
+                    .as_ref()
+                    .is_none_or(|curr| rank(&candidate) > rank(curr))
+            {
+                best = Some(candidate);
+            }
+        };
+        consider(&acc);
+        for seg in &segments[i + 1..] {
+            let Some(next) = segment_exact_strings(seg) else {
+                break;
+            };
+            if acc.len().saturating_mul(next.len()) > MAX_SYNTH_HEX_ATOMS {
+                break;
+            }
+            let mut combined = Vec::with_capacity(acc.len() * next.len());
+            for prefix in &acc {
+                for suffix in &next {
+                    let mut v = Vec::with_capacity(prefix.len() + suffix.len());
+                    v.extend_from_slice(prefix);
+                    v.extend_from_slice(suffix);
+                    combined.push(v);
+                }
+            }
+            combined.sort_unstable();
+            combined.dedup();
+            acc = combined;
+            consider(&acc);
+        }
+    }
+    best
+}
+
 /// Extract a sound set of mandatory fixed-byte atoms (`>= 4` bytes each,
 /// excluding uniform padding runs like `00 00 00 00`) for prefiltering unpinned
 /// `Condition::Hex` traits across a file. If `Some(atoms)` is returned, any
@@ -516,13 +684,13 @@ pub(crate) fn extract_hex_gate_atoms(pattern: &str) -> Option<Vec<Vec<u8>>> {
     }
     let is_useful = |bytes: &[u8]| bytes.len() >= 4 && !bytes.iter().all(|&b| b == bytes[0]);
     let top = extract_best_atom(&segments);
-    let stronger = mandatory_hex_atoms(&segments).filter(|atoms| {
+    let stronger = mandatory_owned_hex_atoms(&segments).filter(|atoms| {
         !atoms.is_empty()
-            && atoms.iter().all(|a| is_useful(a.bytes))
+            && atoms.iter().all(|a| is_useful(&a.bytes))
             && top.is_none_or(|t| atoms.iter().all(|a| a.bytes.len() > t.len()))
     });
     if let Some(atoms) = stronger {
-        let mut out: Vec<Vec<u8>> = atoms.into_iter().map(|a| a.bytes.to_vec()).collect();
+        let mut out: Vec<Vec<u8>> = atoms.into_iter().map(|a| a.bytes.into_vec()).collect();
         out.sort_unstable();
         out.dedup();
         return Some(out);
@@ -591,20 +759,28 @@ fn match_pattern_at(data: &[u8], pos: usize, segments: &[HexSegment]) -> bool {
 }
 
 fn match_pattern_sequence(data: &[u8], pos: usize, segments: &[HexSegment]) -> bool {
+    match_sequence_then(data, pos, segments, &mut |_| true)
+}
+
+fn match_sequence_then(
+    data: &[u8],
+    pos: usize,
+    segments: &[HexSegment],
+    cont: &mut dyn FnMut(usize) -> bool,
+) -> bool {
     let Some((segment, rest)) = segments.split_first() else {
-        return true;
+        return cont(pos);
     };
 
     match segment {
         HexSegment::Bytes(bytes) => {
-            if pos + bytes.len() > data.len() || &data[pos..pos + bytes.len()] != bytes.as_slice() {
-                return false;
-            }
-            match_pattern_sequence(data, pos + bytes.len(), rest)
+            pos + bytes.len() <= data.len()
+                && &data[pos..pos + bytes.len()] == bytes.as_slice()
+                && match_sequence_then(data, pos + bytes.len(), rest, cont)
         }
-        HexSegment::Wildcard => pos < data.len() && match_pattern_sequence(data, pos + 1, rest),
+        HexSegment::Wildcard => pos < data.len() && match_sequence_then(data, pos + 1, rest, cont),
         HexSegment::Gap { min, max } => {
-            (*min..=*max).any(|gap_len| match_pattern_sequence(data, pos + gap_len, rest))
+            (*min..=*max).any(|gap_len| match_sequence_then(data, pos + gap_len, rest, cont))
         }
         HexSegment::NibbleMask {
             high_mask,
@@ -614,29 +790,29 @@ fn match_pattern_sequence(data: &[u8], pos: usize, segments: &[HexSegment]) -> b
             let mask = high_mask | low_mask;
             pos < data.len()
                 && (data[pos] & mask) == *value
-                && match_pattern_sequence(data, pos + 1, rest)
+                && match_sequence_then(data, pos + 1, rest, cont)
         }
         HexSegment::NotByte { mask, value } => {
             pos < data.len()
                 && (data[pos] & mask) != *value
-                && match_pattern_sequence(data, pos + 1, rest)
+                && match_sequence_then(data, pos + 1, rest, cont)
         }
         HexSegment::ByteSet(bytes) => {
             pos < data.len()
                 && bytes.contains(&data[pos])
-                && match_pattern_sequence(data, pos + 1, rest)
+                && match_sequence_then(data, pos + 1, rest, cont)
         }
         HexSegment::NibbleSet(alternatives) => {
             pos < data.len()
                 && alternatives
                     .iter()
                     .any(|(value, mask)| (data[pos] & *mask) == *value)
-                && match_pattern_sequence(data, pos + 1, rest)
+                && match_sequence_then(data, pos + 1, rest, cont)
         }
         HexSegment::Alternative(branches) => branches.iter().any(|branch| {
-            let mut combined = branch.clone();
-            combined.extend_from_slice(rest);
-            match_pattern_sequence(data, pos, &combined)
+            match_sequence_then(data, pos, branch, &mut |end_pos| {
+                match_sequence_then(data, end_pos, rest, cont)
+            })
         }),
     }
 }
@@ -757,6 +933,90 @@ fn hex_match_value(data: &[u8], pos: usize, segments: &[HexSegment], pattern: &s
     }
 }
 
+enum CompiledHexPlan {
+    Empty,
+    Simple(Box<[u8]>),
+    MultiAnchor(Vec<OwnedHexAtom>),
+    SingleAnchor {
+        atom: Box<[u8]>,
+        prefix_min: usize,
+        prefix_max: usize,
+    },
+    Linear,
+}
+
+struct CompiledHex {
+    concrete_bytes: usize,
+    parsed: Result<(Vec<HexSegment>, CompiledHexPlan), String>,
+}
+
+fn compiled_hex(pattern: &str) -> Arc<CompiledHex> {
+    thread_local! {
+        static TLS: std::cell::RefCell<rustc_hash::FxHashMap<Box<str>, Arc<CompiledHex>>> =
+            std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    }
+    if let Some(hit) = TLS.with(|m| m.borrow().get(pattern).cloned()) {
+        return hit;
+    }
+    static GLOBAL: std::sync::LazyLock<
+        parking_lot::RwLock<rustc_hash::FxHashMap<String, Arc<CompiledHex>>>,
+    > = std::sync::LazyLock::new(|| parking_lot::RwLock::new(rustc_hash::FxHashMap::default()));
+    let shared = GLOBAL.read().get(pattern).cloned();
+    if let Some(hit) = shared {
+        TLS.with(|m| m.borrow_mut().insert(Box::from(pattern), Arc::clone(&hit)));
+        return hit;
+    }
+    let concrete_bytes = count_concrete_hex_bytes(pattern);
+    let parsed = parse_hex_pattern(pattern).map(|segments| {
+        let plan = if segments.is_empty() {
+            CompiledHexPlan::Empty
+        } else if is_simple_pattern(&segments) {
+            match &segments[0] {
+                HexSegment::Bytes(b) => CompiledHexPlan::Simple(b.clone().into_boxed_slice()),
+                _ => CompiledHexPlan::Empty,
+            }
+        } else {
+            let top = extract_best_atom(&segments);
+            let stronger = mandatory_owned_hex_atoms(&segments).filter(|atoms| {
+                top.is_none_or(|t| atoms.iter().all(|inner| inner.bytes.len() > t.len()))
+            });
+            if let Some(atoms) = stronger {
+                CompiledHexPlan::MultiAnchor(atoms)
+            } else if let Some(atom) = top {
+                let (prefix_min, prefix_max) = segments
+                    .iter()
+                    .take_while(|s| !matches!(s, HexSegment::Bytes(b) if b.as_slice() == atom))
+                    .fold((0usize, 0usize), |(lo, hi), s| {
+                        let (s_min, s_max) = segment_length_bounds(s);
+                        (lo + s_min, hi + s_max)
+                    });
+                CompiledHexPlan::SingleAnchor {
+                    atom: atom.into(),
+                    prefix_min,
+                    prefix_max,
+                }
+            } else {
+                CompiledHexPlan::Linear
+            }
+        };
+        (segments, plan)
+    });
+    let built = Arc::new(CompiledHex {
+        concrete_bytes,
+        parsed,
+    });
+    let resolved = GLOBAL
+        .write()
+        .entry(pattern.to_owned())
+        .or_insert_with(|| Arc::clone(&built))
+        .clone();
+    TLS.with(|m| {
+        m.borrow_mut()
+            .insert(Box::from(pattern), Arc::clone(&resolved))
+    });
+    resolved
+}
+
 /// Evaluate hex pattern condition
 ///
 /// Uses YARA-style atom extraction for efficient searching:
@@ -773,34 +1033,27 @@ pub(crate) fn eval_hex<'a>(
     ctx: &EvaluationContext<'a>,
     trait_id: Option<&str>,
 ) -> ConditionResult {
+    let compiled = compiled_hex(pattern);
+
     // Reject short hex patterns unless search space is bounded (~1KB).
-    // Acceptable: offset/offset_range, or section + (section_offset* or small file).
-    // Density constraints (count_min, per_kb_min) are checked at trait level, not here.
-    // A rejection carries a warning (not a silent no-match) so test-match and
-    // test-rules can tell the author why the pattern never fires; `cleave
-    // validate` reports the same floor for unpinned traits at load time.
     {
         let has_pinpoint = location.offset.is_some() || location.offset_range.is_some();
         let has_section_pinpoint = location.section.is_some()
             && (location.section_offset.is_some() || location.section_offset_range.is_some());
-        if !has_pinpoint && !has_section_pinpoint {
-            let concrete_bytes = count_concrete_hex_bytes(pattern);
-            if concrete_bytes < 3 {
-                return ConditionResult {
-                    warnings: vec![AnalysisWarning::HexPatternTooShort {
-                        concrete: concrete_bytes,
-                    }],
-                    ..ConditionResult::no_match()
-                };
-            }
+        if !has_pinpoint && !has_section_pinpoint && compiled.concrete_bytes < 3 {
+            return ConditionResult {
+                warnings: vec![AnalysisWarning::HexPatternTooShort {
+                    concrete: compiled.concrete_bytes,
+                }],
+                ..ConditionResult::no_match()
+            };
         }
     }
 
     let data = ctx.binary_data;
 
-    // Parse the pattern
-    let segments = match parse_hex_pattern(pattern) {
-        Ok(s) => s,
+    let (segments, plan) = match &compiled.parsed {
+        Ok(pair) => pair,
         Err(e) => {
             return ConditionResult {
                 matched: false,
@@ -819,13 +1072,13 @@ pub(crate) fn eval_hex<'a>(
         }
     };
 
-    if segments.is_empty() {
+    if matches!(plan, CompiledHexPlan::Empty) {
         return ConditionResult::no_match();
     }
 
     let accepts = |pos: usize| {
         not.is_none_or(|exceptions| {
-            let value = hex_match_value(data, pos, &segments, pattern);
+            let value = hex_match_value(data, pos, segments, pattern);
             !exceptions.iter().any(|exception| exception.matches(&value))
         })
     };
@@ -833,12 +1086,13 @@ pub(crate) fn eval_hex<'a>(
     let mut matches: Vec<usize> = Vec::new();
     let mut total_count: usize = 0;
 
-    /// Maximum match positions to store for evidence (memory-limited).
-    /// Aligns with MAX_EVIDENCE_PER_TRAIT; counts continue beyond this limit.
     const MAX_STORED_MATCHES: usize = 16;
-    /// Maximum total matches to count for density/count constraints.
-    /// Beyond this we assume the pattern is too broad.
     const MAX_COUNT_MATCHES: usize = 16384;
+    let count_limit = if !super::trait_needs_exact_count() {
+        MAX_EVIDENCE_PER_TRAIT
+    } else {
+        super::trait_count_bound().clamp(MAX_EVIDENCE_PER_TRAIT, MAX_COUNT_MATCHES)
+    };
 
     // Resolve effective range from location constraints
     let (search_start, search_end) = super::resolve_effective_range(location, ctx);
@@ -853,124 +1107,95 @@ pub(crate) fn eval_hex<'a>(
 
     // Handle single-byte offset constraint (optimization)
     if location.offset.is_some() && location.offset_range.is_none() {
-        if match_pattern_at(data, search_start, &segments) && accepts(search_start) {
+        if match_pattern_at(data, search_start, segments) && accepts(search_start) {
             matches.push(search_start);
             total_count = 1;
         }
-    }
-    // Handle search in range or entire file
-    else if is_simple_pattern(&segments) {
-        // Simple pattern: use fast memmem search
-        if let HexSegment::Bytes(bytes) = &segments[0] {
-            let finder = memchr::memmem::Finder::new(bytes);
-            for pos in finder.find_iter(&data[search_start..search_end]) {
-                let pos = search_start + pos;
-                if !accepts(pos) {
-                    continue;
-                }
-                total_count += 1;
-                if matches.len() < MAX_STORED_MATCHES {
-                    matches.push(pos);
-                }
-                if total_count >= MAX_COUNT_MATCHES {
-                    break;
-                }
-            }
-        }
     } else {
-        // Complex pattern: candidate starts come from fixed bytes the pattern
-        // cannot match without.
-        let atom = extract_best_atom(&segments);
-        // The sequence's own fixed bytes can be far weaker than what an
-        // alternative guarantees: `( BF 26 00 00 00 .. | .. ) [0-8] E8` has
-        // one top-level byte, the x86 call opcode, and anchoring on it
-        // verified the pattern at every call in a 30 MB compiler for two
-        // seconds, where each branch's five-byte atom occurs a handful of
-        // times.
-        let stronger = mandatory_hex_atoms(&segments).filter(|atoms| {
-            atom.is_none_or(|top| atoms.iter().all(|inner| inner.bytes.len() > top.len()))
-        });
-        if let Some(atoms) = stronger {
-            let found = anchored_hex_matches(
-                data,
-                search_start,
-                search_end,
-                &segments,
-                &atoms,
-                accepts,
-                MAX_COUNT_MATCHES,
-            );
-            total_count = found.len();
-            matches.extend(found.into_iter().take(MAX_STORED_MATCHES));
-        } else if let Some(atom) = atom {
-            let finder = memchr::memmem::Finder::new(atom);
-
-            // Distance from the pattern start to the chosen atom. A variable gap
-            // BEFORE the atom makes this a RANGE, not a single value: the prefix can
-            // be as short as the sum of gap minimums or as long as the sum of gap
-            // maximums. Back-aligning by the minimum alone (the old behavior) silently
-            // dropped every match whose preceding `[N-M]` gap consumed more than N
-            // bytes — e.g. `44 8D 49 40 [0-8] 41 B8 ..` when the real gap was 5 and the
-            // longest atom (`41 B8 ..`) sits after the gap.
-            let (prefix_min, prefix_max): (usize, usize) = segments
-                .iter()
-                .take_while(|s| !matches!(s, HexSegment::Bytes(b) if b.as_slice() == atom))
-                .fold((0usize, 0usize), |(lo, hi), s| {
-                    let (segment_min, segment_max) = segment_length_bounds(s);
-                    (lo + segment_min, hi + segment_max)
-                });
-
-            // Search for atom, then verify full pattern at every plausible start.
-            // Track seen positions to avoid double-counting.
-            let mut seen_positions = rustc_hash::FxHashSet::default();
-            'atoms: for atom_pos in finder.find_iter(&data[search_start..search_end]) {
-                let abs_atom = search_start + atom_pos;
-                // Candidate pattern starts: abs_atom - prefix_max ..= abs_atom - prefix_min.
-                // (Equal bounds when no variable gap precedes the atom — the common case,
-                // so this stays a single probe and adds no overhead there.)
-                let start_hi = abs_atom.saturating_sub(prefix_min);
-                let start_lo = abs_atom.saturating_sub(prefix_max);
-                for pattern_start in start_lo..=start_hi {
-                    // Ensure candidate position is within our search range.
-                    if pattern_start < search_start || pattern_start >= search_end {
+        match plan {
+            CompiledHexPlan::Empty => {}
+            CompiledHexPlan::Simple(bytes) => {
+                let finder = memchr::memmem::Finder::new(bytes);
+                for pos in finder.find_iter(&data[search_start..search_end]) {
+                    let pos = search_start + pos;
+                    if !accepts(pos) {
                         continue;
                     }
-                    if seen_positions.contains(&pattern_start) {
-                        continue;
-                    }
-                    if match_pattern_at(data, pattern_start, &segments) && accepts(pattern_start) {
-                        seen_positions.insert(pattern_start);
-                        total_count += 1;
-                        if matches.len() < MAX_STORED_MATCHES {
-                            matches.push(pattern_start);
-                        }
-                        if total_count >= MAX_COUNT_MATCHES {
-                            break 'atoms;
-                        }
-                        // One match per atom occurrence: a variable prefix gap could
-                        // otherwise let several starts align to the same atom hit.
-                        continue 'atoms;
-                    }
-                }
-            }
-        } else {
-            // No fixed bytes at all: every position is a candidate.
-            for pos in search_start..search_end {
-                if match_pattern_at(data, pos, &segments) && accepts(pos) {
                     total_count += 1;
                     if matches.len() < MAX_STORED_MATCHES {
                         matches.push(pos);
                     }
-                    if total_count >= MAX_COUNT_MATCHES {
+                    if total_count >= count_limit {
                         break;
+                    }
+                }
+            }
+            CompiledHexPlan::MultiAnchor(owned_atoms) => {
+                let borrowed: Vec<HexAtom<'_>> =
+                    owned_atoms.iter().map(OwnedHexAtom::as_borrowed).collect();
+                let found = anchored_hex_matches(
+                    data,
+                    search_start,
+                    search_end,
+                    segments,
+                    &borrowed,
+                    accepts,
+                    count_limit,
+                );
+                total_count = found.len();
+                matches.extend(found.into_iter().take(MAX_STORED_MATCHES));
+            }
+            CompiledHexPlan::SingleAnchor {
+                atom,
+                prefix_min,
+                prefix_max,
+            } => {
+                let finder = memchr::memmem::Finder::new(atom);
+                let mut seen_positions = rustc_hash::FxHashSet::default();
+                'atoms: for atom_pos in finder.find_iter(&data[search_start..search_end]) {
+                    let abs_atom = search_start + atom_pos;
+                    let start_hi = abs_atom.saturating_sub(*prefix_min);
+                    let start_lo = abs_atom.saturating_sub(*prefix_max);
+                    for pattern_start in start_lo..=start_hi {
+                        if pattern_start < search_start || pattern_start >= search_end {
+                            continue;
+                        }
+                        if seen_positions.contains(&pattern_start) {
+                            continue;
+                        }
+                        if match_pattern_at(data, pattern_start, segments) && accepts(pattern_start)
+                        {
+                            seen_positions.insert(pattern_start);
+                            total_count += 1;
+                            if matches.len() < MAX_STORED_MATCHES {
+                                matches.push(pattern_start);
+                            }
+                            if total_count >= count_limit {
+                                break 'atoms;
+                            }
+                            continue 'atoms;
+                        }
+                    }
+                }
+            }
+            CompiledHexPlan::Linear => {
+                for pos in search_start..search_end {
+                    if match_pattern_at(data, pos, segments) && accepts(pos) {
+                        total_count += 1;
+                        if matches.len() < MAX_STORED_MATCHES {
+                            matches.push(pos);
+                        }
+                        if total_count >= count_limit {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
 
-    // Emit an informational trace if we hit the count limit.
-    let truncated = total_count >= MAX_COUNT_MATCHES;
+    // Emit an informational trace if we hit the exhaustive count limit.
+    let truncated = count_limit == MAX_COUNT_MATCHES && total_count >= MAX_COUNT_MATCHES;
     if truncated {
         if let Some(trait_id_val) = trait_id {
             tracing::info!(
@@ -1022,7 +1247,7 @@ pub(crate) fn eval_hex<'a>(
                     Evidence {
                         method: "hex".to_string(),
                         source: "binary".to_string(),
-                        value: hex_match_value(data, *pos, &segments, pattern),
+                        value: hex_match_value(data, *pos, segments, pattern),
                         location: Some(format!("0x{:x}", pos)),
                         ..Default::default()
                     }

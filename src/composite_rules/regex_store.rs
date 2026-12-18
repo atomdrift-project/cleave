@@ -157,10 +157,9 @@ pub(crate) fn str_budget_bytes() -> usize {
 }
 
 /// Budget for the raw-content (`LeanRegex` byte engine) store.
-/// `CLEAVE_REGEX_RAW_MB` overrides. 512 MiB holds a full rule corpus's raw
-/// engines without evict-and-recompile churn. The str store scales with RAM; this one is flat
-/// because its working set tracks the rule corpus, not the host.
+/// `CLEAVE_REGEX_RAW_MB` overrides. Scales with host RAM like `str_budget_bytes`
+/// so a growing rule corpus (~35k+ raw engines) stays resident without eviction churn.
 pub(crate) fn raw_budget_bytes() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
-    *BYTES.get_or_init(|| env_mb("CLEAVE_REGEX_RAW_MB", 512))
+    *BYTES.get_or_init(|| env_mb("CLEAVE_REGEX_RAW_MB", scaled_default_mb(512)))
 }

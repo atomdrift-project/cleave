@@ -110,6 +110,27 @@ impl YaraEngine {
         }
     }
 
+    /// Approximate compile weight for `bucket` when lazy sources are resident
+    /// in memory; `None` when backed only by `.yrc` cache files. Loop-heavy
+    /// inline rules (`for any` / `for all`) generate large Cranelift WASM
+    /// functions, so weight each loop alongside raw source bytes.
+    fn bucket_compile_weight(&self, bucket: &str) -> Option<usize> {
+        let super::TierSource::Lazy { sources, .. } = &self.source else {
+            return None;
+        };
+        let bucket_sources = sources.get()?.by_tier.get(bucket)?;
+        Some(
+            bucket_sources
+                .lock()
+                .iter()
+                .map(|(_, src)| {
+                    let loops = src.matches("for any").count() + src.matches("for all").count();
+                    src.len() + loops * 4096
+                })
+                .sum(),
+        )
+    }
+
     /// Build every populated bucket that is still cold, on `threads` plain
     /// (non-rayon) threads. For a long-lived worker
     /// this is the startup counterpart of lazy bucket loading: the buckets
@@ -140,11 +161,43 @@ impl YaraEngine {
         if cold.is_empty() {
             return;
         }
-        // The threads sweep them in name order.
         cold.sort_unstable();
+        // Pick one small bucket first to pay yara-x's one-time `quanta` clock
+        // calibration (~200 ms) before heavy compiles fan out.
+        let calib = cold
+            .iter()
+            .copied()
+            .min_by_key(|b| self.bucket_compile_weight(b).unwrap_or(usize::MAX));
+        if crate::validation_performance::running_fixtures() {
+            cold.retain(|&b| {
+                b == super::FALLBACK_BUCKET
+                    || Some(b) == calib
+                    || self.bucket_compile_weight(b).is_none_or(|w| w >= 48 * 1024)
+            });
+        }
+        // Compile heaviest buckets (`pe`, `fallback`, `elf`, `html`, `macho`,
+        // ...) first so multi-second `yara_x::Compiler` + Cranelift builds do
+        // not start late in alphabetical order, and warm every populated whole
+        // bucket so no Rayon analysis worker blocks on a cold `OnceLock`.
+        cold.sort_by(|&a, &b| {
+            if Some(a) == calib && Some(b) != calib {
+                return std::cmp::Ordering::Less;
+            }
+            if Some(b) == calib && Some(a) != calib {
+                return std::cmp::Ordering::Greater;
+            }
+            let weight_a = self.bucket_compile_weight(a).unwrap_or(0);
+            let weight_b = self.bucket_compile_weight(b).unwrap_or(0);
+            weight_b.cmp(&weight_a).then_with(|| a.cmp(b))
+        });
         let started = std::time::Instant::now();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let threads = threads.clamp(1, cold.len());
+        let next = std::sync::atomic::AtomicUsize::new(1);
+        let max_threads = if crate::validation_performance::running_fixtures() {
+            threads.min(6)
+        } else {
+            threads
+        };
+        let threads = max_threads.clamp(1, cold.len());
         std::thread::scope(|scope| {
             // First the process-global scanner one-time init: `yara_x`'s
             // first `Scanner` calibrates a `quanta` clock (~200 ms of
@@ -168,7 +221,7 @@ impl YaraEngine {
             buckets = cold.len(),
             threads,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "prewarmed all YARA buckets in the background"
+            "prewarmed YARA buckets in the background"
         );
     }
 

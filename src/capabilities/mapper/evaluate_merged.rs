@@ -31,6 +31,7 @@ pub(crate) struct AnalysisBorrow<'a, 'b> {
     /// evaluation does not walk the same tree again.
     pub(crate) ast_kind_cache: Option<&'a AstKindCache>,
     pub(crate) ast_node_text: Option<&'a crate::composite_rules::evaluators::NodeTextIndex<'a>>,
+    pub(crate) ast_nodes_by_kind: Option<&'a crate::composite_rules::context::AstNodesByKind<'a>>,
 }
 
 impl<'a, 'b> AnalysisBorrow<'a, 'b> {
@@ -40,6 +41,7 @@ impl<'a, 'b> AnalysisBorrow<'a, 'b> {
             filefacts: None,
             ast_kind_cache: None,
             ast_node_text: None,
+            ast_nodes_by_kind: None,
         }
     }
 
@@ -52,6 +54,7 @@ impl<'a, 'b> AnalysisBorrow<'a, 'b> {
             filefacts,
             ast_kind_cache: None,
             ast_node_text: None,
+            ast_nodes_by_kind: None,
         }
     }
 
@@ -65,6 +68,14 @@ impl<'a, 'b> AnalysisBorrow<'a, 'b> {
 
     pub(crate) fn with_ast_kind_cache(mut self, ast_kind_cache: Option<&'a AstKindCache>) -> Self {
         self.ast_kind_cache = ast_kind_cache;
+        self
+    }
+
+    pub(crate) fn with_ast_nodes_by_kind(
+        mut self,
+        ast_nodes_by_kind: Option<&'a crate::composite_rules::context::AstNodesByKind<'a>>,
+    ) -> Self {
+        self.ast_nodes_by_kind = ast_nodes_by_kind;
         self
     }
 }
@@ -162,7 +173,7 @@ pub(crate) const RAW_GATE_MAX_BYTES: usize = 3 << 20;
 /// below the binary band). Above it, a large JavaScript bundle gets the
 /// presence-only sweep, so every text trait whose atom occurs anywhere
 /// full-scans it.
-pub(crate) const RAW_GATE_SOURCE_MAX_BYTES: usize = RAW_GATE_MAX_BYTES;
+pub(crate) const RAW_GATE_SOURCE_MAX_BYTES: usize = 16 << 20;
 /// Presence-only source sweep above [`RAW_GATE_MAX_BYTES`]: no offsets, no
 /// windowing. PE/ELF never use this band.
 pub(crate) const RAW_GATE_THIN_SOURCE_MAX_BYTES: usize = 80 << 20;
@@ -253,6 +264,10 @@ impl super::CapabilityMapper {
         // mandatory atom is absent, but do not record offsets or window,
         // which costs more than it saves at that size.
         let record_offsets = raw_gate_plan(binary_data.len(), raw_text)?;
+        // Also record atom offsets on <= 3 MiB non-source files so
+        // `Condition::Raw` regexes window around atom hits instead of scanning
+        // entire PE/ELF/MachO binaries.
+        let record_offsets = record_offsets || binary_data.len() <= RAW_GATE_MAX_BYTES;
         let index = &self.match_indexes().raw_content_regex_index;
         if !index.has_patterns() {
             return None;
@@ -380,6 +395,7 @@ impl super::CapabilityMapper {
                 .map(|s| s.value.as_str())
                 .collect();
             let mut decoded_candidates = FxHashSet::default();
+            let mut decoded_only = FxHashSet::default();
             if !decoded.is_empty() {
                 // Newline joins keep word-boundary checks from bridging two
                 // layers; an atom spanning the seam can only over-fire the
@@ -391,14 +407,21 @@ impl super::CapabilityMapper {
                     .match_indexes()
                     .raw_content_regex_index
                     .find_candidates(joined.as_bytes(), &file_type);
-                hits.traits.extend(decoded_candidates.iter().copied());
+                for &idx in &decoded_candidates {
+                    if hits.traits.insert(idx) {
+                        decoded_only.insert(idx);
+                    }
+                }
             }
             // Kept for `eval_text`'s decoded-layer pass: an indexed trait
             // whose atoms are absent from every decoded value cannot match
-            // there, so that per-string sweep is skipped for it. On a
-            // 10 MB minified bundle with thousands of decoded literals the
-            // sweep was a third of the member's trait time.
+            // there, so that per-string sweep is skipped for it. Symmetrically,
+            // `decoded_only_traits` records traits absent from `binary_data`
+            // so `eval_text` skips the unwindowed full-file `eval_raw` scan.
             hits.decoded_candidates = Some(decoded_candidates);
+            if !decoded_only.is_empty() {
+                hits.decoded_only_traits = Some(decoded_only);
+            }
         }
         let raw_regex_matches_ref = raw_regex_hits.as_ref().map(|h| &h.traits);
         let raw_atom_offsets_ref = raw_regex_hits.as_ref().map(|h| &h.atom_offsets);
@@ -418,15 +441,21 @@ impl super::CapabilityMapper {
             cancellation,
             analysis.ast_node_text,
         );
+        let owned_nodes_by_kind =
+            if ast_query_cache.is_none() && analysis.ast_nodes_by_kind.is_none() {
+                cached_ast.map(|tree| {
+                    crate::composite_rules::EvaluationContext::index_ast_nodes_by_kind(
+                        tree,
+                        binary_data
+                            .len()
+                            .min(crate::composite_rules::evaluators::AST_QUERY_BYTE_LIMIT),
+                    )
+                })
+            } else {
+                None
+            };
         let ast_nodes_by_kind = if ast_query_cache.is_none() {
-            cached_ast.map(|tree| {
-                crate::composite_rules::EvaluationContext::index_ast_nodes_by_kind(
-                    tree,
-                    binary_data
-                        .len()
-                        .min(crate::composite_rules::evaluators::AST_QUERY_BYTE_LIMIT),
-                )
-            })
+            analysis.ast_nodes_by_kind.or(owned_nodes_by_kind.as_ref())
         } else {
             None
         };
@@ -465,6 +494,7 @@ impl super::CapabilityMapper {
             Some(text.hex_match_index.find_matches(binary_data))
         };
         let file_signatures = std::sync::OnceLock::new();
+        let eval_bits = std::sync::OnceLock::new();
 
         let _d_strings = t_strings.elapsed();
 
@@ -488,6 +518,9 @@ impl super::CapabilityMapper {
             decoded_candidates: raw_regex_hits
                 .as_ref()
                 .and_then(|h| h.decoded_candidates.as_ref()),
+            decoded_only_traits: raw_regex_hits
+                .as_ref()
+                .and_then(|h| h.decoded_only_traits.as_ref()),
             section_map: &section_map,
             string_matched_traits: &string_matched_traits,
             symbol_matched_traits: &symbol_matched_traits,
@@ -497,11 +530,12 @@ impl super::CapabilityMapper {
             literal_candidates: Some(&literal_candidates),
             hex_matched_traits: hex_matched_traits.as_ref(),
             file_signatures: &file_signatures,
+            eval_bits: &eval_bits,
             arch_ranges,
             ast_kind_cache,
             source_text_prefiltered,
             ast_query_cache: ast_query_cache.as_ref(),
-            ast_nodes_by_kind: ast_nodes_by_kind.as_ref(),
+            ast_nodes_by_kind,
             ast_node_text: analysis.ast_node_text,
             // Decoded layers (`\uXXXX` escapes, base64, xor) can carry non-ASCII
             // text that the raw bytes do not: a `\u30xx`-escaped JS bundle is
@@ -688,6 +722,7 @@ impl super::CapabilityMapper {
                 ctx = ctx.with_ast_kind_cache(kind_cache);
             }
             ctx.ast_node_text = analysis.ast_node_text;
+            ctx = ctx.with_ast_nodes_by_kind(ast_nodes_by_kind);
             if let Some(flag) = cancellation {
                 ctx = ctx.with_cancellation(flag);
             }

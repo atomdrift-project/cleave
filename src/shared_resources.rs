@@ -80,21 +80,38 @@ pub(crate) fn adopt_report_under(
         p.strip_prefix(owner_path)
             .map(|rest| format!("{new_path}{rest}"))
     };
+    let is_container = !report.archive_contents.is_empty();
+    let check_eq = |a: &str, b: &str, ft: &str| {
+        if is_container {
+            rules.paths_equivalent(a, b)
+        } else {
+            rules.paths_equivalent_for_type(a, b, ft)
+        }
+    };
     let members = report
         .files
         .iter()
-        .map(|f| f.path.as_str())
-        .chain(report.archive_contents.iter().map(|e| e.path.as_str()));
+        .map(|f| (f.path.as_str(), f.file_type.as_str()))
+        .chain(
+            report
+                .archive_contents
+                .iter()
+                .map(|e| (e.path.as_str(), e.file_type.as_str())),
+        );
     // The first path a rule reads differently once rebased, or that does
     // not hang off the owner's at all.
-    let refused = std::iter::once((owner_path, Some(new_path.to_string())))
-        .chain(members.map(|path| (path, rebase(path))))
-        .find(|(path, rebased)| {
-            !rebased
-                .as_deref()
-                .is_some_and(|rebased| rules.paths_equivalent(path, rebased))
-        });
-    if let Some((path, rebased)) = refused {
+    let refused = std::iter::once((
+        owner_path,
+        report.target.file_type.as_str(),
+        Some(new_path.to_string()),
+    ))
+    .chain(members.map(|(path, ft)| (path, ft, rebase(path))))
+    .find(|(path, ft, rebased)| {
+        !rebased
+            .as_deref()
+            .is_some_and(|rebased| check_eq(path, rebased, ft))
+    });
+    if let Some((path, _ft, rebased)) = refused {
         tracing::debug!(
             cached_path = owner_path,
             new_path,

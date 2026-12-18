@@ -2,8 +2,8 @@
 
 use super::{
     Anchors, CompiledAstQuery, DeferredPredicates, QUERY_CACHE, RequiredLiterals, RequiredNodes,
-    RequiredSubqueries, compile_query, count_unbounded_any_wildcards, per_root_kinds,
-    query_compiler,
+    RequiredSubqueries, compile_query, count_unbounded_any_wildcards, query_compiler,
+    roots::{per_root_kinds, per_sibling_kinds},
 };
 use crate::composite_rules::types::FileType;
 use std::sync::Arc;
@@ -25,6 +25,7 @@ pub(super) fn build_compiled_ast_query(
     let literals = RequiredLiterals::of(&query, query_str);
     crate::capabilities::derivation_memo::record_ast_literals(query_str, literals.to_stored());
     let nodes = RequiredNodes::of(lang, &query, query_str);
+    let required_kind_ids = nodes.common_required_kind_ids(lang);
     let subqueries = if RequiredSubqueries::enabled() {
         RequiredSubqueries::of(lang, &query, query_str)
     } else {
@@ -39,6 +40,7 @@ pub(super) fn build_compiled_ast_query(
         deferred,
         literals,
         nodes,
+        required_kind_ids,
         subqueries,
         ignore_comments,
         // Includes #any-match?, #not-match?, and #any-not-match?.
@@ -46,6 +48,7 @@ pub(super) fn build_compiled_ast_query(
         // unnecessary clone.
         has_match_predicates: query_str.contains("match?"),
         root_kinds,
+        sibling_kinds: per_sibling_kinds(lang, query_str),
         anchors,
         multi_wildcard: count_unbounded_any_wildcards(query_str) >= 2,
         anchor_checks: std::sync::atomic::AtomicU32::new(0),
@@ -58,12 +61,38 @@ pub(super) fn build_compiled_ast_query(
 #[cfg(feature = "lint")]
 pub(crate) struct PrecompiledAstQuery(tree_sitter::Language, Box<str>, Arc<CompiledAstQuery>);
 
-/// Compile `query_str` against `language` and prepare it for `QUERY_CACHE`.
+/// Resolve `tree_sitter::Language` for `language` once per grammar name.
+#[cfg(feature = "lint")]
+fn cached_language_for_name(language: &str) -> Result<tree_sitter::Language, String> {
+    use parking_lot::RwLock;
+    use rustc_hash::FxHashMap;
+    use std::sync::OnceLock;
+    static LANGS: OnceLock<RwLock<FxHashMap<String, Result<tree_sitter::Language, String>>>> =
+        OnceLock::new();
+    let map = LANGS.get_or_init(|| RwLock::new(FxHashMap::default()));
+    if let Some(res) = map.read().get(language) {
+        return res.clone();
+    }
+    let resolved = filefacts::compile_source_query(language, "(_)")
+        .map(|(lang, _)| lang)
+        .map_err(|e| e.to_string());
+    map.write().insert(language.to_owned(), resolved.clone());
+    resolved
+}
+
+/// Compile `query_str` against `language` and prepare it for `QUERY_CACHE`,
+/// reusing persisted `ast_analysis` when available.
 #[cfg(feature = "lint")]
 pub(crate) fn compile_source_query_for_cache(
     language: &str,
     query_str: &str,
 ) -> Result<PrecompiledAstQuery, String> {
+    if let Ok(lang) = cached_language_for_name(language)
+        && let Some(query) = compile_query(&lang, query_str)
+    {
+        let compiled = build_compiled_ast_query(&lang, query, query_str);
+        return Ok(PrecompiledAstQuery(lang, query_str.into(), compiled));
+    }
     let (lang, query) =
         filefacts::compile_source_query(language, query_str).map_err(|e| e.to_string())?;
     let compiled = build_compiled_ast_query(&lang, query, query_str);

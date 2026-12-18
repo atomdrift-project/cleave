@@ -791,6 +791,34 @@ fn byte_engines_share_only_compatible_line_anchor_modes() {
     }
 }
 
+/// Queries that name one `#match?` pattern share its engine, which reads the
+/// pattern as tree-sitter's binding does and is freed with its last query.
+#[test]
+fn node_match_engines_are_shared_while_a_query_holds_one() {
+    use super::shared_node_match;
+    use std::sync::Arc;
+
+    let pattern = r"^caf\w$ shared-node-match-test";
+    let first = shared_node_match(pattern).unwrap();
+    assert!(Arc::ptr_eq(&first, &shared_node_match(pattern).unwrap()));
+    let held = Arc::downgrade(&first);
+    drop(first);
+    assert!(held.upgrade().is_none());
+    assert!(shared_node_match(pattern).is_some());
+    assert!(shared_node_match("(unclosed").is_none());
+
+    // Unicode classes, over bytes that need not be UTF-8.
+    let word = shared_node_match(r"^caf\w$").unwrap();
+    assert!(word.re.is_match("café".as_bytes()));
+    assert!(!word.re.is_match(b"caf\xff"));
+    assert!(
+        shared_node_match(r"(?-u:\xff)")
+            .unwrap()
+            .re
+            .is_match(b"\xff")
+    );
+}
+
 /// One byte-searching engine per pattern, selected at compile time.
 ///
 /// Pins the deliberate semantic change: pure-ASCII patterns get

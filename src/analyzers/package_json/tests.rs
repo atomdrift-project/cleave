@@ -1,7 +1,13 @@
 use super::*;
 
 fn analyze(content: &str) -> AnalysisReport {
-    PackageJsonAnalyzer::new().analyze_package(Path::new("package.json"), content.as_bytes(), None)
+    PackageJsonAnalyzer::new().analyze_package(
+        Path::new("package.json"),
+        content.as_bytes(),
+        None,
+        None,
+        None,
+    )
 }
 
 #[test]

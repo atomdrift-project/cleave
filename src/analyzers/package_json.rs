@@ -34,35 +34,43 @@ impl PackageJsonAnalyzer {
         self
     }
 
-    fn analyze_package(
+    fn analyze_package<'a>(
         &self,
-        file_path: &Path,
-        data: &[u8],
+        file_path: &'a Path,
+        data: &'a [u8],
         lineage: Option<&crate::analyzers::Lineage>,
+        precomputed_sha256: Option<String>,
+        parsed_ctx: Option<&AnalysisContext<'a>>,
     ) -> AnalysisReport {
         let start = std::time::Instant::now();
         let mut report = AnalysisReport::new(TargetInfo {
             path: file_path.display().to_string(),
             file_type: "package.json".to_string(),
             size_bytes: data.len() as u64,
-            sha256: crate::analyzers::utils::calculate_sha256(data),
+            sha256: precomputed_sha256
+                .unwrap_or_else(|| crate::analyzers::utils::calculate_sha256(data)),
             architectures: None,
         });
         crate::analyzers::Lineage::mark(lineage, &mut report);
-        let ctx = AnalysisContext::open(file_path, data);
+        let owned_ctx = parsed_ctx
+            .is_none()
+            .then(|| AnalysisContext::open_with(self.engine.filefacts_options(), file_path, data));
+        let Some(ctx) = parsed_ctx.or(owned_ctx.as_ref()) else {
+            return report;
+        };
         report.imports = ctx.imports_from_filefacts();
         // Code appended past the manifest object is an embedded source.
         crate::analyzers::embedded_layers::attach(
             &mut report,
             &file_path.display().to_string(),
             crate::analyzers::FileType::PackageJson,
-            &ctx,
+            ctx,
             &self.engine,
         );
         self.engine.evaluate_and_merge_findings_with_precomputed(
             &mut report,
             data,
-            crate::capabilities::AnalysisBorrow::with_filefacts(None, Some(&ctx)),
+            crate::capabilities::AnalysisBorrow::with_filefacts(None, Some(ctx)),
             None,
             None,
             None,
@@ -82,13 +90,19 @@ impl Default for PackageJsonAnalyzer {
 
 impl Analyzer for PackageJsonAnalyzer {
     fn analyze_input(&self, input: &AnalysisInput<'_>) -> Result<AnalysisReport> {
-        Ok(self.analyze_package(input.path, input.data, input.lineage.as_ref()))
+        Ok(self.analyze_package(
+            input.path,
+            input.data,
+            input.lineage.as_ref(),
+            input.sha256.clone(),
+            input.parsed_ctx,
+        ))
     }
 
     fn analyze(&self, file_path: &Path) -> Result<AnalysisReport> {
         let bytes =
             fs::read(file_path).context(format!("Failed to read file: {}", file_path.display()))?;
-        Ok(self.analyze_package(file_path, &bytes, None))
+        Ok(self.analyze_package(file_path, &bytes, None, None, None))
     }
 }
 

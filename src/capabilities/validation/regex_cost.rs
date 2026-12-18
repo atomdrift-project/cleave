@@ -659,55 +659,92 @@ fn haystack_lower_grams() -> &'static HaystackGrams {
     G.get_or_init(|| HaystackGrams::of(haystack_lower()))
 }
 
-/// Extract a leading ASCII literal prefix from `hir`.
+/// Enumerate bounded leading ASCII literal prefixes `(bytes, case_folded)` of `hir`.
 ///
-/// Returns `(bytes, case_folded)`. Every match of `hir` must start with
-/// `bytes` (compared against lowercased input when `case_folded` is true).
-/// If that prefix does not occur anywhere in the probe haystack, the remainder
-/// of the regex is unreachable on that haystack and its lazy DFA can create at
-/// most `bytes.len() + 1` states.
-fn extract_leading_literal(hir: &regex_syntax::hir::Hir) -> (Vec<u8>, bool) {
+/// Every match of `hir` must begin with at least one returned prefix (after any
+/// zero-width assertions such as `^`, `\b`, `\A`). Handles nested alternations
+/// (`\b(foo|bar)`), small character classes (`["']`), and optional short tokens
+/// (`https?://...`) up to `MAX_PREFIXES`, stopping each prefix at `MAX_LEN` bytes.
+fn extract_leading_prefixes(hir: &regex_syntax::hir::Hir) -> Vec<(Vec<u8>, bool)> {
     use regex_syntax::hir::{Class, Hir, HirKind};
-    fn collect(hir: &Hir, out: &mut Vec<u8>, folded: &mut bool) -> bool {
+    const MAX_PREFIXES: usize = 48;
+    const MAX_LEN: usize = 24;
+
+    fn append_byte(prefixes: &mut [(Vec<u8>, bool)], b: u8, ci: bool) {
+        for (buf, folded) in prefixes.iter_mut() {
+            if buf.len() >= MAX_LEN {
+                continue;
+            }
+            if ci && !*folded {
+                for existing in buf.iter_mut() {
+                    *existing = existing.to_ascii_lowercase();
+                }
+                *folded = true;
+            }
+            buf.push(if *folded { b.to_ascii_lowercase() } else { b });
+        }
+    }
+
+    fn step(hir: &Hir, prefixes: Vec<(Vec<u8>, bool)>) -> (Vec<(Vec<u8>, bool)>, bool) {
+        if prefixes.is_empty() || prefixes.iter().all(|(b, _)| b.len() >= MAX_LEN) {
+            return (prefixes, false);
+        }
         match hir.kind() {
-            HirKind::Empty => true,
-            // Leading assertions (e.g. `\b`, `^`, `\A`) do not consume bytes;
-            // an assertion after collected bytes terminates the contiguous prefix.
-            HirKind::Look(_) => out.is_empty(),
+            HirKind::Empty => (prefixes, true),
+            HirKind::Look(_) => {
+                let all_empty = prefixes.iter().all(|(b, _)| b.is_empty());
+                (prefixes, all_empty)
+            }
             HirKind::Literal(lit) => {
+                let mut cur = prefixes;
                 for &b in lit.0.iter() {
                     if !b.is_ascii() {
-                        return false;
+                        return (cur, false);
                     }
-                    out.push(if *folded { b.to_ascii_lowercase() } else { b });
+                    append_byte(&mut cur, b, false);
                 }
-                true
+                (cur, true)
             }
             HirKind::Class(Class::Bytes(cls)) => {
                 let ranges = cls.ranges();
                 if ranges.len() == 1 && ranges[0].start() == ranges[0].end() {
                     let b = ranges[0].start();
                     if !b.is_ascii() {
-                        return false;
+                        return (prefixes, false);
                     }
-                    out.push(if *folded { b.to_ascii_lowercase() } else { b });
-                    true
+                    let mut cur = prefixes;
+                    append_byte(&mut cur, b, false);
+                    (cur, true)
                 } else if ranges.len() == 2
                     && ranges[0].start() == ranges[0].end()
                     && ranges[1].start() == ranges[1].end()
                     && ranges[0].start().is_ascii_uppercase()
                     && ranges[1].start() == ranges[0].start().to_ascii_lowercase()
                 {
-                    if !*folded {
-                        for b in out.iter_mut() {
-                            *b = b.to_ascii_lowercase();
-                        }
-                        *folded = true;
-                    }
-                    out.push(ranges[1].start());
-                    true
+                    let mut cur = prefixes;
+                    append_byte(&mut cur, ranges[1].start(), true);
+                    (cur, true)
                 } else {
-                    false
+                    let total: usize = ranges
+                        .iter()
+                        .map(regex_syntax::hir::ClassBytesRange::len)
+                        .sum();
+                    if total == 0
+                        || total > 4
+                        || prefixes.len() * total > MAX_PREFIXES
+                        || ranges.iter().any(|r| !r.end().is_ascii())
+                    {
+                        return (prefixes, false);
+                    }
+                    let mut expanded = Vec::with_capacity(prefixes.len() * total);
+                    for r in ranges {
+                        for b in r.start()..=r.end() {
+                            let mut branch = prefixes.clone();
+                            append_byte(&mut branch, b, false);
+                            expanded.extend(branch);
+                        }
+                    }
+                    (expanded, true)
                 }
             }
             HirKind::Class(Class::Unicode(cls)) => {
@@ -715,45 +752,91 @@ fn extract_leading_literal(hir: &regex_syntax::hir::Hir) -> (Vec<u8>, bool) {
                 if ranges.len() == 1 && ranges[0].start() == ranges[0].end() {
                     let c = ranges[0].start();
                     if !c.is_ascii() {
-                        return false;
+                        return (prefixes, false);
                     }
-                    let b = c as u8;
-                    out.push(if *folded { b.to_ascii_lowercase() } else { b });
-                    true
+                    let mut cur = prefixes;
+                    append_byte(&mut cur, c as u8, false);
+                    (cur, true)
                 } else if ranges.len() == 2
                     && ranges[0].start() == ranges[0].end()
                     && ranges[1].start() == ranges[1].end()
                     && ranges[0].start().is_ascii_uppercase()
                     && ranges[1].start() == ranges[0].start().to_ascii_lowercase()
                 {
-                    if !*folded {
-                        for b in out.iter_mut() {
-                            *b = b.to_ascii_lowercase();
-                        }
-                        *folded = true;
-                    }
-                    out.push(ranges[1].start() as u8);
-                    true
+                    let mut cur = prefixes;
+                    append_byte(&mut cur, ranges[1].start() as u8, true);
+                    (cur, true)
                 } else {
-                    false
+                    let total: usize = ranges
+                        .iter()
+                        .map(regex_syntax::hir::ClassUnicodeRange::len)
+                        .sum();
+                    if total == 0
+                        || total > 4
+                        || prefixes.len() * total > MAX_PREFIXES
+                        || ranges.iter().any(|r| !r.end().is_ascii())
+                    {
+                        return (prefixes, false);
+                    }
+                    let mut expanded = Vec::with_capacity(prefixes.len() * total);
+                    for r in ranges {
+                        for c in r.start()..=r.end() {
+                            let mut branch = prefixes.clone();
+                            append_byte(&mut branch, c as u8, false);
+                            expanded.extend(branch);
+                        }
+                    }
+                    (expanded, true)
                 }
             }
-            HirKind::Capture(cap) => collect(&cap.sub, out, folded),
+            HirKind::Capture(cap) => step(&cap.sub, prefixes),
             HirKind::Concat(subs) => {
+                let mut cur = prefixes;
                 for sub in subs {
-                    if !collect(sub, out, folded) {
-                        return false;
+                    let (next, cont) = step(sub, cur);
+                    cur = next;
+                    if !cont {
+                        return (cur, false);
                     }
                 }
-                true
+                (cur, true)
             }
-            HirKind::Alternation(_) | HirKind::Repetition(_) => false,
+            HirKind::Alternation(subs) => {
+                if subs.is_empty() || prefixes.len().saturating_mul(subs.len()) > MAX_PREFIXES {
+                    return (prefixes, false);
+                }
+                let mut combined = Vec::new();
+                let mut all_cont = true;
+                for sub in subs {
+                    let (branch, cont) = step(sub, prefixes.clone());
+                    if combined.len() + branch.len() > MAX_PREFIXES {
+                        return (prefixes, false);
+                    }
+                    combined.extend(branch);
+                    all_cont &= cont;
+                }
+                (combined, all_cont)
+            }
+            HirKind::Repetition(rep) => {
+                if rep.min == 0 && rep.max == Some(1) && prefixes.len() * 2 <= MAX_PREFIXES {
+                    let (with_sub, cont) = step(&rep.sub, prefixes.clone());
+                    if cont && prefixes.len() + with_sub.len() <= MAX_PREFIXES {
+                        let mut both = prefixes;
+                        both.extend(with_sub);
+                        return (both, true);
+                    }
+                    (prefixes, false)
+                } else if rep.min >= 1 {
+                    let (once, cont) = step(&rep.sub, prefixes);
+                    (once, cont && rep.max == Some(1))
+                } else {
+                    (prefixes, false)
+                }
+            }
         }
     }
-    let mut out = Vec::new();
-    let mut folded = false;
-    collect(hir, &mut out, &mut folded);
-    (out, folded)
+
+    step(hir, vec![(Vec::new(), false)]).0
 }
 
 /// True if `sub` can match a wide character set (> 64 bytes) or is a compound
@@ -816,9 +899,8 @@ fn hir_repetition_counts(hir: &regex_syntax::hir::Hir) -> (usize, usize) {
     }
 }
 
-/// True when `hir` (or every branch of a top-level alternation) starts with a
-/// concrete ASCII literal prefix (>= 2 bytes CS or >= 3 bytes CI) that never
-/// appears anywhere in `hay` / `hay_lower`.
+/// True when every possible leading ASCII literal prefix of `hir` (>= 2 bytes
+/// CS or >= 3 bytes CI) is absent from `hay` / `hay_lower`.
 fn leading_literals_absent(
     hir: &regex_syntax::hir::Hir,
     hay: &[u8],
@@ -826,16 +908,9 @@ fn leading_literals_absent(
     grams: &HaystackGrams,
     lower_grams: &HaystackGrams,
 ) -> bool {
-    use regex_syntax::hir::HirKind;
-    match hir.kind() {
-        HirKind::Capture(cap) => {
-            leading_literals_absent(&cap.sub, hay, hay_lower, grams, lower_grams)
-        }
-        HirKind::Alternation(subs) if !subs.is_empty() && subs.len() <= 32 => subs
-            .iter()
-            .all(|sub| leading_literals_absent(sub, hay, hay_lower, grams, lower_grams)),
-        _ => {
-            let (prefix, folded) = extract_leading_literal(hir);
+    let prefixes = extract_leading_prefixes(hir);
+    !prefixes.is_empty()
+        && prefixes.into_iter().all(|(prefix, folded)| {
             let min_prefix = if folded { 3 } else { 2 };
             if prefix.len() < min_prefix {
                 return false;
@@ -846,8 +921,7 @@ fn leading_literals_absent(
             }
             let target = if folded { hay_lower } else { hay };
             memchr::memmem::find(target, &prefix).is_none()
-        }
-    }
+        })
 }
 
 fn hir_leaf_count(hir: &regex_syntax::hir::Hir) -> usize {
@@ -925,6 +999,26 @@ fn probe_for_validator(
         .configure(regex_automata::nfa::thompson::Config::new().utf8(!ascii))
         .build_from_hir(&hir)
         .ok()?;
+    let byte_states = nfa
+        .states()
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                regex_automata::nfa::thompson::State::ByteRange { .. }
+                    | regex_automata::nfa::thompson::State::Sparse(_)
+                    | regex_automata::nfa::thompson::State::Dense(_)
+            )
+        })
+        .count();
+    if byte_states <= 7 {
+        return Some(Explosion {
+            gave_up: false,
+            cache_clears: 0,
+            state_bytes: 0,
+            growth_bytes: 0,
+        });
+    }
     let dfa = DFA::builder()
         .configure(
             DFA::config()
@@ -935,6 +1029,25 @@ fn probe_for_validator(
         .build_from_nfa(nfa)
         .ok()?;
     Some(run_dfa_probe(&dfa, hay))
+}
+
+fn scan_dfa_range(
+    dfa: &DFA,
+    cache: &mut regex_automata::hybrid::dfa::Cache,
+    hay: &[u8],
+    lo: usize,
+    hi: usize,
+) -> Option<bool> {
+    let mut start = lo;
+    while start <= hi {
+        let input = Input::new(hay).range(start..hi).anchored(Anchored::No);
+        match dfa.try_search_fwd(cache, &input) {
+            Ok(Some(m)) => start = m.offset().max(start + 1),
+            Ok(None) => return None,
+            Err(e) => return Some(matches!(e.kind(), MatchErrorKind::GaveUp { .. })),
+        }
+    }
+    None
 }
 
 fn run_dfa_probe(dfa: &DFA, hay: &[u8]) -> Explosion {
@@ -948,17 +1061,37 @@ fn run_dfa_probe(dfa: &DFA, hay: &[u8]) -> Explosion {
         .into_iter()
         .enumerate()
     {
-        let mut start = lo;
-        while start <= hi {
-            let input = Input::new(hay).range(start..hi).anchored(Anchored::No);
-            match dfa.try_search_fwd(&mut cache, &input) {
-                Ok(Some(m)) => start = m.offset().max(start + 1),
-                Ok(None) => break,
-                Err(e) => {
-                    gave_up = matches!(e.kind(), MatchErrorKind::GaveUp { .. });
-                    break 'legs;
-                }
+        if leg_idx == 0 && hi - lo >= 32 << 10 {
+            let mid1 = lo + (16 << 10);
+            let mid2 = lo + (32 << 10);
+            if let Some(g) = scan_dfa_range(dfa, &mut cache, hay, lo, mid1) {
+                gave_up = g;
+                break 'legs;
             }
+            let m16 = cache.memory_usage();
+            if let Some(g) = scan_dfa_range(dfa, &mut cache, hay, mid1, mid2) {
+                gave_up = g;
+                break 'legs;
+            }
+            let m32 = cache.memory_usage();
+            // Zero new DFA states across an entire 16 KiB (~800 statements)
+            // after 16 KiB of warmup means the reachable state graph on the
+            // synthetic bundle vocabulary has already saturated.
+            if cache.clear_count() == 0 && m32 == m16 {
+                return Explosion {
+                    gave_up: false,
+                    cache_clears: 0,
+                    state_bytes: m32,
+                    growth_bytes: 0,
+                };
+            }
+            if let Some(g) = scan_dfa_range(dfa, &mut cache, hay, mid2, hi) {
+                gave_up = g;
+                break 'legs;
+            }
+        } else if let Some(g) = scan_dfa_range(dfa, &mut cache, hay, lo, hi) {
+            gave_up = g;
+            break 'legs;
         }
         if leg_idx == 0 {
             after_first = cache.memory_usage();

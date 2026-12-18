@@ -8,6 +8,25 @@ use crate::composite_rules::{
 use rustc_hash::FxHashSet;
 use std::path::Path;
 
+/// Bit names for [`super::CapabilityMapper::trait_eval_flags`].
+pub(crate) mod flags {
+    pub(crate) const SIMPLE_EXACT: u16 = 1 << 0;
+    pub(crate) const SIMPLE_SUBSTR: u16 = 1 << 1;
+    pub(crate) const IDX_EXACT: u16 = 1 << 2;
+    pub(crate) const IDX_SUBSTR: u16 = 1 << 3;
+    pub(crate) const IDX_REGEX: u16 = 1 << 4;
+    pub(crate) const IDX_SYMBOL: u16 = 1 << 5;
+    pub(crate) const CONTENT_RAW: u16 = 1 << 6;
+    pub(crate) const CONTENT_TEXT: u16 = 1 << 7;
+    pub(crate) const RAW_INDEXED: u16 = 1 << 8;
+    pub(crate) const NEEDS_COUNT: u16 = 1 << 9;
+    pub(crate) const NEEDS_LOCATIONS: u16 = 1 << 10;
+    pub(crate) const IDX_LITERAL: u16 = 1 << 11;
+    pub(crate) const IDX_HEX: u16 = 1 << 12;
+    pub(crate) const REQUIRES_NON_ASCII: u16 = 1 << 13;
+    pub(crate) const TEXT_ENCODING_NONE: u16 = 1 << 14;
+}
+
 impl super::CapabilityMapper {
     /// Detect file type from file type string
     pub(crate) fn detect_file_type(&self, file_type: &str) -> RuleFileType {
@@ -35,6 +54,67 @@ impl super::CapabilityMapper {
         } else {
             file_type
         }
+    }
+
+    /// Direct path inputs restricted to rules that can apply to `file_type`,
+    /// letting byte-identical members reuse cached analyses across path prefixes
+    /// that only rules for unrelated formats inspect.
+    pub(crate) fn paths_equivalent_for_type(&self, a: &str, b: &str, file_type: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        if file_type.is_empty() {
+            return self.paths_equivalent(a, b);
+        }
+        // Strip any lineage suffix (`javascript<zip!!` / `javascript#base64` -> `javascript`).
+        let base_ft = file_type.split(['<', '@', '#']).next().unwrap_or(file_type);
+        let rule_ft = self.detect_file_type(base_ft);
+        if matches!(rule_ft, RuleFileType::All | RuleFileType::Unknown) || rule_ft.is_archive() {
+            return self.paths_equivalent(a, b);
+        }
+        let cache = &self.match_indexes().path_inputs_by_type;
+        let cached = cache.read().get(&rule_ft).cloned();
+        if let Some(inputs) = cached {
+            return inputs.iter().all(|i| i.same_under(a, b));
+        }
+        let mut out = Vec::new();
+        for t in self.rules.all_traits() {
+            if !t.r#for.is_empty() && !RuleFileType::rule_applies_to(&t.r#for, rule_ft) {
+                continue;
+            }
+            t.r#if.collect_path_inputs(&mut out);
+            for c in t.unless.iter().flatten() {
+                c.collect_path_inputs(&mut out);
+            }
+            if let Some(d) = &t.downgrade {
+                for c in d.any.iter().flatten().chain(d.all.iter().flatten()) {
+                    c.collect_path_inputs(&mut out);
+                }
+            }
+        }
+        for r in self.rules.all_composites() {
+            if !r.r#for.is_empty() && !RuleFileType::rule_applies_to(&r.r#for, rule_ft) {
+                continue;
+            }
+            for c in r
+                .all
+                .iter()
+                .flatten()
+                .chain(r.any.iter().flatten())
+                .chain(r.unless.iter().flatten())
+            {
+                c.collect_path_inputs(&mut out);
+            }
+            if let Some(d) = &r.downgrade {
+                for c in d.any.iter().flatten().chain(d.all.iter().flatten()) {
+                    c.collect_path_inputs(&mut out);
+                }
+            }
+        }
+        let arc: std::sync::Arc<[crate::composite_rules::PathInput]> = out.into();
+        let ok = arc.iter().all(|i| i.same_under(a, b));
+        cache.write().insert(rule_ft, arc);
+        ok
     }
 }
 

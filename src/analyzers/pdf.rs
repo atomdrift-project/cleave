@@ -50,9 +50,22 @@ impl PdfAnalyzer {
         data: &[u8],
         lineage: Option<&crate::analyzers::Lineage>,
     ) -> AnalysisReport {
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        let sha256 = hex::encode(hasher.finalize());
+        self.analyze_pdf_with_ctx(file_path, data, lineage, None, None)
+    }
+
+    fn analyze_pdf_with_ctx<'a>(
+        &self,
+        file_path: &'a Path,
+        data: &'a [u8],
+        lineage: Option<&crate::analyzers::Lineage>,
+        precomputed_sha256: Option<String>,
+        parsed_ctx: Option<&crate::analysis_context::AnalysisContext<'a>>,
+    ) -> AnalysisReport {
+        let sha256 = precomputed_sha256.unwrap_or_else(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(data);
+            hex::encode(hasher.finalize())
+        });
 
         let target = TargetInfo {
             path: file_path.display().to_string(),
@@ -69,13 +82,18 @@ impl PdfAnalyzer {
         // populates every `pdf.*` metric onto `report.filefacts_metrics`
         // and merges the structured kv view onto `report.values_tree`
         // for the trait engine.
-        let filefacts_ctx = Some(crate::analysis_context::AnalysisContext::open(
-            file_path, data,
-        ));
+        let owned_ctx = parsed_ctx.is_none().then(|| {
+            crate::analysis_context::AnalysisContext::open_with(
+                self.engine.filefacts_options(),
+                file_path,
+                data,
+            )
+        });
+        let filefacts_ctx = parsed_ctx.or(owned_ctx.as_ref());
         // Page text filefacts decoded through each font's ToUnicode CMap
         // (literals), so `type: text` rules read what the page says even
         // when its content streams are compressed or glyph-coded.
-        if let Some(ctx) = filefacts_ctx.as_ref() {
+        if let Some(ctx) = filefacts_ctx {
             report
                 .strings
                 .extend(crate::strings::parser_literal_strings(ctx));
@@ -83,7 +101,7 @@ impl PdfAnalyzer {
         self.engine.evaluate_and_merge_findings_with_precomputed(
             &mut report,
             data,
-            crate::capabilities::AnalysisBorrow::with_filefacts(None, filefacts_ctx.as_ref()),
+            crate::capabilities::AnalysisBorrow::with_filefacts(None, filefacts_ctx),
             None,
             None,
             None,
@@ -270,7 +288,13 @@ impl Default for PdfAnalyzer {
 
 impl Analyzer for PdfAnalyzer {
     fn analyze_input(&self, input: &AnalysisInput<'_>) -> Result<AnalysisReport> {
-        Ok(self.analyze_pdf(input.path, input.data, input.lineage.as_ref()))
+        Ok(self.analyze_pdf_with_ctx(
+            input.path,
+            input.data,
+            input.lineage.as_ref(),
+            input.sha256.clone(),
+            input.parsed_ctx,
+        ))
     }
 
     fn analyze(&self, file_path: &Path) -> Result<AnalysisReport> {

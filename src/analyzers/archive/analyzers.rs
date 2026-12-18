@@ -364,6 +364,20 @@ fn for_each_group_with_isolated_members(
 /// Smallest member a busy single-flight is worth waiting for; smaller
 /// duplicates are analyzed independently.
 const FLIGHT_WAIT_MIN_BYTES: usize = 256 << 10;
+
+/// How many heavy members a serial walk analyses ahead of archive order. Each
+/// one's report is held until the walk reaches its place.
+const SERIAL_HEAVY_FIRST: usize = 8;
+
+/// The priority of a member on disk, known only by its size.
+fn disk_member_priority(bytes: u64) -> Option<MemberPriority> {
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    (bytes >= FLIGHT_WAIT_MIN_BYTES).then_some(MemberPriority {
+        native: false,
+        bytes,
+        dispatch: None,
+    })
+}
 thread_local! {
     static MEMBER_ANALYSIS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -457,12 +471,16 @@ where
 /// `priority` classifies heavy members and ranks them when prioritized
 /// admission is enabled. Heavy members run in bounded groups; light members
 /// can run concurrently with that group. Folding always follows input order.
+///
+/// An analysis that may not fan out (`parallel` false) walks its members on
+/// this thread, the [`SERIAL_HEAVY_FIRST`] heaviest ahead of the rest, and
+/// asks again before each one: once it may fan out, the members left do.
 fn par_filter_fold_members<T, U, F>(
     items: &[T],
     parallel: bool,
     priority: impl Fn(&T) -> Option<MemberPriority> + Sync,
     f: F,
-    mut fold: impl FnMut(U) + Send,
+    fold: impl FnMut(U) + Send,
 ) where
     T: Sync,
     U: Send,
@@ -471,27 +489,8 @@ fn par_filter_fold_members<T, U, F>(
     const MEMBER_RED_ZONE: usize = 64 * 1024 * 1024;
     const MEMBER_GROWN_STACK: usize = 128 * 1024 * 1024;
     let f = |item: &T| stacker::maybe_grow(MEMBER_RED_ZONE, MEMBER_GROWN_STACK, || f(item));
-    let mut items = items;
-    if !parallel {
-        // Serial walk, re-checked per member: the scan may enter its drain
-        // phase (see `rayon_nest::toplevel_draining`) while a whale is
-        // still walking, at which point the remaining members fan out
-        // instead of finishing one by one on an otherwise idle pool.
-        let mut upgraded = false;
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 && items.len() - i > 1 && crate::rayon_nest::inner_work_parallel() {
-                items = &items[i..];
-                upgraded = true;
-                break;
-            }
-            if let Some(u) = f(item) {
-                fold(u);
-            }
-        }
-        if !upgraded {
-            return;
-        }
-    }
+    let mut parallel = parallel;
+    let mut walked = 0;
     // Ordered streaming fold: results are folded in ITEM order (identical to
     // the old collect-then-fold — member record order, rollup tie-breaks and
     // YARA dedup order are all arrival-order-sensitive), but each result is
@@ -566,11 +565,44 @@ fn par_filter_fold_members<T, U, F>(
                 }
             }
         };
-        let (mut heavy_items, light_items): (Vec<usize>, Vec<usize>) =
+        let (mut heavy_items, mut light_items): (Vec<usize>, Vec<usize>) =
             (0..chunk.len()).partition(|&i| priority(&chunk[i]).is_some());
         let prioritized = prioritized_heavy_members();
         if prioritized {
             heavy_items.sort_by_key(|&i| std::cmp::Reverse(priority(&chunk[i])));
+        }
+        if !parallel {
+            // Serial walk, re-checked per member: the scan may enter its drain
+            // phase (see `rayon_nest::toplevel_draining`) while a whale is
+            // still walking, at which point the remaining members fan out
+            // instead of finishing one by one on an otherwise idle pool. The
+            // heaviest go first: a member analysed for seconds on one thread
+            // cannot fan out, and met last in archive order it ran on alone
+            // after everything else had finished.
+            let ahead = if prioritized {
+                &heavy_items[..heavy_items.len().min(SERIAL_HEAVY_FIRST)]
+            } else {
+                &[]
+            };
+            let in_order = (0..chunk.len()).filter(|i| !ahead.contains(i));
+            let mut left = vec![true; chunk.len()];
+            for i in ahead.iter().copied().chain(in_order) {
+                if walked > 0
+                    && items.len() - walked > 1
+                    && crate::rayon_nest::inner_work_parallel()
+                {
+                    parallel = true;
+                    break;
+                }
+                deliver(i, f(&chunk[i]));
+                left[i] = false;
+                walked += 1;
+            }
+            if !parallel {
+                continue;
+            }
+            heavy_items.retain(|&i| left[i]);
+            light_items.retain(|&i| left[i]);
         }
         // `join`'s left side runs here; the right side is the only stealable
         // job. Heavy members run a bounded number at a time rather than one

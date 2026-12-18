@@ -31,6 +31,9 @@ pub(super) struct ResultCache {
     settings: Vec<u8>,
     /// The walk stamp of the inputs as this run found them.
     stamp: String,
+    /// Non-fixture digest (engine, settings, expectations, rule sources) so a
+    /// build, setting, or rule change skips hashing all 33k fixtures on load.
+    header: OnceLock<Option<String>>,
     /// The content key, derived from the shared rule snapshot and the
     /// fixtures' bytes on first use. A stamp hit never needs it.
     key: OnceLock<Option<String>>,
@@ -43,6 +46,13 @@ struct Entry {
     /// Walk stamp at the time `key` was verified by content.
     #[serde(default)]
     stamp: Option<String>,
+    /// Fast non-IO tag (`engine:expectations:settings`) so rebuilds or flag
+    /// changes reject stale entries without reading the 66k rule tree.
+    #[serde(default)]
+    run_tag: Option<String>,
+    /// Non-fixture digest at the time `key` was verified.
+    #[serde(default)]
+    header: Option<String>,
     /// `traits_repo::version()` at that time; deriving it again would hash
     /// the whole tree.
     #[serde(default)]
@@ -153,6 +163,7 @@ impl ResultCache {
             expectations,
             settings,
             stamp,
+            header: OnceLock::new(),
             key: OnceLock::new(),
         })
     }
@@ -161,6 +172,73 @@ impl ResultCache {
     /// per-fixture state to key on the same way.
     pub(super) fn settings(&self) -> &[u8] {
         &self.settings
+    }
+
+    fn run_tag(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            crate::traits_fingerprint::binary_identity(),
+            self.expectations,
+            hex::encode(&self.settings),
+        )
+    }
+
+    fn header(&self) -> Option<&str> {
+        self.header
+            .get_or_init(|| {
+                let sources = crate::rule_sources::shared(&self.traits_dir).ok()?;
+                Some(header_with_sources(
+                    &sources,
+                    &self.traits_dir,
+                    self.expectations,
+                    &self.settings,
+                    crate::traits_fingerprint::binary_identity(),
+                ))
+            })
+            .as_deref()
+    }
+
+    /// Seed the full content key from already-computed per-fixture SHA-256
+    /// digests so end-of-run cache publication never re-reads 33k fixtures.
+    pub(super) fn seed_key_from_digests(
+        &self,
+        sources: &crate::rule_sources::RuleSources,
+        targets: &[Target],
+        digests: &[Option<[u8; 32]>],
+    ) {
+        if self.key.get().is_some() || targets.len() != digests.len() {
+            return;
+        }
+        let Ok(cwd) = std::env::current_dir() else {
+            return;
+        };
+        let mut pairs: Vec<(PathBuf, [u8; 32])> =
+            Vec::with_capacity(sources.files().len() + targets.len());
+        for file in sources.files() {
+            pairs.push((
+                self.traits_dir.join(&file.relative_path),
+                Sha256::digest(&file.bytes).into(),
+            ));
+        }
+        for (t, d) in targets.iter().zip(digests) {
+            let Some(digest) = d else { return };
+            let p = t.path();
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            };
+            pairs.push((abs, *digest));
+        }
+        let key = fingerprint_from_hashed_files(
+            sources,
+            &self.traits_dir,
+            pairs,
+            self.expectations,
+            &self.settings,
+            crate::traits_fingerprint::binary_identity(),
+        );
+        let _ = self.key.set(Some(key));
     }
 
     /// The content key of the inputs this run validates: the shared rule
@@ -201,6 +279,16 @@ impl ResultCache {
                 traits_version: entry.traits_version,
             });
         }
+        let run_tag = self.run_tag();
+        if entry.run_tag.as_deref().is_some_and(|tag| tag != run_tag) {
+            tracing::debug!("validation cache run tag differs");
+            return None;
+        }
+        let header = self.header()?;
+        if entry.header.as_deref() != Some(header) {
+            tracing::debug!("validation cache non-fixture header differs");
+            return None;
+        }
         let key = self.key()?;
         if entry.key != key {
             tracing::debug!(cached = %entry.key, current = %key, "validation cache inputs differ");
@@ -213,6 +301,8 @@ impl ResultCache {
             key: key.to_owned(),
             outcome: entry.outcome,
             stamp: Some(self.stamp.clone()),
+            run_tag: Some(run_tag),
+            header: Some(header.to_owned()),
             traits_version: entry.traits_version,
         });
         let entry: Entry = serde_json::from_slice(&bytes).ok()?;
@@ -303,6 +393,8 @@ impl ResultCache {
                 ),
             },
             stamp,
+            run_tag: Some(self.run_tag()),
+            header: self.header().map(str::to_owned),
             traits_version: crate::traits_repo::version(),
         };
         self.write(&entry);
@@ -482,6 +574,56 @@ fn fingerprint(
     )
 }
 
+fn header_with_sources(
+    sources: &crate::rule_sources::RuleSources,
+    traits_dir: &Path,
+    expectations: &str,
+    settings: &[u8],
+    engine: &str,
+) -> String {
+    let mut hash = Sha256::new();
+    field(&mut hash, b"cleave-full-validation-header-v1");
+    field(&mut hash, traits_dir.as_os_str().as_encoded_bytes());
+    field(&mut hash, engine.as_bytes());
+    field(&mut hash, settings);
+    field(&mut hash, expectations.as_bytes());
+    for dir in sources.directories() {
+        field(&mut hash, dir.as_os_str().as_encoded_bytes());
+    }
+    for file in sources.files() {
+        field(&mut hash, file.relative_path.as_os_str().as_encoded_bytes());
+        field(&mut hash, &Sha256::digest(&file.bytes));
+    }
+    hex::encode(hash.finalize())
+}
+
+fn fingerprint_from_hashed_files(
+    sources: &crate::rule_sources::RuleSources,
+    traits_dir: &Path,
+    mut files: Vec<(PathBuf, [u8; 32])>,
+    expectations: &str,
+    settings: &[u8],
+    engine: &str,
+) -> String {
+    let mut hash = Sha256::new();
+    field(&mut hash, b"cleave-full-validation-v6");
+    field(&mut hash, traits_dir.as_os_str().as_encoded_bytes());
+    field(&mut hash, engine.as_bytes());
+    field(&mut hash, settings);
+    field(&mut hash, expectations.as_bytes());
+    for dir in sources.directories() {
+        field(&mut hash, dir.as_os_str().as_encoded_bytes());
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, content_sha) in files {
+        let mut file = Sha256::new();
+        field(&mut file, path.as_os_str().as_encoded_bytes());
+        field(&mut file, &content_sha);
+        field(&mut hash, &file.finalize());
+    }
+    hex::encode(hash.finalize())
+}
+
 fn fingerprint_with_sources(
     sources: &crate::rule_sources::RuleSources,
     traits_dir: &Path,
@@ -490,15 +632,6 @@ fn fingerprint_with_sources(
     settings: &[u8],
     engine: &str,
 ) -> Result<String> {
-    let mut hash = Sha256::new();
-    field(&mut hash, b"cleave-full-validation-v5");
-    field(&mut hash, traits_dir.as_os_str().as_encoded_bytes());
-    field(&mut hash, engine.as_bytes());
-    field(&mut hash, settings);
-    field(&mut hash, expectations.as_bytes());
-    for dir in sources.directories() {
-        field(&mut hash, dir.as_os_str().as_encoded_bytes());
-    }
     let mut files: Vec<_> = sources
         .files()
         .iter()
@@ -518,29 +651,28 @@ fn fingerprint_with_sources(
         };
         (path, None)
     }));
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    let digests: Result<Vec<_>> = files
-        .par_iter()
+    let hashed: Result<Vec<(PathBuf, [u8; 32])>> = files
+        .into_par_iter()
         .map(|(path, bytes)| {
-            let fresh;
-            let bytes = match bytes {
-                Some(bytes) => bytes.as_ref(),
+            let digest: [u8; 32] = match bytes {
+                Some(bytes) => Sha256::digest(&bytes).into(),
                 None => {
-                    fresh = std::fs::read(path)
+                    let fresh = std::fs::read(&path)
                         .with_context(|| format!("hashing {}", path.display()))?;
-                    &fresh
+                    Sha256::digest(&fresh).into()
                 }
             };
-            let mut file = Sha256::new();
-            field(&mut file, path.as_os_str().as_encoded_bytes());
-            field(&mut file, bytes);
-            Ok(file.finalize())
+            Ok((path, digest))
         })
         .collect();
-    for digest in digests? {
-        field(&mut hash, &digest);
-    }
-    Ok(hex::encode(hash.finalize()))
+    Ok(fingerprint_from_hashed_files(
+        sources,
+        traits_dir,
+        hashed?,
+        expectations,
+        settings,
+        engine,
+    ))
 }
 
 #[cfg(test)]

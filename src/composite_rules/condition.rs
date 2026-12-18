@@ -1552,9 +1552,10 @@ impl PathInput {
                 "file.basename" | "file.stem" | "file.extension" => {
                     path_basename(a) == path_basename(b)
                 }
-                // Derived from the bytes, not the path: identical content
-                // reads the same value anywhere.
-                "file.size" | "file.size_bytes" | "file.entropy" | "file.sha256" => true,
+                // Derived from the bytes or from the already-keyed lineage
+                // (`Lineage::cache_key`), never from the path string.
+                "file.size" | "file.size_bytes" | "file.entropy" | "file.sha256"
+                | "file.encoding" | "file.member" => true,
                 _ => a == b,
             },
             Self::Query(q) => {

@@ -767,16 +767,28 @@ pub(super) fn literal_coverage_in_bucket(
         .map(|chunk| ungated_matches(chunk, bucket, &haystacks, facts.as_deref(), &phrase_scopes))
         .collect();
 
+    // Pre-count in-scope ungated hits per phrase so any phrase whose upper
+    // bound (`ungated_in_scope + gated_in_scope`) cannot reach
+    // `MAX_REGEXES_COVERING_A_LITERAL` skips gated regex compilation and
+    // execution completely (>85% of phrases and gated patterns).
     let mut phrases_of: Vec<Vec<usize>> = vec![Vec::new(); bucket.len()];
     for (phrase_idx, candidates) in gated.iter().enumerate() {
-        for &idx in candidates {
-            if bucket[idx]
-                .for_types
-                .overlap_mask()
-                .intersects(phrase_scopes[phrase_idx])
-            {
-                phrases_of[idx].push(phrase_idx);
-            }
+        let scope = phrase_scopes[phrase_idx];
+        let ungated_in_scope = chunk_matches
+            .iter()
+            .flat_map(|m| m[phrase_idx].iter())
+            .filter(|&&idx| scope.intersects(bucket[idx].for_types.overlap_mask()))
+            .count();
+        let gated_in_scope: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&idx| scope.intersects(bucket[idx].for_types.overlap_mask()))
+            .collect();
+        if ungated_in_scope + gated_in_scope.len() < MAX_REGEXES_COVERING_A_LITERAL {
+            continue;
+        }
+        for idx in gated_in_scope {
+            phrases_of[idx].push(phrase_idx);
         }
     }
     let gated_hits: Vec<(usize, usize)> = phrases_of
@@ -887,6 +899,12 @@ pub(super) fn literal_coverage_in_bucket(
 }
 
 enum CoverageMatcher {
+    SharedBytes {
+        engine: std::sync::Arc<crate::composite_rules::condition::Engine>,
+        source: String,
+        size_limit: Option<usize>,
+        unicode: Option<Option<regex::Regex>>,
+    },
     Bytes {
         re: regex::bytes::Regex,
         size_limit: Option<usize>,
@@ -897,13 +915,24 @@ enum CoverageMatcher {
 
 impl CoverageMatcher {
     fn compile(source: &str, size_limit: Option<usize>) -> Option<Self> {
-        // Byte-mode compilation avoids Unicode UTF-8 class expansion and is
-        // ~5-10x faster for ASCII patterns on ASCII phrases.
+        // Reuse the process-wide `shared_byte_engine` cache whenever within the
+        // standard NFA budget so compilation is shared with runtime evaluation.
         if source.is_ascii()
             && !source.contains("\\u")
             && !source.contains("\\p")
             && !source.contains("\\P")
         {
+            if size_limit.is_none_or(|l| l >= crate::composite_rules::evaluators::REGEX_SIZE_LIMIT)
+                && let Some(engine) =
+                    crate::composite_rules::condition::shared_byte_engine(source, false, false)
+            {
+                return Some(Self::SharedBytes {
+                    engine,
+                    source: source.to_owned(),
+                    size_limit,
+                    unicode: None,
+                });
+            }
             let mut builder = regex::bytes::RegexBuilder::new(source);
             builder.unicode(false);
             if let Some(limit) = size_limit {
@@ -926,6 +955,27 @@ impl CoverageMatcher {
 
     fn is_match(&mut self, haystack: &str) -> bool {
         match self {
+            Self::SharedBytes {
+                engine,
+                source,
+                size_limit,
+                unicode,
+            } => {
+                if haystack.is_ascii() {
+                    engine.is_match(haystack.as_bytes())
+                } else {
+                    unicode
+                        .get_or_insert_with(|| {
+                            let mut builder = regex::RegexBuilder::new(source);
+                            if let Some(limit) = *size_limit {
+                                builder.size_limit(limit);
+                            }
+                            builder.build().ok()
+                        })
+                        .as_ref()
+                        .is_some_and(|u| u.is_match(haystack))
+                }
+            }
             Self::Bytes {
                 re,
                 size_limit,

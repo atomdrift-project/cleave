@@ -102,6 +102,52 @@ impl GenericAnalyzer {
         file_path: &Path,
         content: &str,
     ) -> AnalysisReport {
+        if crate::validation_performance::active() {
+            let sha256 = crate::analyzers::utils::calculate_sha256(content.as_bytes());
+            let opts_key = format!(
+                "generic-cfg:{}:{}:{}:{}:{}",
+                self.file_type.label(),
+                crate::analyzers::Lineage::cache_key(self.lineage.as_ref(), self.file_type.label()),
+                self.detect_embedded,
+                self.engine.compact_members(),
+                self.engine.rules().traits_revision(),
+            );
+            let path_str = file_path.display().to_string();
+            if let Some(mut cached) =
+                crate::validation_performance::lookup_session_report(&sha256, &opts_key)
+                && (cached.target.path == path_str
+                    || crate::shared_resources::adopt_report_under(
+                        &mut cached,
+                        &path_str,
+                        self.engine.rules().as_ref(),
+                    ))
+            {
+                crate::restamp_path_derived_values(&mut cached, file_path);
+                return cached;
+            }
+            let ctx = Some(crate::analysis_context::AnalysisContext::open_with(
+                filefacts::OpenOptions::new().file_type(self.file_type),
+                file_path,
+                content.as_bytes(),
+            ));
+            let report = self.analyze_source_internal(
+                file_path,
+                content,
+                None,
+                None,
+                None,
+                Some(sha256.clone()),
+                false,
+                ctx.as_ref(),
+                None,
+            );
+            if crate::yara_engine::yara_degradation().is_none()
+                && !crate::analysis_cache::evaluation_incomplete(&report)
+            {
+                crate::validation_performance::store_session_report(&sha256, &opts_key, &report);
+            }
+            return report;
+        }
         let ctx = Some(crate::analysis_context::AnalysisContext::open_with(
             filefacts::OpenOptions::new().file_type(self.file_type),
             file_path,
@@ -459,7 +505,18 @@ impl GenericAnalyzer {
                 .is_some_and(|ext| {
                     ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara")
                 });
+        let skip_yara = matches!(self.file_type, FileType::Ani | FileType::Nrbf)
+            .then_some(false)
+            .unwrap_or_else(|| {
+                crate::engine::yara_skip_reason(
+                    &report.target.path,
+                    self.file_type,
+                    eval_bytes.len(),
+                )
+                .is_some()
+            });
         let inline_yara = if !is_yara_rule_source
+            && !skip_yara
             && (matches!(
                 self.file_type,
                 FileType::Data | FileType::Ani | FileType::Nrbf

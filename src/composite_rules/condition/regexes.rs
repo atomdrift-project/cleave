@@ -75,11 +75,6 @@ impl TraitRegex {
     /// ranges, which fail to parse in byte mode — and it also yields a
     /// byte-searching engine, so nothing downstream changes.
     pub(super) fn compile(pattern: &str) -> Option<TraitRegex> {
-        let min_len = regex_syntax::parse(pattern)
-            .ok()?
-            .properties()
-            .minimum_len()
-            .unwrap_or(0);
         // Non-ASCII patterns keep codepoint semantics. Byte mode matches their
         // literals fine (they compile to UTF-8 bytes) but silently stops folding
         // their case under `(?i)`, and the corpus relies on that for
@@ -88,15 +83,22 @@ impl TraitRegex {
         // compile time, no runtime branch, no second engine.
         //
         // The `\p{..}`-and-ranges patterns are ASCII *source* but cannot parse
-        // in byte mode at all, so they take the same fallback via `or_else`.
-        let engine = if !pattern.is_ascii() {
-            Arc::new(Engine::new(compile_codepoint(pattern)?))
-        } else {
-            match shared_byte_engine(pattern, false, false) {
-                Some(re) => re,
-                None => Arc::new(Engine::new(compile_codepoint(pattern)?)),
-            }
-        };
+        // in byte mode at all, so they take the same fallback below.
+        if pattern.is_ascii()
+            && let Some((engine, min_len)) = shared_byte_engine_with_min_len(pattern, false, false)
+        {
+            return Some(TraitRegex {
+                engine,
+                pattern: pattern.into(),
+                min_len,
+            });
+        }
+        let min_len = regex_syntax::parse(pattern)
+            .ok()?
+            .properties()
+            .minimum_len()
+            .unwrap_or(0);
+        let engine = Arc::new(Engine::new(compile_codepoint(pattern)?));
         Some(TraitRegex {
             engine,
             pattern: pattern.into(),
@@ -238,10 +240,18 @@ impl TraitRegex {
 /// in byte mode (`\p{..}` classes, non-ASCII ranges) — the signal for
 /// [`TraitRegex::compile`] to fall back to [`compile_codepoint`].
 pub(crate) fn shared_byte_engine(
+    pattern: &str,
+    insensitive: bool,
+    multiline: bool,
+) -> Option<Arc<Engine>> {
+    shared_byte_engine_with_min_len(pattern, insensitive, multiline).map(|(engine, _)| engine)
+}
+
+fn shared_byte_engine_with_min_len(
     mut pattern: &str,
     mut insensitive: bool,
     mut multiline: bool,
-) -> Option<Arc<Engine>> {
+) -> Option<(Arc<Engine>, usize)> {
     // Both matchers add leading flags. Normalize those flags in the cache
     // key, preserving all scoped flags and the order of subsequent overrides.
     loop {
@@ -261,13 +271,17 @@ pub(crate) fn shared_byte_engine(
     }
     multiline &= memchr::memchr2(b'^', b'$', pattern.as_bytes()).is_some();
     type Key = (Box<str>, bool, bool);
-    type Engines = lru::LruCache<Key, std::sync::Weak<Engine>, rustc_hash::FxBuildHasher>;
+    type Entry = (std::sync::Weak<Engine>, usize);
+    type Engines = lru::LruCache<Key, Entry, rustc_hash::FxBuildHasher>;
     static ENGINES: std::sync::LazyLock<parking_lot::Mutex<Engines>> =
         std::sync::LazyLock::new(|| {
             parking_lot::Mutex::new(Engines::with_hasher(REGEX_CACHE_CAP, Default::default()))
         });
     let mut key = (Box::from(pattern), insensitive, multiline);
-    let existing = ENGINES.lock().peek(&key).and_then(std::sync::Weak::upgrade);
+    let existing = ENGINES
+        .lock()
+        .peek(&key)
+        .and_then(|(weak, min_len)| Some((weak.upgrade()?, *min_len)));
     if let Some(existing) = existing {
         return Some(existing);
     }
@@ -279,12 +293,16 @@ pub(crate) fn shared_byte_engine(
         .build()
         .parse(pattern)
         .ok()?;
+    let min_len = hir.properties().minimum_len().unwrap_or(0);
     // A caret in a negated character class and a literal dollar do not
     // change meaning in multiline mode. Share the byte matcher across both
     // modes whenever the translated expression has no line anchors.
     if multiline && !hir.properties().look_set().contains_anchor_line() {
         key.2 = false;
-        let existing = ENGINES.lock().peek(&key).and_then(std::sync::Weak::upgrade);
+        let existing = ENGINES
+            .lock()
+            .peek(&key)
+            .and_then(|(weak, min_len)| Some((weak.upgrade()?, *min_len)));
         if let Some(existing) = existing {
             return Some(existing);
         }
@@ -295,12 +313,15 @@ pub(crate) fn shared_byte_engine(
         .ok()?;
     let engine = Arc::new(Engine::new(re));
     let mut engines = ENGINES.lock();
-    if let Some(existing) = engines.peek(&key).and_then(std::sync::Weak::upgrade) {
+    if let Some(existing) = engines
+        .peek(&key)
+        .and_then(|(weak, min_len)| Some((weak.upgrade()?, *min_len)))
+    {
         return Some(existing);
     }
-    engines.put(key, Arc::downgrade(&engine));
+    engines.put(key, (Arc::downgrade(&engine), min_len));
     drop(engines);
-    Some(engine)
+    Some((engine, min_len))
 }
 
 /// The span of `pattern`'s first capture group in the match at `span` of
@@ -414,6 +435,50 @@ pub(super) fn compile_codepoint(pattern: &str) -> Option<regex_automata::meta::R
         .ok()
 }
 
+/// The engine of a tree-sitter `#match?` pattern, with the semantics of the
+/// `regex::bytes::Regex::new` its Rust binding compiles: Unicode classes over
+/// arbitrary bytes, and the same program ceiling. Built like every other rule
+/// regex, so it leases scratch from the shared pool and carries no one-pass
+/// DFA.
+///
+/// Tree-sitter compiles its own copy of every pattern to evaluate the query;
+/// this one prunes queries that cannot match, and one engine serves every
+/// query that names the pattern: a folder scan asked for 1,623 engines of 742
+/// patterns, 65 MiB where 29 do. Entries are weak, so dropping the last query
+/// that uses an engine frees it.
+///
+/// The 8% of patterns whose programs pass 16 KiB hold most of those bytes,
+/// but the queries they prune run past validation's cost fence without them.
+pub(crate) fn shared_node_match(pattern: &str) -> Option<Arc<Engine>> {
+    type Engines = rustc_hash::FxHashMap<Box<str>, std::sync::Weak<Engine>>;
+    static ENGINES: parking_lot::Mutex<Engines> =
+        parking_lot::Mutex::new(Engines::with_hasher(rustc_hash::FxBuildHasher));
+    let live = |engines: &Engines| engines.get(pattern).and_then(std::sync::Weak::upgrade);
+
+    let held = live(&ENGINES.lock());
+    if held.is_some() {
+        return held;
+    }
+    // Compiled outside the lock: queries are built on many threads at once.
+    let re = regex_automata::meta::Regex::builder()
+        .syntax(regex_automata::util::syntax::Config::new().utf8(false))
+        .configure(engine_config().utf8_empty(false))
+        .build(pattern)
+        .ok()?;
+    let engine = Arc::new(Engine::new(re));
+    let mut engines = ENGINES.lock();
+    if let Some(raced) = live(&engines) {
+        return Some(raced);
+    }
+    // Dead entries are swept as the table doubles, so it tracks live engines.
+    if engines.len() == engines.capacity() {
+        engines.retain(|_, engine| engine.strong_count() > 0);
+    }
+    engines.insert(pattern.into(), Arc::downgrade(&engine));
+    drop(engines);
+    Some(engine)
+}
+
 /// Per-thread memo in front of [`REGEX_CACHE`].
 ///
 /// [`cached_regex`] runs once per regex condition per evaluation, and the store
@@ -434,7 +499,7 @@ pub(super) fn compile_codepoint(pattern: &str) -> Option<regex_automata::meta::R
 /// regex — only cost a miss.
 ///
 /// Workers keep weak references so a budget eviction can actually release the engine.
-pub(super) const LOCAL_REGEX_SLOTS: usize = 4096;
+pub(super) const LOCAL_REGEX_SLOTS: usize = 65_536;
 
 thread_local! {
     static LOCAL_REGEX: std::cell::RefCell<Vec<std::sync::Weak<TraitRegex>>> = {

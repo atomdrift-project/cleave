@@ -2271,11 +2271,25 @@ fn pattern_root_kinds_reads_single_node_patterns() {
         pattern_root_kinds("(call_expression function: [(identifier) (member_expression)] @f)"),
         Some(vec!["call_expression"])
     );
-    // Sibling, alternation, wildcard, anonymous and quantified roots walk the
-    // whole tree.
+    for query in [
+        "[(identifier) (string)] @x",
+        "([(identifier) @a (string)] @x (#match? @x \"^a\"))",
+    ] {
+        assert_eq!(
+            pattern_root_kinds(query),
+            Some(vec!["identifier", "string"]),
+            "{query}"
+        );
+    }
+    // Sibling, wildcard, anonymous and quantified roots are not node kinds.
     for query in [
         "((identifier) @a (identifier) @b)",
-        "[(identifier) (string)] @x",
+        "[(identifier) (_)] @x",
+        "[(identifier) \"delete\"] @x",
+        "[(identifier)+ (string)] @x",
+        "[((identifier) (string)) (number)] @x",
+        "[(identifier) (string)]+ @x",
+        "[]",
         "(_ (identifier)) @x",
         "\"delete\" @kw",
         "(identifier)+ @ids",

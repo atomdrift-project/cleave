@@ -141,6 +141,91 @@ struct FlightState {
 
 static IN_FLIGHT: OnceLock<Mutex<HashMap<FlightKey, Weak<FlightState>>>> = OnceLock::new();
 
+/// Notices, during a wait, that nothing in the process is computing.
+///
+/// A wait is for an owner that is working. Rayon lets a thread blocked in a
+/// `join` run any pending job on top of it, a whole analysis included; when
+/// that analysis waits for an owner whose own `join` needs the frame
+/// underneath, neither can move, every thread sleeps, and the wait ran to
+/// its deadline: 180 s, once in some 30 scans of a folder whose packages
+/// fetch one wheel twice. Which frames a thread holds is rayon's to know, so
+/// the cycle is recognised by its effect: a working thread uses a whole
+/// processor, and a waiter polling some 0.3% of one.
+///
+/// An owner waiting on a child process or a slow disk looks idle too. Giving
+/// up there costs a second analysis, on processors nothing else wanted.
+struct IdleWatch {
+    /// When the current window began, and the process's CPU time then.
+    window: (std::time::Instant, std::time::Duration),
+    /// How long the windows before it have been idle, back to the last busy one.
+    idle: std::time::Duration,
+}
+
+impl IdleWatch {
+    /// The shortest stretch judged busy or idle.
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+    /// The idle stretch that ends a wait.
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// `None` where the platform does not report the process's CPU time: a
+    /// wait there ends only at its deadline.
+    fn start() -> Option<Self> {
+        Some(Self {
+            window: (std::time::Instant::now(), process_cpu_time()?),
+            idle: std::time::Duration::ZERO,
+        })
+    }
+
+    /// Whether the process has now been idle for [`Self::GIVE_UP`].
+    fn idle_too_long(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(self.window.0) < Self::WINDOW {
+            return false;
+        }
+        process_cpu_time().is_some_and(|cpu| self.observe(now, cpu))
+    }
+
+    /// Close the window at `now`, when the process had used `cpu`, and say
+    /// whether the idle stretch has reached [`Self::GIVE_UP`]. A window is
+    /// busy when the process used a quarter of one processor through it.
+    fn observe(&mut self, now: std::time::Instant, cpu: std::time::Duration) -> bool {
+        let elapsed = now.saturating_duration_since(self.window.0);
+        let busy = cpu.saturating_sub(self.window.1) >= elapsed / 4;
+        self.idle = if busy {
+            std::time::Duration::ZERO
+        } else {
+            self.idle + elapsed
+        };
+        self.window = (now, cpu);
+        self.idle >= Self::GIVE_UP
+    }
+}
+
+/// The user and system CPU time this process has used.
+#[cfg(unix)]
+fn process_cpu_time() -> Option<std::time::Duration> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `usage` is valid and writable for the call.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `getrusage` returned 0, so it filled `usage`.
+    let usage = unsafe { usage.assume_init() };
+    let time = |t: libc::timeval| {
+        let nanos = u32::try_from(t.tv_usec).ok()?.checked_mul(1000)?;
+        Some(std::time::Duration::new(
+            u64::try_from(t.tv_sec).ok()?,
+            nanos,
+        ))
+    };
+    Some(time(usage.ru_utime)? + time(usage.ru_stime)?)
+}
+
+#[cfg(not(unix))]
+fn process_cpu_time() -> Option<std::time::Duration> {
+    None
+}
+
 /// The role a caller holds while analyzing one content hash.
 pub(crate) struct ReportFlight {
     key: FlightKey,
@@ -282,12 +367,13 @@ impl ReportFlight {
     /// steals a foreign job can nest into another wait, or hold a half of
     /// the very join the owner is blocked in — both observed as multi-minute
     /// stalls. Owners themselves never wait (see `owns_any_flight`), and a
-    /// waiter holds nothing another thread's join depends on, so the owner
-    /// always makes progress and the wait resolves.
+    /// waiter is meant to hold nothing another thread's join depends on, so
+    /// the owner makes progress and the wait resolves.
     ///
-    /// Returns `None` when `deadline` passes first: the caller then analyzes
-    /// on its own, so any wait cycle this design has not foreseen degrades
-    /// into duplicated work rather than a wedged scan.
+    /// Returns `None` when `deadline` passes first, or once the process has
+    /// stopped computing (see [`IdleWatch`]): the caller then analyzes on its
+    /// own, so any wait cycle this design has not foreseen degrades into
+    /// duplicated work rather than a wedged scan.
     pub(crate) fn wait_yielding(
         &self,
         deadline: std::time::Duration,
@@ -300,6 +386,7 @@ impl ReportFlight {
         // must not trip the deadline.
         let mut waited = std::time::Duration::ZERO;
         let mut mark = std::time::Instant::now();
+        let mut idle = IdleWatch::start();
         loop {
             waited += mark.elapsed();
             mark = std::time::Instant::now();
@@ -320,6 +407,16 @@ impl ReportFlight {
                     owner_thread = ?self.state.owner_thread,
                     owner = %self.owner_label(),
                     "single-flight wait exceeded its deadline; analyzing independently"
+                );
+                return None;
+            }
+            if idle.as_mut().is_some_and(IdleWatch::idle_too_long) {
+                tracing::warn!(
+                    waited_ms = waited.as_millis() as u64,
+                    sha256 = %self.key.sha256,
+                    owner_thread = ?self.state.owner_thread,
+                    owner = %self.owner_label(),
+                    "single-flight wait found the process idle; analyzing independently"
                 );
                 return None;
             }
@@ -1351,10 +1448,10 @@ fn stored_report(
     options: &AnalysisOptions,
     settings: &Settings,
 ) -> Option<AnalysisReport> {
-    if crate::validation_performance::active() {
-        return None;
-    }
     let opts_hash = typed_options_hash(options, settings, file_type);
+    if crate::validation_performance::active() {
+        return crate::validation_performance::lookup_session_report(sha256, &opts_hash);
+    }
     // A lookup keys on the ambient revision: it asks for a result computed
     // under the rules this caller is about to run.
     let traits_ts = ambient_traits_revision();
@@ -1402,7 +1499,9 @@ fn cached_file_under(
     // In particular, lib.rs cannot donate a negative build.rs-name result.
     if file.path.is_empty()
         || (file.path != path
-            && !rules.is_some_and(|rules| rules.paths_equivalent(&file.path, path)))
+            && !rules.is_some_and(|rules| {
+                rules.paths_equivalent_for_type(&file.path, path, &file.file_type)
+            }))
     {
         return None;
     }
@@ -1473,16 +1572,21 @@ pub(crate) fn report_cache_store(
     report: &mut AnalysisReport,
     traits_revision: i64,
 ) {
-    // Validation never reads the cache (see `report_cache_lookup`), and its
-    // fixtures are read back by nothing else: storing them only serialized
-    // every report and kept the writer busy to the end of the run.
-    if yara_degraded() || evaluation_incomplete(report) || crate::validation_performance::active() {
+    // Validation never touches the persistent cross-run cache, so storing to
+    // SQLite or serializing JSON is skipped; retain only an unserialized
+    // session-scoped reference so identical bytes within this run share their
+    // freshly measured report under `cached_report_under`.
+    if yara_degraded() || evaluation_incomplete(report) {
+        return;
+    }
+    let opts_hash = typed_options_hash(options, settings, file_type);
+    if crate::validation_performance::active() {
+        crate::validation_performance::store_session_report(sha256, &opts_hash, report);
         return;
     }
     let Ok(json) = report_json(report) else {
         return;
     };
-    let opts_hash = typed_options_hash(options, settings, file_type);
     if let Some(path) = db_path() {
         writer::store(
             path,
@@ -1558,15 +1662,16 @@ pub(crate) fn file_analysis_cache_lookup(
     path: &str,
     rules: Option<&CapabilityMapper>,
 ) -> Option<FileAnalysis> {
-    if crate::validation_performance::active() {
-        return None;
-    }
     // FileAnalysis has no child inventory. An archive must use a full report
     // cache hit or be analyzed again, never be reconstructed as a leaf.
     if archive_file_type(file_type) {
         return None;
     }
     let opts_hash = typed_options_hash(options, settings, file_type);
+    if crate::validation_performance::active() {
+        let fa = crate::validation_performance::lookup_session_file_analysis(sha256, &opts_hash)?;
+        return cached_file_under(fa, path, rules);
+    }
     // See `report_cache_lookup`: ambient revision, not a pinned one.
     let traits_ts = ambient_traits_revision();
     let key = memo_key(sha256, &opts_hash, traits_ts);
@@ -1618,8 +1723,7 @@ pub(crate) fn file_analysis_cache_store(
     report: &AnalysisReport,
     traits_revision: i64,
 ) {
-    if crate::validation_performance::active()
-        || archive_file_type(file_type)
+    if archive_file_type(file_type)
         || !complete_leaf_report(report)
         || yara_degraded()
         || evaluation_incomplete(report)
@@ -1630,6 +1734,11 @@ pub(crate) fn file_analysis_cache_store(
     let mut fa = report.to_file_analysis(0, engine);
     // Negative path matches depend on the origin too.
     fa.path = origin.display().to_string();
+    if crate::validation_performance::active() {
+        let opts_hash = typed_options_hash(options, engine.settings(), file_type);
+        crate::validation_performance::store_session_file_analysis(sha256, &opts_hash, fa);
+        return;
+    }
     let Ok(json) = serde_json::to_vec(&fa) else {
         return;
     };

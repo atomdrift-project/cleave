@@ -68,7 +68,11 @@ pub(super) fn analyze_file_with_engine<P: AsRef<Path>>(
 
     // Tree-sitter queries first compile during analysis; keep what they
     // taught the derivation memo so the next process can skip them.
-    crate::capabilities::derivation_memo::persist();
+    // Batch fixture validation persists once when the session ends instead of
+    // serializing ~20 MB of bincode after every fixture across 16 workers.
+    if !crate::validation_performance::running_fixtures() {
+        crate::capabilities::derivation_memo::persist();
+    }
     match outcome {
         Ok(result) => result.map(|mut report| {
             report.engine = Some(engine.clone());
@@ -855,10 +859,14 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     let file_data = file_data_wrapper.as_slice();
     let path_label = path.to_str().unwrap_or("unknown");
 
-    // Detect file type from already-loaded data (no extra read)
+    // Detect file type from already-loaded data (no extra read). Keep the full
+    // `FileId` so `AnalysisContext::open_with` below can skip re-running magic,
+    // tar inflation, and generic XOR recovery while preserving mismatch facts.
     set_phase("cleave:detect");
     tracing::debug!("Detecting file type for: {}", path.display());
-    let file_type = analyzers::detect_file_type_from_data(path, file_data);
+    let fileid = filefacts::FileId::from_path_and_bytes(path, file_data);
+    let detected = (fileid.file_type() != FileType::Unknown).then(|| fileid.file_type());
+    let file_type = analyzers::detect_file_type_from_detected(path, file_data, detected);
     // A leaf's findings depend on where it sits, so its cache entries do too.
     let file_type_key = analyzers::Lineage::cache_key(lineage, file_type.label());
     let file_type_key = file_type_key.as_str();
@@ -1026,29 +1034,11 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     // per-arch slice for structure but still sources its strings from here.
     // Types whose analyzer reads from a filefacts `AnalysisContext`: open it
     // once here and thread it through `AnalysisInput` so the file is parsed a
-    // single time. Source code (unified/generic) plus the image analyzers
-    // (jpeg/png) and Java bytecode qualify; binaries take the dedicated arms
-    // above, and Office types with their own parser are intentionally excluded.
-    let threads_ctx = file_type.is_source_code()
-        || matches!(
-            file_type,
-            FileType::Jpeg
-                | FileType::Png
-                | FileType::Font
-                | FileType::Wav
-                | FileType::Aiff
-                | FileType::Mp3
-                | FileType::Mp4
-                | FileType::Avif
-                | FileType::Tiff
-                | FileType::Ico
-                | FileType::Gif
-                | FileType::Bmp
-                | FileType::Webp
-                | FileType::Wasm
-                | FileType::Dex
-                | FileType::JavaClass
-        );
+    // single time. Every non-archive format except the dedicated native-binary
+    // arms (which borrow `file_ctx` directly) and Office containers (which run
+    // their own OLE/OOXML subfile pipeline) consumes `input.parsed_ctx`.
+    let threads_ctx = !file_type.is_archive()
+        && !matches!(file_type, FileType::Pe | FileType::Elf | FileType::MachO);
     let yara_prefetch = |ftypes: &[&str]| {
         if cancel_for_yara
             .as_ref()
@@ -1068,11 +1058,12 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     // parse). Mirrors `stng_scan`'s `(_, elapsed)`.
     let open_ctx_strings = || {
         let t = std::time::Instant::now();
-        let ctx = crate::analysis_context::AnalysisContext::open_with(
-            facts_options.clone(),
-            path,
-            file_data,
-        );
+        let opts = if normalized_data.is_none() {
+            facts_options.clone().fileid(fileid)
+        } else {
+            facts_options.clone()
+        };
+        let ctx = crate::analysis_context::AnalysisContext::open_with(opts, path, file_data);
         let _ = ctx.text_rows();
         (Some(ctx), t.elapsed().as_millis() as u64)
     };

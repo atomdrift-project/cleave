@@ -33,16 +33,18 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use regex_automata::meta;
 use rustc_hash::FxBuildHasher;
 
-/// Global pool budget in bytes: 32 MiB per hardware thread, clamped to
-/// 512 MiB..=4 GiB on 64-bit hosts (64 MiB on a 32-bit address space, where
+/// Global pool budget in bytes: 16 MiB per hardware thread, clamped to
+/// 256 MiB..=4 GiB on 64-bit hosts (64 MiB on a 32-bit address space, where
 /// scratch must not crowd the scanner's working set).
 ///
-/// Measured and deliberately left here: 16 MiB/thread cuts the
-/// 510-archive npm corpus from 6.0 GB to 4.8 GB peak at no wall cost, but on
-/// a 1.1 GB corpus of large archives it costs ~3.5% wall and ~6% CPU (same
-/// engine, 407 s -> 421 s), because the per-(regex, thread) caches it drops
-/// are rebuilt on big files. Operators who want the memory back set
-/// `CLEAVE_REGEX_SCRATCH_MB=16`. An explicit
+/// The caches a budget admits occupy nearly twice its bytes: it counts what
+/// each holds, and their tables grow by doubling. It was 32 MiB per thread;
+/// 16 cut a 16-thread folder scan's peak from 4.5 GB to 4.0 GB at no cost in
+/// time or instructions, and a 16 GB sample corpus ran 1% more instructions
+/// (8 MiB: 2.5% more, for another 0.2 GB). An earlier engine measured 16 at
+/// ~3.5% wall on a 1.1 GB corpus of large archives, whose caches it dropped
+/// were rebuilt on big files; operators who see that set
+/// `CLEAVE_REGEX_SCRATCH_MB=32`. An explicit
 /// `CLEAVE_REGEX_SCRATCH_MB` (per-thread MiB, times available parallelism) is
 /// honored literally.
 ///
@@ -70,7 +72,7 @@ fn global_budget_bytes() -> usize {
                 (bytes, bytes)
             }
             None if usize::BITS >= 64 => {
-                let scans = threads.saturating_mul(32 * MIB).clamp(512 * MIB, FOUR_GIB);
+                let scans = threads.saturating_mul(16 * MIB).clamp(256 * MIB, FOUR_GIB);
                 let fixtures = threads.saturating_mul(16 * MIB).clamp(128 * MIB, scans);
                 (scans, fixtures)
             }

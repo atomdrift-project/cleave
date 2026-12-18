@@ -336,7 +336,7 @@ harness = false
 # builds where the extra link minutes are acceptable.
 [profile.release]
 lto = "thin"
-codegen-units = 16
+codegen-units = 1
 
 # Distribution profile: fat LTO + single codegen unit. Squeezes out the
 # last few percent of runtime at the cost of multi-minute link times.
@@ -348,7 +348,7 @@ codegen-units = 1
 
 [profile.profiling]
 inherits = "release"
-debug = true
+debug = "line-tables-only"
 
 [profile.test]
 opt-level = 1  # Faster test execution

@@ -161,9 +161,18 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `abi != macho`), so on Apple targets asking for one writes `<jemalloc>:
 /// option background_thread currently supports pthread only` to stderr before
 /// `main` — above every run, and impossible to suppress from Rust.
+///
+/// Apple targets also differ in two settings. They have no mapping ceiling
+/// to protect, and they count a muzzy page (freed with `MADV_FREE`, not yet
+/// reclaimed) as resident, so ten minutes of muzzy decay held 300 MB of a
+/// folder scan's peak that one second gives back. And with no background
+/// thread, dirty pages are purged only as their own arena allocates, so the
+/// extents of large short-lived buffers linger: `oversize_threshold` sends
+/// allocations of 1 MiB and up to the arena that returns them on free
+/// (220 MB of the same peak, for 0.3 s more system time in 80 s of CPU).
 #[cfg(target_vendor = "apple")]
 pub const JEMALLOC_CONF: &std::ffi::CStr =
-    c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:600000,retain:false";
+    c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:1000,retain:false,oversize_threshold:1048576";
 /// See the Apple-gated definition above.
 #[cfg(not(target_vendor = "apple"))]
 pub const JEMALLOC_CONF: &std::ffi::CStr =
@@ -1381,4 +1390,16 @@ mod tests;
 /// Call after analysis workers have joined; results are already available in memory.
 pub fn flush_analysis_cache() {
     analysis_cache::flush_pending();
+}
+
+/// Enable process-exit teardown bypass for single-invocation CLI runs when heap
+/// profiling is inactive.
+pub fn enable_cli_fast_exit() {
+    validation_performance::set_cli_exit_fast();
+}
+
+/// Whether the CLI process may exit immediately after flushing output and caches.
+#[must_use]
+pub fn cli_fast_exit_enabled() -> bool {
+    validation_performance::cli_exit_fast()
 }

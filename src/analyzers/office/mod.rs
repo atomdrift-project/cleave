@@ -56,17 +56,36 @@ impl OfficeAnalyzer {
         self
     }
 
-    fn analyze_office(
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_office<'a>(
         &self,
-        file_path: &Path,
-        data: &[u8],
+        file_path: &'a Path,
+        data: &'a [u8],
         file_type: &FileType,
         depth: u32,
         lineage: Option<&crate::analyzers::Lineage>,
         cancellation: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        precomputed_sha256: Option<&str>,
+        parsed_ctx: Option<&'a crate::analysis_context::AnalysisContext<'a>>,
     ) -> AnalysisReport {
-        let sha256 = hex::encode(Sha256::digest(data));
-        let office_ctx = crate::analysis_context::AnalysisContext::open(file_path, data);
+        let sha256 =
+            precomputed_sha256.map_or_else(|| hex::encode(Sha256::digest(data)), ToOwned::to_owned);
+        let owned_ctx = parsed_ctx.is_none().then(|| {
+            crate::analysis_context::AnalysisContext::open_with(
+                self.engine.filefacts_options(),
+                file_path,
+                data,
+            )
+        });
+        let Some(office_ctx) = parsed_ctx.or(owned_ctx.as_ref()) else {
+            return AnalysisReport::new(TargetInfo {
+                path: file_path.display().to_string(),
+                file_type: "unknown".to_string(),
+                size_bytes: data.len() as u64,
+                sha256,
+                architectures: None,
+            });
+        };
         let values = office_ctx.parsed.values();
         let kind = values
             .get("office.kind")
@@ -84,7 +103,7 @@ impl OfficeAnalyzer {
         .to_string();
 
         // VBA module source is decompressed by filefacts.
-        let vba_modules = vba::modules_from_ctx(Some(&office_ctx));
+        let vba_modules = vba::modules_from_ctx(Some(office_ctx));
 
         // Payload bytes for sub-analysis. fileid routes some non-documents
         // here by extension (Python's Tcl `msgs/*.msg` catalogs are text), so
@@ -120,7 +139,7 @@ impl OfficeAnalyzer {
         // (literals), so text rules see the lure a reader sees.
         report
             .strings
-            .extend(crate::strings::parser_literal_strings(&office_ctx));
+            .extend(crate::strings::parser_literal_strings(office_ctx));
 
         // VBA `Declare` imports, `CreateObject` ProgIDs and Sub/Function
         // declarations, before the capability mapper runs, so `type: symbol`
@@ -172,7 +191,7 @@ impl OfficeAnalyzer {
         self.engine.evaluate_and_merge_findings_with_precomputed(
             &mut report,
             data,
-            crate::capabilities::AnalysisBorrow::with_filefacts(None, Some(&office_ctx)),
+            crate::capabilities::AnalysisBorrow::with_filefacts(None, Some(office_ctx)),
             None,
             None,
             None,
@@ -246,7 +265,13 @@ impl OfficeAnalyzer {
 
             // filefacts is the string-extraction authority and source parser:
             // open the VBA module once and thread it into the sub-file analyzer.
-            let vba_ctx = crate::analysis_context::AnalysisContext::open(virtual_path, vba_bytes);
+            let vba_ctx = crate::analysis_context::AnalysisContext::open_with(
+                self.engine
+                    .filefacts_options()
+                    .fileid(filefacts::FileId::forced(FileType::Vbs)),
+                virtual_path,
+                vba_bytes,
+            );
             let strings = vba_ctx.text_rows();
             let mut input =
                 AnalysisInput::with_strings(virtual_path, vba_bytes, strings, FileType::Vbs)
@@ -470,6 +495,8 @@ impl Analyzer for OfficeAnalyzer {
             input.depth,
             input.lineage.as_ref(),
             cancellation,
+            input.sha256.as_deref(),
+            input.parsed_ctx,
         ))
     }
 
@@ -483,6 +510,8 @@ impl Analyzer for OfficeAnalyzer {
             0,
             None,
             self.cancellation.as_ref(),
+            None,
+            None,
         ))
     }
 }

@@ -8,9 +8,30 @@
 //! plain edit distance puts two away.
 //!
 //! Names are compared lowercased with `_` and `.` read as `-` (PEP 503's
-//! normal form), so `Py_Yaml` and `py-yaml` are the same name.
+//! normal form), so `Py_Yaml` and `py-yaml` are the same name. `::` reads as
+//! `-` too: CPAN ships the module `HTTP::Tiny` in the distribution `HTTP-Tiny`.
 
-use crate::datasets::Dataset;
+use std::collections::HashSet;
+
+use crate::datasets::{Contents, Dataset};
+
+/// A dataset's names in the form [`is_typo_of`] compares. A lockfile asks about
+/// thousands of names, so they are normalized once.
+#[derive(Debug, Default)]
+pub(crate) struct NormalNames {
+    entries: Vec<String>,
+    /// The entries and the lookalikes: none of them is a typo.
+    known: HashSet<String>,
+}
+
+impl NormalNames {
+    fn of(contents: &Contents) -> Self {
+        let entries: Vec<String> = contents.entries.iter().map(|e| normalize(e)).collect();
+        let lookalikes = contents.lookalikes.iter().map(|e| normalize(e));
+        let known = entries.iter().cloned().chain(lookalikes).collect();
+        Self { entries, known }
+    }
+}
 
 /// Whether `name` is a near miss of an entry in `dataset`.
 #[must_use]
@@ -20,18 +41,15 @@ pub(crate) fn is_typo_of(name: &str, dataset: Dataset) -> bool {
         return false;
     }
     let contents = dataset.contents();
-    let known = |set: &std::collections::HashSet<String>| set.iter().any(|e| normalize(e) == name);
-    if known(&contents.entries) || known(&contents.lookalikes) {
-        return false;
-    }
-    contents
-        .entries
-        .iter()
-        .any(|entry| within_one_edit(&name, &normalize(entry)))
+    let names = contents.normal.get_or_init(|| NormalNames::of(contents));
+    !names.known.contains(&name) && names.entries.iter().any(|e| within_one_edit(&name, e))
 }
 
 fn normalize(name: &str) -> String {
-    name.trim().to_ascii_lowercase().replace(['_', '.'], "-")
+    name.trim()
+        .to_ascii_lowercase()
+        .replace("::", "-")
+        .replace(['_', '.'], "-")
 }
 
 /// Whether `a` and `b` are at most one insertion, deletion, substitution or
@@ -112,6 +130,38 @@ mod tests {
         assert!(is_typo_of("Python_Dateutill", pypi));
         assert!(!is_typo_of("Typing_Extensions", pypi));
         assert!(!is_typo_of("pyaml", pypi));
+        assert!(!is_typo_of("python", pypi));
+        assert!(is_typo_of("scikit-learm", pypi));
+        assert!(is_typo_of("tdqm", pypi));
+    }
+
+    #[test]
+    fn established_neighbours_are_not_typos() {
+        for name in ["koa-route", "ps-node", "recharts", "react-dnd"] {
+            assert!(!is_typo_of(name, npm()), "{name}");
+        }
+        // Widely downloaded, but only as misspellings.
+        for name in ["boostrap", "expresss", "loadsh"] {
+            assert!(is_typo_of(name, npm()), "{name}");
+        }
+    }
+
+    #[test]
+    fn cpan_modules_and_distributions_are_one_name() {
+        let cpan = Dataset::named("top-cpan-modules").expect("dataset");
+        for name in ["HTTP::Tinyy", "HTTP-Tinyy", "HTTPTiny", "LWP::UserAgnet"] {
+            assert!(is_typo_of(name, cpan), "{name}");
+        }
+        for name in [
+            "HTTP::Tiny",
+            "HTTP-Tiny",
+            "Mouse::Role",
+            "Digest::SHA3",
+            "DBI",
+            "strict",
+        ] {
+            assert!(!is_typo_of(name, cpan), "{name}");
+        }
     }
 
     #[test]

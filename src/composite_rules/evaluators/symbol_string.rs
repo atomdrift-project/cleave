@@ -351,6 +351,7 @@ pub(crate) fn eval_symbol<'a>(
                 pattern,
                 effective_regex,
                 effective_finder,
+                is_check.is_some(),
             ) {
                 // Check if this symbol should be excluded by not: or is: filters
                 let excluded_by_not = not
@@ -412,6 +413,7 @@ pub(crate) fn eval_symbol<'a>(
                     pattern,
                     effective_regex,
                     effective_finder,
+                    is_check.is_some(),
                 )
                 .map(|span| (candidate, span))
             }) else {
@@ -461,6 +463,7 @@ pub(crate) fn eval_symbol<'a>(
                 pattern,
                 effective_regex,
                 effective_finder,
+                is_check.is_some(),
             ) {
                 // Check if this symbol should be excluded by not: filters
                 let excluded_by_not = not
@@ -541,7 +544,9 @@ pub(super) fn elf_export_name_offset(ctx: &EvaluationContext<'_>, name: &str) ->
 /// What a symbol condition matched in `symbol`, as a borrow of it: the whole
 /// name for `exact:`, the needle's occurrence for `substr:`, the regex's
 /// leftmost match for `regex:`. `None` when it does not match. A `not:`
-/// exception judges this span, as on every other condition.
+/// exception judges this span, as on every other condition. With none of the
+/// three, `validator_alone` offers the whole name for `is:` to judge.
+#[allow(clippy::too_many_arguments)]
 fn symbol_match_span<'s>(
     symbol: &'s str,
     exact: Option<&String>,
@@ -549,6 +554,7 @@ fn symbol_match_span<'s>(
     pattern: Option<&String>,
     compiled_regex: Option<&crate::composite_rules::condition::TraitRegex>,
     compiled_finder: Option<&memchr::memmem::Finder<'static>>,
+    validator_alone: bool,
 ) -> Option<&'s str> {
     if let Some(exact_val) = exact {
         return (symbol == exact_val).then_some(symbol);
@@ -565,7 +571,9 @@ fn symbol_match_span<'s>(
     }
     // Not pre-compiled: the name itself, or a pattern with regex
     // metacharacters (see `symbol_matches`).
-    let pattern_val = pattern?;
+    let Some(pattern_val) = pattern else {
+        return validator_alone.then_some(symbol);
+    };
     if symbol == pattern_val {
         return Some(symbol);
     }

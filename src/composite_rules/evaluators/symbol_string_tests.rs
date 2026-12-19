@@ -4,7 +4,7 @@
 //! Tests for symbol and string-based condition evaluators.
 
 use super::*;
-use crate::composite_rules::condition::{NotException, SymbolKind};
+use crate::composite_rules::condition::{NotException, StringValidator, SymbolKind};
 use crate::composite_rules::context::{ConditionResult, EvaluationContext, StringParams};
 use crate::composite_rules::types::{FileType, Platform};
 use crate::types::{AnalysisReport, Export, Function, Import, StringInfo, StringType, TargetInfo};
@@ -4197,4 +4197,26 @@ fn unicode_escapes_are_read_in_pairs() {
     ] {
         assert!(has_unicode_escape(unicode), "{unicode}");
     }
+}
+
+/// `kind: import, is: {typo_of: …}` names no text, so `is:` judges each name.
+#[test]
+fn a_validator_alone_judges_every_symbol() {
+    let typo_of = |dataset: &str| {
+        Some(StringValidator::TypoOf(
+            crate::datasets::Dataset::named(dataset).expect("dataset"),
+        ))
+    };
+    let imports_match = |name: &str, check: Option<StringValidator>| {
+        let mut report = create_test_report();
+        report.imports.push(Import::new(name, None));
+        let data = vec![];
+        let ctx = create_test_context(&report, &data);
+        let kind = Some(SymbolKind::Import);
+        super::eval_symbol(None, None, None, None, check, kind, None, None, &ctx).matched
+    };
+    assert!(imports_match("lodahs", typo_of("top-npm-packages")));
+    assert!(!imports_match("lodash", typo_of("top-npm-packages")));
+    assert!(imports_match("HTTP::Tinyy", typo_of("top-cpan-modules")));
+    assert!(!imports_match("lodahs", None));
 }

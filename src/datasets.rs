@@ -21,6 +21,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("datasets/request-collector-hosts.yaml"),
     ),
     (
+        "top-cpan-modules",
+        include_str!("datasets/top-cpan-modules.yaml"),
+    ),
+    (
         "top-npm-packages",
         include_str!("datasets/top-npm-packages.yaml"),
     ),
@@ -41,6 +45,10 @@ pub(crate) struct Contents {
     pub(crate) entries: HashSet<String>,
     #[serde(default)]
     pub(crate) lookalikes: HashSet<String>,
+    /// `entries` and `lookalikes` as `crate::typo_validator` compares names,
+    /// built when first asked for.
+    #[serde(skip)]
+    pub(crate) normal: OnceLock<crate::typo_validator::NormalNames>,
 }
 
 fn loaded() -> &'static [Contents] {

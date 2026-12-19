@@ -2,7 +2,7 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 3.4.0
+## 3.4.0 (unreleased)
 
 ### Security
 

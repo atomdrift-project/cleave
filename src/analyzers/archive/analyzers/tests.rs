@@ -562,6 +562,24 @@ fn nested_archive_stack_keeps_panic_as_an_analysis_error() {
 }
 
 #[test]
+fn jar_resource_selector_keeps_code_under_meta_inf() {
+    // Webjars serve scripts from META-INF/resources/, and native libraries
+    // ship under META-INF/native/: both run, so neither may be skipped.
+    for (path, file_type) in [
+        (
+            "META-INF/resources/_static/lib/1.0/index.js",
+            FileType::JavaScript,
+        ),
+        ("META-INF/native/libloader.so", FileType::Elf),
+    ] {
+        assert!(
+            is_interesting_jar_resource(std::path::Path::new(path), &file_type),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn jar_resource_selector_keeps_nested_archives_under_meta_inf() {
     let nested = std::path::Path::new("META-INF/jars/loader.jar");
     assert!(is_interesting_jar_resource(nested, &FileType::Jar));

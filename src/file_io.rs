@@ -157,9 +157,15 @@ fn mislabelled_bom_payload(data: &[u8]) -> Option<&[u8]> {
             .iter()
             .filter(|&&b| b == b'\t' || b == b'\r' || b == b'\n' || (0x20..=0x7e).contains(&b))
             .count();
+        // An obfuscator that spells commands from high-byte variable names can
+        // push the printable share far below that of prose. A file that opens
+        // with a batch command line is single-byte text all the same.
+        let batch_opener = [&b"&@"[..], b"@echo off", b"@set "]
+            .iter()
+            .any(|opener| text.starts_with(opener));
         if !utf16_errors
             || sample.len() < 64
-            || printable * 100 < sample.len() * 88
+            || (!batch_opener && printable * 100 < sample.len() * 88)
             || !sample.contains(&b'\n')
         {
             return None;
@@ -655,6 +661,20 @@ mod tests {
             data.push(b'!');
             payload.push(b'!');
         }
+        assert_eq!(normalize_text_encoding(&data).as_ref(), payload);
+    }
+
+    #[test]
+    fn false_utf16_bom_with_mostly_high_byte_variables_stays_single_byte() {
+        let mut payload = b"&@cls&@set \"_\xc4\xc5=abcdefghij\"\r\n".to_vec();
+        for _ in 0..16 {
+            payload.extend_from_slice(b"%\xc4\xc5\xc7\xc9\xd1\xd6:~1,1%\r\n");
+        }
+        if payload.len().is_multiple_of(2) {
+            payload.push(b'!');
+        }
+        let mut data = vec![0xff, 0xfe];
+        data.extend_from_slice(&payload);
         assert_eq!(normalize_text_encoding(&data).as_ref(), payload);
     }
 

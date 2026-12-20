@@ -1513,8 +1513,14 @@ fn is_nested_archive_member(file_type: &FileType) -> bool {
     file_type.is_archive()
 }
 
+/// Anything that can run is analyzed wherever it sits: webjars serve scripts
+/// from `META-INF/resources/`, and native libraries ship under
+/// `META-INF/native/`.
 fn is_interesting_jar_resource(path: &std::path::Path, file_type: &FileType) -> bool {
-    is_nested_archive_member(file_type) || is_interesting_jar_non_class(&path.to_string_lossy())
+    is_nested_archive_member(file_type)
+        || file_type.is_source_code()
+        || file_type.is_executable_code()
+        || is_interesting_jar_non_class(&path.to_string_lossy())
 }
 
 /// Total number of successful archive member analyses (cumulative, for logging)

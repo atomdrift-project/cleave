@@ -2,43 +2,43 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 3.4.0 (unreleased)
+## 3.4.0 (2026-12-20)
 
 ### Security
 
-- A tiny zstd block in a SquashFS image could exhaust memory and kill the scan; `ruzstd` now enforces limits.
+- A tiny hostile SquashFS image could exhaust memory through `ruzstd` (RUSTSEC-2026-0344); the new decoder enforces limits.
 
 ### Features
 
-- Catch near misses of popular Perl modules with the new `top-cpan-modules` typo dataset, colons or dashes.
-- Typo checks now know about 1,000 popular packages each for npm and PyPI, up from under 100.
-- Trace Perl values from `%ENV` reads through bindings, interpolation, hashes, file handles, and loops.
-- Report Perl string eval, dynamic require, file do, and backticks as calls; backticks are named `qx`.
-- Identify CPAN distributions with missing, ancient, or wrong metadata, and list their declared dependencies as imports.
-- Recognize `cpanfile` as Perl, and XS sources and typemaps as C.
-- Record constant arguments at native library calls, as was already done for direct syscalls.
+- Package install hooks that reach a suspicious script, even through imports, are now flagged.
+- GitHub Actions steps that run a suspicious script with secrets in the environment are now flagged.
+- Near misses of popular Perl modules are caught with the new `top-cpan-modules` typo dataset, colons or dashes.
+- Perl values are traced from `%ENV` reads through bindings, interpolation, hashes, file handles and loops.
+- Constant arguments at native library calls are recorded, as was already done for direct syscalls.
 
 ### Fixes
 
 - Symbol rules giving only `is:` never matched, so typosquatted npm dependencies went unreported; they match now.
-- Analyze Inline C, HTML::Mason, and Template Toolkit code inside Perl files and templates as its own language.
-- Extract quoted interpreter code that follows other options, as in `perl -MIO -we`, or spans several lines.
-- Match `query:` rules over consecutive statements when the first holds an alternation and a later one a literal.
-- Parse CPAN's `META.json` as JSON; it was mistaken for Python package headers and lost its values.
-- Unpack Nuitka 4 one-file programs, whose bundled code went unscanned.
-- A Nuitka or PyInstaller bundle that fails to unpack is now reported as partly analyzed, not as complete, and the Nuitka members before the damage are scanned.
+- Inline C, HTML::Mason and Template Toolkit code inside Perl is now analyzed as its own language.
+- Quoted interpreter code is extracted when other options come first, as in `perl -MIO -we`, or across lines.
+- Rules using `query:` over consecutive statements now match when an alternation comes before a literal.
+- Nuitka 4 one-file programs are now unpacked; their bundled code went unscanned.
+- Nuitka and PyInstaller bundles that fail to unpack are reported as partly analyzed; calling them complete was a lie.
 - On Unix, scans deadlocked over duplicate files now recover in about a second, not three minutes.
+- Typo checks knew under 100 popular packages each for npm and PyPI; they now know about 1,000.
+- Perl string eval, dynamic require, file do and backticks are no longer missed as calls; backticks are named `qx`.
+- CPAN distributions with missing or ancient metadata are identified, and `META.json` no longer passes for Python headers.
 
 ### Optimizations
 
-- Build large pattern indexes as compact NFAs instead of DFAs, which held gigabytes during folder scans.
-- Halve the regex scratch pool; raise `CLEAVE_REGEX_SCRATCH_MB` if scans of huge archives slow down.
-- On macOS, return freed memory after one second instead of sitting on it for ten minutes.
-- Run comment-ignoring and sibling AST queries only where they can match, not at every node.
-- Look up calls by name in minified bundles instead of walking every call for every rule.
-- Analyze the heaviest archive members first, so one giant no longer finishes alone.
-- Parse PDFs and `package.json` files once per scan, not twice.
-- `validate` reuses results for identical fixtures and stops rereading unchanged ones.
+- Large pattern indexes are built as compact NFAs, not DFAs that held gigabytes during folder scans.
+- The regex scratch pool is halved; raise `CLEAVE_REGEX_SCRATCH_MB` if scans of huge archives slow down.
+- On macOS, freed memory is returned after one second, instead of being sat on for ten minutes.
+- Comment-ignoring and sibling AST queries run only where they can match, not at every node.
+- Calls in minified bundles are looked up by name, instead of walking every call for every rule.
+- The heaviest archive members are analyzed first, so one giant no longer finishes alone.
+- Copies of one archive under different names now share a single walk of its members.
+- PDFs and `package.json` files are parsed once per scan, not twice.
 
 ## 3.3.0 (2026-12-16)
 

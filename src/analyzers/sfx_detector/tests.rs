@@ -91,6 +91,34 @@ fn nuitka_posix_cached_rejects_unsafe_or_corrupt_records() -> std::io::Result<()
     Ok(())
 }
 
+/// A payload that stops decoding keeps the members before the bad record and
+/// says that the rest is missing.
+#[test]
+fn nuitka_malformed_payload_is_reported_incomplete() -> std::io::Result<()> {
+    let analyze = |entries: &[(&str, &[u8], u8)]| -> std::io::Result<SfxResult> {
+        let data = posix_nuitka_bundle(entries)?;
+        Ok(analyze_sfx(
+            Path::new("bundle"),
+            SfxKind::Nuitka,
+            Some(nuitka_frame(&data)?),
+            None,
+            &data,
+            &crate::Engine::empty(),
+            None,
+            None,
+        ))
+    };
+    let whole = analyze(&[("main.py", b"print(1)", 1)])?;
+    assert!(whole.archive_report.is_some());
+    assert_eq!(whole.incomplete, None);
+
+    let partial = analyze(&[("main.py", b"print(1)", 1), ("../escape", b"x", 0)])?;
+    assert!(partial.archive_report.is_some());
+    let reason = partial.incomplete.unwrap_or_default();
+    assert!(reason.contains("unsafe Nuitka member name"), "{reason}");
+    Ok(())
+}
+
 #[test]
 fn nuitka_depth_limit_stops_extraction() -> std::io::Result<()> {
     let data = posix_nuitka_bundle(&[("main", b"code", 1)])?;

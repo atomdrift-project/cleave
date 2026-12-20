@@ -811,6 +811,13 @@ impl AnalysisReport {
         } else if let Some(tree) = values_tree {
             retain_cargo_context_values(&file.path, tree, &mut file.kv);
         }
+        if let Some(tree) = values_tree {
+            super::reference_graph::retain_workflow_invocations(
+                &file.file_type,
+                tree,
+                &mut file.kv,
+            );
+        }
         drop_unread_folded_fields(&mut file, engine);
         file
     }
@@ -923,6 +930,13 @@ impl AnalysisReport {
             retain_cargo_context_values(&file.path, tree, &mut file.kv);
         }
         file.encoding = encoding;
+        if let Some(tree) = values_tree.as_deref() {
+            super::reference_graph::retain_workflow_invocations(
+                &file.file_type,
+                tree,
+                &mut file.kv,
+            );
+        }
         drop_unread_folded_fields(&mut file, engine);
         // Nested files only: dependency discovery reads more of a top-level
         // file's symbols than `retain_folded_symbols` keeps whole, and a

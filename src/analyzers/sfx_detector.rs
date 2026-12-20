@@ -78,10 +78,10 @@ pub(crate) struct SfxResult {
     /// The extractor this installer needs (7-Zip, innoextract) is not
     /// installed; the caller records `AnalysisGap::ToolMissing`.
     pub tool_missing: bool,
-    /// The extractor that was stopped before it finished (past its deadline,
-    /// stalled, over its size budget, or cancelled), so the installer's
-    /// contents are missing; the caller records `AnalysisGap::ExtractionPartial`.
-    pub extractor_killed: Option<&'static str>,
+    /// Why some or all of the installer's contents are missing: an extractor
+    /// stopped before it finished, or a bundle that did not decode. The caller
+    /// passes it to [`record_incomplete`].
+    pub incomplete: Option<String>,
 }
 
 /// How a run of an external extractor ended.
@@ -174,7 +174,7 @@ pub(crate) fn analyze_sfx(
         extraction_findings,
         archive_report: extraction.archive_report,
         tool_missing: extraction.tool_missing,
-        extractor_killed: extraction.extractor_killed,
+        incomplete: extraction.incomplete,
     }
 }
 
@@ -215,8 +215,8 @@ pub(crate) fn analyze_python_bundle(
             .analysis_gaps
             .record(crate::types::AnalysisGap::ToolMissing);
     }
-    if let Some(tool) = sfx.extractor_killed {
-        record_extractor_killed(report, tool);
+    if let Some(reason) = sfx.incomplete {
+        record_incomplete(report, &reason);
     }
     if let Some(child) = sfx.archive_report {
         report.findings.extend(child.findings);
@@ -252,17 +252,21 @@ pub(crate) fn analyze_python_bundle(
     }
 }
 
-/// Mark `report` as missing an installer's contents because `tool` was killed
-/// before it finished. Without this the report reads as a complete analysis,
-/// and an installer built to stall its extractor would pass as one with
-/// nothing inside.
-pub(crate) fn record_extractor_killed(report: &mut AnalysisReport, tool: &str) {
+/// Mark `report` as missing an installer's contents for `reason`. Without
+/// this the report reads as a complete analysis, and an installer built to
+/// stall or break its extractor would pass as one with nothing inside.
+pub(crate) fn record_incomplete(report: &mut AnalysisReport, reason: &str) {
     report
         .analysis_gaps
         .record(crate::types::AnalysisGap::ExtractionPartial);
-    report.metadata.errors.push(format!(
-        "installer extraction incomplete: {tool} was stopped (deadline, stall, size budget, or cancellation)"
-    ));
+    report
+        .metadata
+        .errors
+        .push(format!("installer extraction incomplete: {reason}"));
+}
+
+fn stopped(tool: &str) -> String {
+    format!("{tool} was stopped (deadline, stall, size budget, or cancellation)")
 }
 
 #[derive(Default)]
@@ -270,7 +274,7 @@ struct SfxExtraction {
     archive_report: Option<AnalysisReport>,
     inno_diagnostics: Vec<InnoExtractDiagnostic>,
     tool_missing: bool,
-    extractor_killed: Option<&'static str>,
+    incomplete: Option<String>,
 }
 
 fn build_innoextract_finding(diagnostic: &InnoExtractDiagnostic) -> Finding {
@@ -317,15 +321,21 @@ fn try_extract(
     }
     // PyInstaller path: extract + analyze entirely in memory, no tmpdir.
     if kind == SfxKind::PyInstaller {
-        return SfxExtraction {
-            archive_report: analyze_pyinstaller_in_memory(
-                data,
-                file_path,
-                engine,
-                yara_engine,
-                archive_config,
-            ),
-            ..SfxExtraction::default()
+        return match analyze_pyinstaller_in_memory(
+            data,
+            file_path,
+            engine,
+            yara_engine,
+            archive_config,
+        ) {
+            Ok(report) => SfxExtraction {
+                archive_report: Some(report),
+                ..SfxExtraction::default()
+            },
+            Err(err) => SfxExtraction {
+                incomplete: Some(err.to_string()),
+                ..SfxExtraction::default()
+            },
         };
     }
 
@@ -367,11 +377,11 @@ fn try_extract(
 
     let cancelled = archive_config.and_then(ArchiveAnalyzerConfig::cancellation);
     let mut inno_diagnostics = vec![];
-    let mut extractor_killed = None;
+    let mut incomplete = None;
     let mut sevenzip = |input: &Path| {
         let run = run_7z(input, tmp.path(), cancelled);
         if run == ToolRun::Killed {
-            extractor_killed = Some("7-Zip");
+            incomplete = Some(stopped("7-Zip"));
         }
         run == ToolRun::Succeeded
     };
@@ -384,9 +394,13 @@ fn try_extract(
             files || script
         }
         SfxKind::IExpress => extraction_path.is_some_and(&mut sevenzip),
-        SfxKind::Nuitka => {
-            marker_offset.is_some_and(|offset| extract_nuitka_to(data, offset, tmp.path()).is_ok())
-        }
+        SfxKind::Nuitka => marker_offset.is_some_and(|offset| {
+            // Members before a malformed record are still worth reading.
+            if let Err(err) = extract_nuitka_to(data, offset, tmp.path()) {
+                incomplete = Some(format!("Nuitka payload: {err}"));
+            }
+            std::fs::read_dir(tmp.path()).is_ok_and(|mut members| members.next().is_some())
+        }),
         SfxKind::InstallShield => marker_offset
             .and_then(|offset| data.get(offset..))
             .is_some_and(|stream| {
@@ -400,7 +414,7 @@ fn try_extract(
                     run_innoextract(&innoextract, input, tmp.path(), inno_password, cancelled);
                 inno_diagnostics = result.diagnostics;
                 if result.run == ToolRun::Killed {
-                    extractor_killed = Some("innoextract");
+                    incomplete = Some(stopped("innoextract"));
                 }
                 result.run == ToolRun::Succeeded
             }
@@ -417,7 +431,7 @@ fn try_extract(
             archive_report: None,
             inno_diagnostics,
             tool_missing,
-            extractor_killed,
+            incomplete,
         };
     }
 
@@ -425,7 +439,7 @@ fn try_extract(
         archive_report: analyze_dir(tmp.path(), file_path, engine, yara_engine, archive_config),
         inno_diagnostics,
         tool_missing,
-        extractor_killed,
+        incomplete,
     }
 }
 
@@ -443,7 +457,7 @@ fn analyze_pyinstaller_in_memory(
     engine: &crate::Engine,
     yara_engine: Option<Arc<YaraEngine>>,
     archive_config: Option<&ArchiveAnalyzerConfig>,
-) -> Option<AnalysisReport> {
+) -> anyhow::Result<AnalysisReport> {
     let mut analyzer = ArchiveAnalyzer::new();
     if let Some(config) = archive_config {
         analyzer = config.apply(analyzer);
@@ -453,13 +467,7 @@ fn analyze_pyinstaller_in_memory(
     if let Some(engine) = yara_engine {
         analyzer = analyzer.with_yara_arc(engine);
     }
-    match analyzer.analyze_pyinstaller_bytes(data, file_path) {
-        Ok(report) => Some(report),
-        Err(e) => {
-            tracing::debug!("PyInstaller in-memory analysis failed: {e}");
-            None
-        }
-    }
+    analyzer.analyze_pyinstaller_bytes(data, file_path)
 }
 
 pub(crate) fn innoextract_cmd() -> Option<std::path::PathBuf> {
@@ -609,7 +617,7 @@ fn analyze_dir(
         .ok()
 }
 
-/// Extract the Nuitka payload whose marker starts `offset` bytes into
+/// Extract the Nuitka payload that starts `offset` bytes into
 /// `data` into `out`, one new file per member. `unpack::nuitka` validates
 /// every name and bounds the output; members stream straight to disk.
 fn extract_nuitka_to(data: &[u8], offset: usize, out: &Path) -> std::io::Result<()> {

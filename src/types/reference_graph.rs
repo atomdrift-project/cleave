@@ -17,6 +17,9 @@
 
 use crate::types::Criticality;
 
+mod workflow;
+pub(crate) use workflow::{credentialed_workflow_scripts, retain_workflow_invocations};
+
 /// The package name a PURL addresses, scope decoded and version dropped:
 /// `pkg:npm/left-pad@1.3.0` → `left-pad`, `pkg:npm/%40scope/util` →
 /// `@scope/util`. `None` for a string that isn't a PURL.
@@ -127,6 +130,57 @@ where
         }
     }
     None
+}
+
+/// Statically linked ECMAScript modules execute when the entry point loads.
+pub(crate) fn static_js_imports(file: &crate::types::FileAnalysis) -> impl Iterator<Item = &str> {
+    file.filefacts
+        .as_ref()
+        .and_then(|facts| facts.values.get("source.js.runtime_imports"))
+        .and_then(|imports| imports.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["specifier"].as_str())
+        .filter(|spec| {
+            (spec.starts_with("./") || spec.starts_with("../"))
+                && !spec.contains([':', '\\', '!', '?', '#'])
+        })
+}
+
+/// Keep each traversal bounded, including the work queued by a wide import fanout.
+pub(crate) fn reachable_flagged_scripts(
+    entries: impl IntoIterator<Item = u32>,
+    imports: &std::collections::HashMap<u32, Vec<u32>>,
+    verdict: &std::collections::HashMap<u32, Criticality>,
+) -> Vec<(u32, Criticality)> {
+    use std::collections::{HashSet, VecDeque};
+
+    const MAX_MODULES: usize = 256;
+    let mut queued = HashSet::new();
+    let mut pending = VecDeque::new();
+    let mut add = |id, pending: &mut VecDeque<_>| {
+        if queued.len() < MAX_MODULES && queued.insert(id) {
+            pending.push_back(id);
+        }
+    };
+    for entry in entries {
+        add(entry, &mut pending);
+    }
+    let mut flagged = Vec::new();
+    while let Some(id) = pending.pop_front() {
+        if let Some(&crit) = verdict
+            .get(&id)
+            .filter(|&&crit| crit >= Criticality::Suspicious)
+        {
+            flagged.push((id, crit));
+        }
+        if let Some(dependencies) = imports.get(&id) {
+            for &dependency in dependencies {
+                add(dependency, &mut pending);
+            }
+        }
+    }
+    flagged
 }
 
 /// The criticality a *referrer* inherits for pointing at a target with the

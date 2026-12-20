@@ -529,8 +529,17 @@ impl AnalysisReport {
         let mut by_name: HashMap<String, u32> = HashMap::new();
         let mut by_path: HashMap<String, u32> = HashMap::new();
         let mut verdict: HashMap<u32, Criticality> = HashMap::new();
+        let mut duplicate_paths = std::collections::HashSet::new();
+        let mut remote_eval = std::collections::HashSet::new();
         for f in files.iter() {
-            by_path.entry(f.path.clone()).or_insert(f.id);
+            match by_path.entry(f.path.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(f.id);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    duplicate_paths.insert(f.path.clone());
+                }
+            }
             if let Some(identity) = &f.identity {
                 for name in rg::identity_names(identity) {
                     by_name.entry(name.to_string()).or_insert(f.id);
@@ -543,7 +552,53 @@ impl AnalysisReport {
                 .map(|fd| fd.crit)
                 .max()
                 .unwrap_or(Criticality::Baseline);
+            if f.findings.iter().any(|finding| {
+                finding.src.is_none()
+                    && matches!(finding.id.as_str(),
+                        "objectives/execution/payload/network-script-eval/in-process/javascript-eval::http-response-eval"
+                        | "objectives/execution/payload/network-script-eval/package-hook::npm-install-fetches-and-evaluates-response-text")
+            }) {
+                remote_eval.insert(f.id);
+            }
             verdict.insert(f.id, v);
+        }
+
+        let exact_path = |path: &str| {
+            (!duplicate_paths.contains(path))
+                .then(|| by_path.get(path).copied())
+                .flatten()
+        };
+        let has_workflows = files
+            .iter()
+            .any(|file| matches!(file.file_type.as_str(), "github_actions" | "github-actions"));
+        let mut package_scripts = HashMap::new();
+        let mut static_imports = HashMap::new();
+        for file in files.iter() {
+            if exact_path(&file.path) != Some(file.id) {
+                continue;
+            }
+            if has_workflows
+                && matches!(file.file_type.as_str(), "package_json" | "package.json")
+                && let Some(facts) = &file.filefacts
+            {
+                for reference in &facts.references {
+                    if let Some(name) = rg::npm_script_hook(&reference.source)
+                        && let filefacts::RefLocator::Path(path) = &reference.locator
+                        && let Some(target) = rg::resolve_relative_path(&file.path, path)
+                    {
+                        package_scripts.insert((file.path.clone(), name.to_owned()), target);
+                    }
+                }
+            }
+            if matches!(file.file_type.as_str(), "javascript" | "typescript") {
+                let dependencies: Vec<_> = rg::static_js_imports(file)
+                    .filter_map(|spec| rg::resolve_relative_path(&file.path, spec))
+                    .filter_map(|path| exact_path(&path))
+                    .collect();
+                if !dependencies.is_empty() {
+                    static_imports.insert(file.id, dependencies);
+                }
+            }
         }
 
         for f in files.iter_mut() {
@@ -551,7 +606,7 @@ impl AnalysisReport {
             let own_path = f.path.clone();
             // Snapshot the locators, dropping the immutable `filefacts` borrow
             // before mutating `findings`.
-            let refs: Vec<(filefacts::RefLocator, bool, Option<u64>)> = match &f.filefacts {
+            let refs: Vec<_> = match &f.filefacts {
                 Some(ff) => ff
                     .references
                     .iter()
@@ -559,18 +614,30 @@ impl AnalysisReport {
                         (
                             r.locator.clone(),
                             rg::npm_script_hook(&r.source).is_some(),
+                            matches!(
+                                rg::npm_script_hook(&r.source),
+                                Some("preinstall" | "install" | "postinstall")
+                            ),
                             r.offset,
                         )
                     })
                     .collect(),
-                None => continue,
+                None => Vec::new(),
             };
 
+            let workflow_targets = rg::reachable_flagged_scripts(
+                rg::credentialed_workflow_scripts(f, &package_scripts)
+                    .iter()
+                    .filter_map(|path| exact_path(path)),
+                &static_imports,
+                &verdict,
+            );
             // Flagged targets, deduped, split by edge kind.
             let mut ext: Vec<(u32, Option<u64>, String, Criticality)> = Vec::new();
             let mut int: Vec<(u32, Option<u64>)> = Vec::new();
             let mut script_targets = Vec::new();
-            for (locator, npm_script, offset) in &refs {
+            let mut install_entries = Vec::new();
+            for (locator, npm_script, install_hook, offset) in &refs {
                 let (target, external, label) = match locator {
                     filefacts::RefLocator::Purl(p) => match rg::package_name_from_purl(p) {
                         Some(name) => (by_name.get(&name).copied(), true, name),
@@ -579,7 +646,11 @@ impl AnalysisReport {
                     filefacts::RefLocator::Path(p) => {
                         let lookup = |path: &str| by_path.get(path).copied();
                         let target = if *npm_script {
-                            rg::resolve_node_script_target(&own_path, p, lookup)
+                            rg::resolve_node_script_target(&own_path, p, |path| {
+                                (!duplicate_paths.contains(path))
+                                    .then(|| lookup(path))
+                                    .flatten()
+                            })
                         } else {
                             rg::resolve_local_target(&own_path, p, lookup)
                         };
@@ -591,6 +662,9 @@ impl AnalysisReport {
                 let Some(tid) = target else { continue };
                 if tid == own_id {
                     continue;
+                }
+                if *install_hook && !external && !install_entries.contains(&tid) {
+                    install_entries.push(tid);
                 }
                 let tv = verdict.get(&tid).copied().unwrap_or(Criticality::Baseline);
                 if tv < Criticality::Suspicious {
@@ -651,6 +725,51 @@ impl AnalysisReport {
                     "npm script invokes a hostile file".to_owned(),
                     script_targets,
                 );
+            }
+            let install_targets =
+                rg::reachable_flagged_scripts(install_entries, &static_imports, &verdict)
+                    .into_iter()
+                    .map(|(id, crit)| {
+                        (
+                            id,
+                            if remote_eval.contains(&id) {
+                                Criticality::Hostile
+                            } else {
+                                crit
+                            },
+                        )
+                    })
+                    .collect();
+            for (targets, id, description) in [
+                (
+                    workflow_targets,
+                    "objectives/supply-chain/trojanized/ci-pipeline::credentialed-workflow-invokes-flagged-script",
+                    "Credentialed workflow reaches a flagged script",
+                ),
+                (
+                    install_targets,
+                    "objectives/execution/trigger/package/lifecycle::npm-install-invokes-flagged-script",
+                    "npm install hook reaches a flagged script",
+                ),
+            ] {
+                if let Some(crit) = targets.iter().map(|(_, crit)| *crit).max() {
+                    let sources = targets
+                        .into_iter()
+                        .map(|(file, _)| CompositeSource {
+                            file,
+                            line: None,
+                            offset: None,
+                        })
+                        .collect();
+                    Self::push_reference_finding(
+                        f,
+                        id,
+                        FindingKind::Indicator,
+                        crit,
+                        description.to_owned(),
+                        sources,
+                    );
+                }
             }
             // Internal: one neutral metadata fact naming the flagged sibling(s).
             if !int.is_empty() {
@@ -772,14 +891,8 @@ impl AnalysisReport {
                         pending.push(target as usize);
                     }
                 };
-                if let Some(imports) = facts
-                    .values
-                    .get("source.js.runtime_imports")
-                    .and_then(|v| v.as_array())
-                {
-                    for spec in imports.iter().filter_map(|v| v["specifier"].as_str()) {
-                        add_module(spec, false);
-                    }
+                for spec in rg::static_js_imports(file) {
+                    add_module(spec, false);
                 }
                 for symbol in &facts.symbols {
                     if let filefacts::Symbol::Call {

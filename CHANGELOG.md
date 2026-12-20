@@ -25,6 +25,8 @@ All notable changes to cleave. Versions follow [semantic versioning](https://sem
 - Extract quoted interpreter code that follows other options, as in `perl -MIO -we`, or spans several lines.
 - Match `query:` rules over consecutive statements when the first holds an alternation and a later one a literal.
 - Parse CPAN's `META.json` as JSON; it was mistaken for Python package headers and lost its values.
+- Unpack Nuitka 4 one-file programs, whose bundled code went unscanned.
+- A Nuitka or PyInstaller bundle that fails to unpack is now reported as partly analyzed, not as complete, and the Nuitka members before the damage are scanned.
 - On Unix, scans deadlocked over duplicate files now recover in about a second, not three minutes.
 
 ### Optimizations

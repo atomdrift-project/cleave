@@ -1537,7 +1537,16 @@ impl ArchiveAnalyzer {
         match file_type {
             // A static library's `ar` members are stored extents filefacts
             // indexed, materialized the same way as CPIO's.
-            FileType::Cpio | FileType::StaticLib => {
+            FileType::Cpio => {
+                cpio::extract_from_data(data, filefacts_members, dest_dir, guard)?;
+                // A Linux initrd continues past the first trailer with more
+                // archives, typically the compressed main initramfs.
+                if let Some(tail) = cpio::trailing_data_offset(data, filefacts_members) {
+                    system_packages::extract_cpio_segments(&data[tail..], dest_dir, guard)?;
+                }
+                Ok(())
+            }
+            FileType::StaticLib => {
                 cpio::extract_from_data(data, filefacts_members, dest_dir, guard)
             }
             FileType::Rpa => rpa::extract_from_data(data, dest_dir, guard),

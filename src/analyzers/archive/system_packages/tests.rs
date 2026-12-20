@@ -413,3 +413,31 @@ fn pkg_directory_does_not_hide_following_files() {
     assert_eq!(fs::read(dir.path().join("postinstall")).unwrap(), payload);
     assert!(dir.path().join("Scripts").is_dir());
 }
+
+#[test]
+fn initrd_segments_after_the_first_archive_are_all_extracted() {
+    // Linux initrd layout: a plain microcode archive, NUL padding, then one
+    // compressed stream that itself holds two archives back to back.
+    let second = cpio_fixture(&[("init", 0o100755, b"#!/bin/sh\n")]);
+    let mut inner = cpio_fixture(&[("etc/motd", 0o100644, b"hi")]);
+    inner.extend([0u8; 12]);
+    inner.extend(&second);
+    let compressed = zstd::encode_all(inner.as_slice(), 1).unwrap();
+    let mut tail = vec![0u8; 8];
+    tail.extend(cpio_fixture(&[("fw.bin", 0o100644, b"fw")]));
+    tail.extend([0u8; 4]);
+    tail.extend(&compressed);
+    let dir = tempfile::tempdir().unwrap();
+    extract_cpio_segments(&tail, dir.path(), &ExtractionGuard::new()).unwrap();
+    assert_eq!(fs::read(dir.path().join("fw.bin")).unwrap(), b"fw");
+    assert_eq!(fs::read(dir.path().join("etc/motd")).unwrap(), b"hi");
+    assert_eq!(fs::read(dir.path().join("init")).unwrap(), b"#!/bin/sh\n");
+}
+
+#[test]
+fn initrd_unknown_tail_is_noted_not_fatal() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard = ExtractionGuard::new();
+    extract_cpio_segments(b"\0\0\0\0junk", dir.path(), &guard).unwrap();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}

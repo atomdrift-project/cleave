@@ -890,7 +890,75 @@ const S_IFLNK: u32 = 0o120000;
 /// Longest symlink target worth retaining for the escape check.
 const MAX_SYMLINK_TARGET: u64 = 4096;
 
-fn extract_cpio<R: Read>(mut reader: R, dest_dir: &Path, guard: &ExtractionGuard) -> Result<()> {
+fn extract_cpio<R: Read>(reader: R, dest_dir: &Path, guard: &ExtractionGuard) -> Result<()> {
+    extract_cpio_stream(reader, dest_dir, guard, false)
+}
+
+/// Extract the archives found after the first one in a Linux initramfs.
+///
+/// An initrd is several archives laid end to end: plain CPIO archives (CPU
+/// microcode, firmware) and then, usually, the main archive as one compressed
+/// stream. The kernel skips NUL padding between them. `data` starts right
+/// after the first archive's trailer.
+pub(crate) fn extract_cpio_segments(
+    data: &[u8],
+    dest_dir: &Path,
+    guard: &ExtractionGuard,
+) -> Result<()> {
+    let mut pos = 0usize;
+    loop {
+        if guard.is_cancelled() {
+            anyhow::bail!("cancelled");
+        }
+        let Some(rest) = data.get(pos..) else {
+            return Ok(());
+        };
+        let Some(start) = rest.iter().position(|b| *b != 0) else {
+            return Ok(());
+        };
+        let rest = &rest[start..];
+        pos += start;
+        if rest.starts_with(b"070701") || rest.starts_with(b"070702") {
+            let mut cursor = Cursor::new(rest);
+            extract_cpio(&mut cursor, dest_dir, guard)?;
+            pos += usize::try_from(cursor.position())?;
+            continue;
+        }
+        // A compressed stream is the last segment the kernel unpacks; any
+        // archives concatenated inside it are handled by the stream reader.
+        let decoded: Box<dyn Read + '_> = if rest.starts_with(&[0x1f, 0x8b]) {
+            Box::new(flate2::read::MultiGzDecoder::new(rest))
+        } else if rest.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            Box::new(
+                zstd::stream::read::Decoder::new(rest).context("Failed to create zstd decoder")?,
+            )
+        } else if rest.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+            Box::new(xz2::read::XzDecoder::new_multi_decoder(rest))
+        } else if rest.starts_with(b"BZh") {
+            Box::new(bzip2::read::MultiBzDecoder::new(rest))
+        } else if rest.starts_with(&[0x5d, 0x00, 0x00]) {
+            let stream = xz2::stream::Stream::new_lzma_decoder(u64::MAX)
+                .context("Failed to create lzma decoder")?;
+            Box::new(xz2::read::XzDecoder::new_stream(rest, stream))
+        } else {
+            guard.add_extraction_note(format!(
+                "Unrecognized data after CPIO archive at offset {pos} was not unpacked"
+            ));
+            return Ok(());
+        };
+        return extract_cpio_stream(decoded, dest_dir, guard, true);
+    }
+}
+
+/// `after_trailer_continues`: a decompressed initramfs may itself hold
+/// several archives, so keep reading after a trailer instead of stopping.
+fn extract_cpio_stream<R: Read>(
+    mut reader: R,
+    dest_dir: &Path,
+    guard: &ExtractionGuard,
+    after_trailer_continues: bool,
+) -> Result<()> {
+    let mut after_trailer = false;
     loop {
         if guard.is_cancelled() {
             anyhow::bail!("cancelled");
@@ -903,9 +971,29 @@ fn extract_cpio<R: Read>(mut reader: R, dest_dir: &Path, guard: &ExtractionGuard
         // Bound that allocation before handing the unchanged header to it.
         // This is a resource preflight, not a second CPIO metadata parser.
         let mut header = [0u8; 110];
-        reader
-            .read_exact(&mut header[..6])
-            .context("Truncated CPIO magic")?;
+        if after_trailer {
+            // Skip the NUL padding between archives; the stream may end here.
+            let mut byte = [0u8; 1];
+            loop {
+                if reader.read(&mut byte)? == 0 {
+                    return Ok(());
+                }
+                if byte[0] != 0 {
+                    break;
+                }
+            }
+            header[0] = byte[0];
+            if reader.read_exact(&mut header[1..6]).is_err() || &header[..5] != b"07070" {
+                guard.add_extraction_note(
+                    "Unrecognized data after a CPIO trailer was not unpacked".to_string(),
+                );
+                return Ok(());
+            }
+        } else {
+            reader
+                .read_exact(&mut header[..6])
+                .context("Truncated CPIO magic")?;
+        }
         match &header[..6] {
             b"070701" | b"070702" => {}
             b"07070X" => anyhow::bail!(
@@ -937,8 +1025,13 @@ fn extract_cpio<R: Read>(mut reader: R, dest_dir: &Path, guard: &ExtractionGuard
         let file_size = u64::from(entry.file_size());
         if name == "TRAILER!!!" {
             anyhow::ensure!(file_size == 0, "CPIO trailer has file data");
-            break;
+            if !after_trailer_continues {
+                break;
+            }
+            after_trailer = true;
+            continue;
         }
+        after_trailer = false;
 
         // Preserve the original name for the shared sanitizer. Stripping a
         // leading slash would conceal that the archive supplied an absolute path.

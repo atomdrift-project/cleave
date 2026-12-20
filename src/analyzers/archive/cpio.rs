@@ -96,10 +96,88 @@ pub(crate) fn extract_from_data(
     Ok(())
 }
 
+/// Where data resumes after the first archive's trailer, when something other
+/// than padding follows it. A Linux initrd appends more archives there.
+///
+/// The trailer is the entry right after the last indexed member, so only that
+/// one header is checked here; members still come from the filefacts index.
+pub(crate) fn trailing_data_offset(data: &[u8], members: &[ArchiveEntry]) -> Option<usize> {
+    let last_end = members
+        .iter()
+        .filter_map(|m| m.data_offset?.checked_add(m.size_bytes))
+        .max()?;
+    let last_end = usize::try_from(last_end).ok()?;
+    const NAME: &[u8] = b"TRAILER!!!\0";
+    // newc headers and bodies are 4-byte aligned; the old portable format is not.
+    let newc = last_end.checked_add(3)? & !3;
+    let candidates = [(newc, 110usize, true), (last_end, 76usize, false)];
+    let (start, header, aligned) = candidates.into_iter().find(|&(at, header, aligned)| {
+        let magic_ok = if aligned {
+            data.get(at..at + 6)
+                .is_some_and(|m| m == b"070701" || m == b"070702")
+        } else {
+            data.get(at..at + 6) == Some(b"070707".as_slice())
+        };
+        magic_ok && data.get(at + header..at + header + NAME.len()) == Some(NAME)
+    })?;
+    let mut end = start + header + NAME.len();
+    if aligned {
+        end = end.checked_add(3)? & !3;
+    }
+    data.get(end..)?.iter().any(|b| *b != 0).then_some(end)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_data_after_trailer_is_located_past_padding() {
+        // One newc member "a" holding "x", then the trailer, then a payload.
+        let mut data = Vec::new();
+        let head = |name: &str, size: usize| {
+            format!(
+                "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+                0,
+                0o100644,
+                0,
+                0,
+                1,
+                0,
+                size,
+                0,
+                0,
+                0,
+                0,
+                name.len() + 1,
+                0
+            )
+        };
+        data.extend(head("a", 1).as_bytes());
+        data.extend(b"a\0");
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        let body = data.len();
+        data.push(b'x');
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        data.extend(head("TRAILER!!!", 0).as_bytes());
+        data.extend(b"TRAILER!!!\0");
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        let end = data.len();
+        let members = [entry("a", "regular", body as u64, 1)];
+        assert_eq!(trailing_data_offset(&data, &members), None);
+        data.extend([0; 8]);
+        assert_eq!(trailing_data_offset(&data, &members), None);
+        data.extend([0x28, 0xb5, 0x2f, 0xfd]);
+        assert_eq!(trailing_data_offset(&data, &members), Some(end));
+        assert_eq!(trailing_data_offset(&data, &[]), None);
+    }
 
     fn entry(name: &str, kind: &str, offset: u64, len: u64) -> ArchiveEntry {
         ArchiveEntry {

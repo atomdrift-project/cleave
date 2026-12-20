@@ -923,7 +923,18 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     // Two sides of a directory/archive diff commonly reach this point with
     // the same SHA256 at the same time. The persistent cache cannot prevent
     // that first-wave race, so single-flight identical analyses in-process.
-    let flight = loop {
+    let (flight, archive_walk) = loop {
+        // A root's name can change its findings, even for identical archives.
+        // Share the walk before evaluating the container under each name.
+        if analysis_depth == 0 && analyzers::archive::shareable_walk(file_type) {
+            let walk = analysis_cache::acquire_archive_flight(
+                &sha256_hex,
+                file_type_key,
+                options,
+                engine.settings(),
+            );
+            break (None, Some(walk));
+        }
         let flight = analysis_cache::acquire_report_flight(
             &sha256_hex,
             file_type_key,
@@ -931,7 +942,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             engine.settings(),
         );
         if flight.is_owner() {
-            break Some(flight);
+            break (Some(flight), None);
         }
         if let Some(mut report) = flight.wait() {
             // A content match cannot carry filename findings to a path with
@@ -941,7 +952,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
                 &path.display().to_string(),
                 engine.rules().as_ref(),
             ) {
-                break None;
+                break (None, None);
             }
             report.analysis_timestamp = Some(chrono::Utc::now());
             restamp_path_derived_values(&mut report, path);
@@ -958,7 +969,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
                 sha256 = %sha256_hex,
                 "Analysis flight busy on Rayon worker; analyzing independently"
             );
-            break None;
+            break (None, None);
         }
         // The owner failed. Its Drop released the slot; retry so this caller
         // can provide the normal error (or successful fallback) itself.
@@ -1208,7 +1219,16 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
                 if let Some(ref flag) = options.cancellation {
                     analyzer = analyzer.with_cancellation(flag.clone());
                 }
-                analyzer.analyze_input(&input)
+                if normalized_data.is_some() {
+                    analyzer.analyze_input(&input)
+                } else {
+                    analyzer.analyze_archive_bytes(
+                        input.data,
+                        input.path,
+                        Some((fileid, &sha256_hex)),
+                        archive_walk,
+                    )
+                }
             }
             // All source code languages use the unified analyzer (or generic fallback)
             _ => {

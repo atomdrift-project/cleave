@@ -138,24 +138,26 @@ pub struct Function {
     /// Functions called by this function
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub calls: Vec<String>,
+    // The ordinary inventory only fills name, location, size, complexity
+    // and callees. Keep the larger optional metrics out of every row.
     /// Control flow graph metrics
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub control_flow: Option<ControlFlowMetrics>,
+    pub control_flow: Option<Box<ControlFlowMetrics>>,
     /// Register usage patterns
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub register_usage: Option<RegisterUsage>,
+    pub register_usage: Option<Box<RegisterUsage>>,
     /// Embedded numeric constants
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub constants: Vec<EmbeddedConstant>,
     /// Function signature (source code languages)
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub signature: Option<FunctionSignature>,
+    pub signature: Option<Box<FunctionSignature>>,
     /// Nesting depth metrics
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub nesting: Option<NestingMetrics>,
     /// Call pattern analysis
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub call_patterns: Option<CallPatternMetrics>,
+    pub call_patterns: Option<Box<CallPatternMetrics>>,
 }
 
 /// Returns true for common encodings (utf8, ascii) that don't need to be serialized.

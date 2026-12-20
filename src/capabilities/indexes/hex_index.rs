@@ -97,31 +97,30 @@ impl HexMatchIndex {
     /// least one mandatory byte atom present in `data`.
     #[must_use]
     pub(crate) fn find_matches(&self, data: &[u8]) -> FxHashSet<usize> {
-        let Some(ac) = self.automaton.as_ref() else {
-            return FxHashSet::default();
+        FileTypeRegexSet::ac_first_occurrence_pass(
+            self.automaton.as_ref(),
+            &self.pattern_to_traits,
+            data,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_hex_atoms_cross_chunk_boundaries() -> anyhow::Result<()> {
+        let index = HexMatchIndex {
+            automaton: Some(AhoCorasick::new(["abcde", "bcd", "absent"])?),
+            pattern_to_traits: vec![vec![1, 2], vec![2, 3], vec![4]],
+            ..Default::default()
         };
-        if data.is_empty() {
-            return FxHashSet::default();
-        }
-        let mut out = FxHashSet::default();
-        let total = self.pattern_to_traits.len();
-        let mut seen = vec![0u64; total.div_ceil(64)];
-        let mut seen_count = 0usize;
-        for mat in ac.find_overlapping_iter(data) {
-            let idx = mat.pattern().as_usize();
-            let word = &mut seen[idx >> 6];
-            let bit = 1u64 << (idx & 63);
-            if *word & bit == 0 {
-                *word |= bit;
-                seen_count += 1;
-                if let Some(traits) = self.pattern_to_traits.get(idx) {
-                    out.extend(traits.iter().copied());
-                }
-                if seen_count == total {
-                    break;
-                }
-            }
-        }
-        out
+        let boundary = FileTypeRegexSet::AC_CHUNK_BYTES;
+        let mut bytes = vec![0; 2 * boundary];
+        bytes[boundary - 2..boundary + 3].copy_from_slice(b"abcde");
+        assert_eq!(index.find_matches(&bytes), [1, 2, 3].into_iter().collect());
+        assert!(index.find_matches(&[]).is_empty());
+        Ok(())
     }
 }

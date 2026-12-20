@@ -265,20 +265,24 @@ fn is_null_or_empty_object(v: &filefacts::Values) -> bool {
 /// by the report; do not duplicate native symbol tables here.
 fn retained_symbols(parsed: &filefacts::ParsedFile<'_>) -> Vec<filefacts::Symbol> {
     let file_type = parsed.fileid().file_type();
-    parsed
-        .symbols()
-        .iter()
-        .filter(|s| {
-            matches!(
-                s,
-                filefacts::Symbol::Call { .. }
-                    | filefacts::Symbol::Member { .. }
-                    | filefacts::Symbol::Bind { .. }
-                    | filefacts::Symbol::Identifier { .. }
-            ) || super::core::is_dependency_symbol(s, file_type.label())
-        })
-        .cloned()
-        .collect()
+    let retained = parsed.symbols().iter().filter(|s| {
+        matches!(
+            s,
+            filefacts::Symbol::Call { .. }
+                | filefacts::Symbol::Member { .. }
+                | filefacts::Symbol::Bind { .. }
+                | filefacts::Symbol::Identifier { .. }
+        ) || super::core::is_dependency_symbol(s, file_type.label())
+    });
+    // The parsed symbols stay live while the report is evaluated. Count
+    // before cloning so a large filtered table never has to grow alongside
+    // the original or retain unused capacity through the rest of analysis.
+    let count = retained.clone().count();
+    let mut symbols = Vec::with_capacity(count);
+    if count != 0 {
+        symbols.extend(retained.cloned());
+    }
+    symbols
 }
 
 /// Serialize a `#[serde(transparent)] Vec<T>` wrapper (e.g.

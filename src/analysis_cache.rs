@@ -579,6 +579,17 @@ pub(crate) fn acquire_report_flight(
     acquire_flight("report", sha256, file_type, options, settings)
 }
 
+/// A member walk has no container findings yet. Keep it separate from both
+/// complete reports and individual members in the flight table.
+pub(crate) fn acquire_archive_flight(
+    sha256: &str,
+    file_type: &str,
+    options: &AnalysisOptions,
+    settings: &Settings,
+) -> ReportFlight {
+    acquire_flight("archive", sha256, file_type, options, settings)
+}
+
 /// Acquire a single-flight slot for an archive member. Identical bytes share
 /// analysis only when they have the same detected type: a path-derived type is
 /// part of the analyzer input, so sharing across types can change both trait
@@ -1133,9 +1144,10 @@ fn options_hash_with(
     // needed.
     // v=34: UPX-unpacked children capture their own evidence windows.
     // v=35: analyze archives after SFX configuration and at their exact span.
+    // v=36: archive metadata no longer includes fallback text truncation.
     let zip_passwords = Sha256::digest(options.zip_passwords.join("\0").as_bytes());
     let key = format!(
-        "v=35,cm={},3p={},yara={},yskip={},ybuiltin={},zpw={},upx={},plat={},hp={},sp={},ps={},fv={},af={},mm={},recovery={}",
+        "v=36,cm={},3p={},yara={},yskip={},ybuiltin={},zpw={},upx={},plat={},hp={},sp={},ps={},fv={},af={},mm={},recovery={}",
         settings.compact_members,
         settings.third_party_yara,
         settings.yara,

@@ -559,7 +559,12 @@ impl ArchiveAnalyzer {
                 )))
             } else {
                 let nested = self.nested_archive_analyzer(relative_path);
-                let path = file_path.to_path_buf();
+                // Extraction already hashed the exact member bytes for the
+                // archive index. Reuse that digest for the nested target.
+                let analyze = || {
+                    let id = filefacts::FileId::from_path_and_bytes(file_path, data);
+                    nested.analyze_archive_bytes(data, file_path, Some((id, sha256)), None)
+                };
                 let nested_depth = self.current_depth + 1;
 
                 // If we're already running on a rayon worker, run the nested
@@ -586,7 +591,7 @@ impl ArchiveAnalyzer {
                         file_size_bytes = data.len(),
                         "Analyzing nested archive in-place on rayon worker"
                     );
-                    nested.analyze_archive_with_data(data, &path).map(Some)
+                    analyze().map(Some)
                 } else {
                     tracing::debug!(
                         relative_path,
@@ -594,8 +599,7 @@ impl ArchiveAnalyzer {
                         file_size_bytes = data.len(),
                         "Analyzing nested archive on caller's guarded stack"
                     );
-                    with_nested_archive_stack(|| nested.analyze_archive_with_data(data, &path))
-                        .map(Some)
+                    with_nested_archive_stack(analyze).map(Some)
                 };
 
                 match nested_result {

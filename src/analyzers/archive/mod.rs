@@ -117,6 +117,28 @@ fn locate_archive_member_finding(finding: &mut Finding, relative_path: &str) {
     }
 }
 
+/// These readers name members entirely from the archive contents. Single
+/// compressed streams, in contrast, can derive a child name from the input path.
+pub(crate) fn shareable_walk(file_type: FileType) -> bool {
+    (is_zip_container(file_type) && file_type != FileType::Jar)
+        || is_tar_container(file_type)
+        || file_type == FileType::Dmg
+}
+
+fn is_tar_container(file_type: FileType) -> bool {
+    matches!(
+        file_type,
+        FileType::Tar
+            | FileType::TarGz
+            | FileType::Npm
+            | FileType::Crate
+            | FileType::PythonSdist
+            | FileType::TarBz2
+            | FileType::TarXz
+            | FileType::TarZst
+    )
+}
+
 fn is_zip_container(file_type: FileType) -> bool {
     matches!(
         file_type,
@@ -607,6 +629,16 @@ impl ArchiveAnalyzer {
         data: &[u8],
         archive_path: &Path,
     ) -> Result<AnalysisReport> {
+        self.analyze_archive_bytes(data, archive_path, None, None)
+    }
+
+    pub(crate) fn analyze_archive_bytes(
+        &self,
+        data: &[u8],
+        archive_path: &Path,
+        identified: Option<(filefacts::FileId, &str)>,
+        flight: Option<crate::analysis_cache::ReportFlight>,
+    ) -> Result<AnalysisReport> {
         if self.current_depth == 0 {
             self.lane_thread.store(
                 rayon::current_thread_index().unwrap_or(usize::MAX),
@@ -627,7 +659,10 @@ impl ArchiveAnalyzer {
         // One detection pass for both cleave's type and the filefacts context
         // below: `from_path_and_bytes` is `detect` plus the extension-mismatch
         // carve-outs, and `detect` on a gzip tar inflates up to 64 MiB of it.
-        let fileid = filefacts::FileId::from_path_and_bytes(archive_path, data);
+        let fileid = identified.map_or_else(
+            || filefacts::FileId::from_path_and_bytes(archive_path, data),
+            |(id, _)| id,
+        );
         let file_type = crate::analyzers::detect_file_type_from_detected(
             archive_path,
             data,
@@ -640,30 +675,44 @@ impl ArchiveAnalyzer {
             path: archive_path.display().to_string(),
             file_type: archive_type_str.clone(),
             size_bytes: data.len() as u64,
-            sha256: calculate_sha256(data),
+            sha256: identified.map_or_else(|| calculate_sha256(data), |(_, hash)| hash.to_owned()),
             architectures: None,
         };
+
+        let ctx = crate::analysis_context::AnalysisContext::open_with(
+            // Container rules read the original bytes. Each member gets
+            // its own analysis, including its own string extraction.
+            self.engine
+                .filefacts_options()
+                .fileid(fileid)
+                .archive_text(false),
+            archive_path,
+            data,
+        );
+        let attach_root =
+            |report: &mut AnalysisReport, ctx: crate::analysis_context::AnalysisContext<'_>| {
+                report.filefacts = Some(crate::types::FilefactsView::of(
+                    &ctx,
+                    self.engine.compact_members(),
+                ));
+                report.identity = ctx.identity();
+                crate::capabilities::merge_filefacts_context(report, &ctx);
+            };
+        if let Some(flight) = &flight
+            && let Some(mut report) = flight.wait()
+        {
+            report.target = target;
+            attach_root(&mut report, ctx);
+            self.evaluate_container_findings(&mut report, data, file_type);
+            tracing::debug!(sha256 = %report.target.sha256, "reused archive member walk");
+            return Ok(report);
+        }
 
         let mut report = AnalysisReport::new(target);
         let filefacts_archive_entries: Vec<ArchiveEntry>;
         let crx_archive_offset: Option<usize>;
         let retained_format_facts: bool;
-
-        // Open filefacts once on the host archive bytes and merge its
-        // typed values/metrics into the report. The capability
-        // mapper's `evaluate_and_merge_findings_with_precomputed`
-        // does this for PE/ELF/Mach-O but archives evaluate via
-        // `evaluate_container_findings`, which doesn't go through
-        // that path — so we plumb the merge in here. This is what
-        // makes `chm.itsf.*` / `rpm.*` / `crx.*` etc. reachable via
-        // both `report.values_tree` (host-level kv) and
-        // `report.filefacts_metrics` (host-level metrics).
         {
-            let ctx = crate::analysis_context::AnalysisContext::open_with(
-                self.engine.filefacts_options().fileid(fileid),
-                archive_path,
-                data,
-            );
             // Compact reports omit the serialized values, but successful
             // parsing still allows a container-only report after unpack errors.
             retained_format_facts = match file_type {
@@ -672,11 +721,6 @@ impl ArchiveAnalyzer {
                 FileType::Rpa => ctx.parsed.values().get("rpa").is_some(),
                 _ => false,
             };
-            report.filefacts = Some(crate::types::FilefactsView::of(
-                &ctx,
-                self.engine.compact_members(),
-            ));
-            report.identity = ctx.identity();
             filefacts_archive_entries = ctx.archive_entries();
             crx_archive_offset = ctx
                 .parsed
@@ -684,7 +728,6 @@ impl ArchiveAnalyzer {
                 .get("crx.archive_offset")
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|offset| usize::try_from(offset).ok());
-            crate::capabilities::merge_filefacts_context(&mut report, &ctx);
             if matches!(file_type, FileType::Rpm) {
                 // Header-declared scripts are independent of payload decoding.
                 // Reuse the existing bounded source adapter, never execute RPM.
@@ -704,6 +747,24 @@ impl ArchiveAnalyzer {
                 }
             }
         }
+
+        // Unshared analyses can release the parsed context before extraction.
+        let pending = if let Some(flight) = flight {
+            Some((flight, ctx))
+        } else {
+            attach_root(&mut report, ctx);
+            None
+        };
+        let finish = |report: &mut AnalysisReport| {
+            if let Some((flight, ctx)) = pending {
+                let complete = !self.is_cancelled()
+                    && !self.engine.rules().is_subset()
+                    && !crate::analysis_cache::evaluation_incomplete(report);
+                flight.complete(complete.then_some(&*report));
+                attach_root(report, ctx);
+            }
+            self.evaluate_container_findings(report, data, file_type);
+        };
 
         // Seed the member list from filefacts. For an image this is the only
         // complete view of what it holds: a member cleave cannot identify is
@@ -757,7 +818,7 @@ impl ArchiveAnalyzer {
                 suppress_path_traversal,
             );
             report.prune_archive_directories();
-            self.evaluate_container_findings(&mut report, data, file_type);
+            finish(&mut report);
             return Ok(report);
         }
 
@@ -798,7 +859,7 @@ impl ArchiveAnalyzer {
                 suppress_path_traversal,
             );
             report.prune_archive_directories();
-            self.evaluate_container_findings(&mut report, data, file_type);
+            finish(&mut report);
             return Ok(report);
         }
 
@@ -813,18 +874,7 @@ impl ArchiveAnalyzer {
         // Tar family (plain and gzip/bzip2/xz/zstd compressed, and the
         // packages built on them) streams through the same in-memory member
         // window as zips when the archive fits in memory.
-        let tar_family_in_memory = archive_fits_memory
-            && matches!(
-                file_type,
-                FileType::Tar
-                    | FileType::TarGz
-                    | FileType::Npm
-                    | FileType::Crate
-                    | FileType::PythonSdist
-                    | FileType::TarBz2
-                    | FileType::TarXz
-                    | FileType::TarZst
-            );
+        let tar_family_in_memory = archive_fits_memory && is_tar_container(file_type);
         if zip_family_in_memory || tar_family_in_memory {
             if tar_family_in_memory {
                 use std::io::Cursor;
@@ -935,7 +985,7 @@ impl ArchiveAnalyzer {
             // or composites like `python-package-with-dll` will never
             // see member basenames.
             report.prune_archive_directories();
-            self.evaluate_container_findings(&mut report, data, file_type);
+            finish(&mut report);
             return Ok(report);
         }
 
@@ -1069,7 +1119,7 @@ impl ArchiveAnalyzer {
                         suppress_path_traversal,
                     );
                     report.prune_archive_directories();
-                    self.evaluate_container_findings(&mut report, data, file_type);
+                    finish(&mut report);
                     return Ok(report);
                 }
                 return Err(e);
@@ -1135,7 +1185,7 @@ impl ArchiveAnalyzer {
         }
 
         report.prune_archive_directories();
-        self.evaluate_container_findings(&mut report, data, file_type);
+        finish(&mut report);
 
         Ok(report)
     }

@@ -215,7 +215,9 @@ pub(crate) fn bytes_regex_cache() -> &'static RwLock<BytesRegexCache> {
 /// simply misses here and takes the shared path again.
 const BYTES_REGEX_TLS_SLOTS: usize = 65_536;
 
-type BytesRegexTlsSlot = Option<(Box<str>, bool, std::sync::Weak<LeanRegex>)>;
+// Most slots stay empty. Keep the direct lookup but pay one pointer per
+// empty slot instead of reserving the pattern and engine tuple on every thread.
+type BytesRegexTlsSlot = Option<Box<(Box<str>, bool, std::sync::Weak<LeanRegex>)>>;
 
 thread_local! {
     static BYTES_REGEX_TLS: std::cell::RefCell<Vec<BytesRegexTlsSlot>> =
@@ -237,7 +239,7 @@ pub(crate) fn bytes_regex_tls_get(
     let idx = bytes_regex_tls_index(pattern, case_insensitive);
     BYTES_REGEX_TLS.with(|slots| {
         let slots = slots.borrow();
-        let (pat, ci, weak) = slots[idx].as_ref()?;
+        let (pat, ci, weak) = slots[idx].as_deref()?;
         if *ci == case_insensitive && &**pat == pattern {
             weak.upgrade()
         } else {
@@ -253,11 +255,11 @@ pub(crate) fn bytes_regex_tls_put(
 ) {
     let idx = bytes_regex_tls_index(pattern, case_insensitive);
     BYTES_REGEX_TLS.with(|slots| {
-        slots.borrow_mut()[idx] = Some((
+        slots.borrow_mut()[idx] = Some(Box::new((
             Box::from(pattern),
             case_insensitive,
             std::sync::Arc::downgrade(re),
-        ));
+        )));
     });
 }
 

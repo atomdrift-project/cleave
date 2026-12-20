@@ -249,17 +249,8 @@ impl ArchiveAnalyzer {
                 let entry_path = self.format_entry_path(&relative_path);
                 let archive_location = self.format_evidence_location(&relative_path);
 
-                // Map large members instead of reading them. This closure runs
-                // on every rayon worker at once and nothing bounds how much
-                // member data is resident here — unlike the in-memory path,
-                // which meters itself through `member_window_bytes`. A read is
-                // anonymous dirty memory the kernel cannot reclaim, and
-                // installers carry members far larger than that budget (see
-                // MEMORY_EXPERIMENTS.md: one sample held ~1.4 GB of member
-                // `Vec<u8>` live at once). `read_file_smart` maps above 10 MiB
-                // and reads smaller members inline; it does NOT normalize
-                // encoding, so the bytes — and with them the sha256 and the
-                // detected type — are identical to the previous `fs::read`.
+                // Large files use anonymous snapshots. The disk member
+                // windows bound how many bytes are read concurrently.
                 let member_data = {
                     let _extract = crate::mem_profile::phase(crate::mem_profile::Phase::Extract);
                     match crate::file_io::read_file_smart(entry.path()) {
@@ -612,17 +603,9 @@ impl ArchiveAnalyzer {
             .iter()
             .map(|entry| entry.metadata().map_or(0, |m| m.len()))
             .collect();
-        let early = if parallel {
-            early_starts(sizes.iter().copied())
-        } else {
-            Vec::new()
-        };
-        // Results stream into the accumulator in walk order, in bounded
-        // windows.
-        let mut acc = fold_members_with_early_starts(
+        let mut acc = fold_disk_members(
             &files,
             &sizes,
-            &early,
             parallel,
             &self.engine,
             |entry: &walkdir::DirEntry| {
@@ -788,6 +771,49 @@ fn early_starts(sizes: impl Iterator<Item = u64>) -> Vec<usize> {
     let mut early: Vec<usize> = large.into_iter().map(|(_, index)| index).collect();
     early.sort_unstable();
     early
+}
+
+/// Limit the total size of snapshots held by a disk walk, including members
+/// that start early. Keep consecutive ranges so absorption preserves item
+/// order. A single over-budget member always gets a window to itself.
+fn fold_disk_members<T: Sync>(
+    items: &[T],
+    sizes: &[u64],
+    parallel: bool,
+    engine: &crate::Engine,
+    analyze: impl Fn(&T) -> Option<MemberAnalysisResult> + Sync + Send,
+) -> MemberAccumulator {
+    let budget = super::member_window_bytes().saturating_mul(EARLY_STARTS) as u64;
+    let mut acc = MemberAccumulator::default();
+    let mut start = 0;
+    while start < sizes.len() {
+        let mut bytes = sizes[start];
+        let mut end = start + 1;
+        while end < sizes.len() && bytes.saturating_add(sizes[end]) <= budget {
+            bytes += sizes[end];
+            end += 1;
+        }
+        let window = &sizes[start..end];
+        let early = if parallel {
+            early_starts(window.iter().copied())
+        } else {
+            Vec::new()
+        };
+        let folded = fold_members_with_early_starts(
+            &items[start..end],
+            window,
+            &early,
+            parallel,
+            engine,
+            &analyze,
+        );
+        if start == 0 && end == items.len() {
+            return folded;
+        }
+        acc.absorb(folded);
+        start = end;
+    }
+    acc
 }
 
 /// Analyze `items` and fold every result in item order, with the members at
@@ -1097,6 +1123,15 @@ mod early_start_tests {
             }
         }
         let in_turn = held(in_turn);
+        // Force multiple windows, including oversized singletons.
+        let oversized: Vec<_> = items
+            .iter()
+            .map(|&i| if i % 5 == 0 { u64::MAX } else { 1 })
+            .collect();
+        for parallel in [false, true] {
+            let acc = fold_disk_members(&items, &oversized, parallel, &engine, |&i| member(i));
+            assert_eq!(format!("{:?}", held(acc)), format!("{in_turn:?}"));
+        }
         // Every fifth member is heavy: a serial walk analyses some of those
         // ahead of their turn, a parallel one ranks them.
         let sizes: Vec<u64> = items

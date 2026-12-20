@@ -787,6 +787,52 @@ fn go_module_download_retains_package_type_and_analyzes_members() {
 }
 
 #[test]
+fn identical_archives_share_members_but_keep_their_own_root() {
+    assert!(shareable_walk(FileType::Zip));
+    assert!(!shareable_walk(FileType::Gz));
+
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("hello.sh", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"#!/bin/sh\necho hello").unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let hash = calculate_sha256(&bytes);
+    let options = crate::AnalysisOptions::default();
+    let analyzer = ArchiveAnalyzer::new().with_capability_mapper(CapabilityMapper::empty());
+    let acquire = || {
+        crate::analysis_cache::acquire_archive_flight(
+            &hash,
+            "zip",
+            &options,
+            analyzer.engine.settings(),
+        )
+    };
+    let owner = acquire();
+    let follower = acquire();
+    let observer = acquire();
+    assert!(owner.is_owner());
+    assert!(!follower.is_owner());
+    let first = analyzer
+        .analyze_archive_bytes(&bytes, Path::new("first.zip"), None, Some(owner))
+        .unwrap();
+    let shared = observer.wait().expect("complete walk published");
+    assert!(shared.filefacts.is_none());
+    assert!(shared.files.iter().any(|file| file.path == "hello.sh"));
+    let second = analyzer
+        .analyze_archive_bytes(&bytes, Path::new("second.zip"), None, Some(follower))
+        .unwrap();
+    assert_eq!(first.target.sha256, second.target.sha256);
+    for (report, name) in [(&first, "first.zip"), (&second, "second.zip")] {
+        assert_eq!(report.target.path, name);
+        assert_eq!(
+            report.values_tree.as_ref().unwrap()["file"]["basename"],
+            name
+        );
+        assert!(report.files.iter().any(|file| file.path == "hello.sh"));
+    }
+}
+
+#[test]
 fn test_analyze_zip_with_shell_script() {
     // Create a test ZIP with a shell script inside
     let temp_dir = tempfile::tempdir().unwrap();

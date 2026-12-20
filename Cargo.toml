@@ -414,6 +414,8 @@ opt-level = 3
 opt-level = 3
 
 [patch.crates-io]
+# Avoid allocating placeholder objects for undefined YARA-X lookups.
+yara-x = { git = "https://github.com/tstromberg/yara-x", branch = "perf" }
 # Fold Unicode ranges by visiting only mapped code points.
 regex-syntax = { git = "https://github.com/tstromberg/regex" }
 # tree-sitter carries an illumos build fix not yet released upstream; both

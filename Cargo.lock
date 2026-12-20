@@ -1804,8 +1804,8 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "filefacts"
-version = "3.3.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#33f6eca43099fe1345a533c16f2603969dc3a684"
+version = "3.4.0"
+source = "git+https://github.com/atomdrift-project/filefacts.git#ae5637a11a15023292a4c114b08598dba27a7b9e"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -4702,8 +4702,8 @@ dependencies = [
 
 [[package]]
 name = "stng"
-version = "3.2.0"
-source = "git+https://github.com/atomdrift-project/stng.git#2b385b76167134855a1dc2117816dece0fb76950"
+version = "3.2.1"
+source = "git+https://github.com/atomdrift-project/stng.git#0602065a10d4afc50e2fc824d2b5b8187147da15"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -5044,16 +5044,16 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
  "mio",
  "pin-project-lite",
  "socket2",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -5260,7 +5260,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#33f6eca43099fe1345a533c16f2603969dc3a684"
+source = "git+https://github.com/atomdrift-project/filefacts.git#ae5637a11a15023292a4c114b08598dba27a7b9e"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5519,8 +5519,8 @@ dependencies = [
 
 [[package]]
 name = "unpack"
-version = "1.0.0"
-source = "git+https://github.com/atomdrift-project/unpack.git#4c84ee74008b08876927918c380e5c6e577f2563"
+version = "1.0.1"
+source = "git+https://github.com/atomdrift-project/unpack.git#4be665f057b297df81193f8d499b5e34def76537"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",

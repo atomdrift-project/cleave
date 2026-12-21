@@ -321,7 +321,7 @@ assert_cmd = "2.2"
 backhand = { version = "0.25.5", default-features = false, features = ["error-strings", "gzip"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 # Builds DMG resource-fork property lists in archive tests.
-plist = "1.10"
+plist = "1.11"
 predicates = "3.1"
 # Tags compound-file storages with a CLSID in Office fixtures.
 uuid = "1"

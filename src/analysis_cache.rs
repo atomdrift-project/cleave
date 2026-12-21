@@ -1292,14 +1292,24 @@ mod memo {
 
     static MEMO: OnceLock<Option<Mutex<Memo>>> = OnceLock::new();
 
+    pub(super) fn max_entry() -> usize {
+        static LIMIT: OnceLock<usize> = OnceLock::new();
+        *LIMIT.get_or_init(|| {
+            crate::env::parse::<usize>("CLEAVE_ANALYSIS_MEMO_MB")
+                .unwrap_or(64)
+                .saturating_mul(1024 * 1024)
+                / 4
+        })
+    }
+
     fn memo() -> Option<&'static Mutex<Memo>> {
         MEMO.get_or_init(|| {
-            let mb = crate::env::parse::<usize>("CLEAVE_ANALYSIS_MEMO_MB").unwrap_or(64);
-            (mb > 0).then(|| {
+            let budget = max_entry() * 4;
+            (budget > 0).then(|| {
                 Mutex::new(Memo {
                     entries: lru::LruCache::unbounded(),
                     bytes: 0,
-                    budget: mb * 1024 * 1024,
+                    budget,
                     hits: 0,
                     misses: 0,
                 })
@@ -1596,10 +1606,19 @@ pub(crate) fn report_cache_store(
         crate::validation_performance::store_session_report(sha256, &opts_hash, report);
         return;
     }
-    let Ok(json) = report_json(report) else {
-        return;
+    let path = db_path();
+    let json = if path.is_none() && report.files.len() >= PARALLEL_JSON_FILES {
+        let Some(bytes) = bounded_json(report, memo::max_entry()) else {
+            return;
+        };
+        bytes
+    } else {
+        let Ok(bytes) = report_json(report) else {
+            return;
+        };
+        bytes
     };
-    if let Some(path) = db_path() {
+    if let Some(path) = path {
         writer::store(
             path,
             memo::Kind::Report,
@@ -1619,6 +1638,35 @@ pub(crate) fn report_cache_store(
         memo_key(sha256, &opts_hash, traits_revision),
         json,
     );
+}
+
+/// A report too large for the process memo has no consumer when disk
+/// caching is off. Serialize directly into a bounded buffer so the member
+/// JSON and the assembled report never need to coexist. A full buffer only
+/// stops the cache write, after the complete analysis is available.
+fn bounded_json(report: &AnalysisReport, limit: usize) -> Option<Vec<u8>> {
+    struct Buffer {
+        data: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit - self.data.len() {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.data.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = Buffer {
+        data: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut buffer, report).ok()?;
+    Some(buffer.data)
 }
 
 /// Reports with at least this many files serialize them across the pool.

@@ -132,6 +132,95 @@ pub(super) fn footprint_hint(path: &std::path::Path) -> scan_mem_gate::Footprint
     }
 }
 
+/// On archive-heavy scans an inner join can steal another archive's work,
+/// leaving the first archive waiting for unrelated files. Keep each lane
+/// and its nested joins together for the duration of the batch.
+fn for_each_path<F>(paths: &[std::path::PathBuf], f: &F)
+where
+    F: Fn(&std::path::PathBuf) + Sync,
+{
+    let Some(width) = crate::env::parse::<usize>("CLEAVE_LANE_THREADS")
+        .filter(|&n| n > 0 && paths.len() > 1 && rayon::current_thread_index().is_none())
+    else {
+        return for_each_ordered(paths, f);
+    };
+    let workers = rayon::current_num_threads();
+    let width = width.min(workers);
+    let lanes = crate::env::parse::<usize>("CLEAVE_SCAN_LANES")
+        .filter(|&n| n > 0)
+        .unwrap_or(workers / width)
+        .min(paths.len())
+        .min(workers / width);
+    let large_lanes = crate::env::parse::<usize>("CLEAVE_LARGE_SCAN_LANES")
+        .unwrap_or(lanes.div_ceil(2))
+        .clamp(1, lanes);
+    // Use on-disk bytes here: every open archive needs its own stable
+    // snapshot, including while its members are being processed.
+    let (large, small): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .partition(|p| std::fs::metadata(p).is_ok_and(|m| m.len() >= 64 * 1024 * 1024));
+    let active = lanes.min(small.len() + large_lanes.min(large.len()));
+    let pending = crate::rayon_nest::PendingPaths::new(paths.len());
+    run_lanes(&large, &small, active, large_lanes, width, &|path| {
+        pending.admit();
+        f(path);
+    });
+}
+
+fn run_lanes<T: Sync>(
+    large: &[&T],
+    small: &[&T],
+    lanes: usize,
+    large_lanes: usize,
+    width: usize,
+    f: &(impl Fn(&T) + Sync),
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next_large = AtomicUsize::new(0);
+    let next_small = AtomicUsize::new(0);
+    let take = |items: &[&T], next: &AtomicUsize| {
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            f(item);
+        }
+    };
+    // Large-file lanes help with the rest as soon as that queue is empty.
+    // A small file can start without waiting for a large one's memory permit.
+    let worker = |i: usize| {
+        let drain = || {
+            if i < large_lanes {
+                take(large, &next_large);
+            }
+            take(small, &next_small);
+        };
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(width)
+            .stack_size(256 * 1024 * 1024)
+            .thread_name(move |j| format!("archive-{i}-{j}"))
+            .build()
+        {
+            Ok(pool) => pool.install(drain),
+            Err(error) => {
+                tracing::warn!(%error, "archive lane unavailable, using shared pool");
+                drain();
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let worker = &worker;
+        for i in 1..lanes {
+            if std::thread::Builder::new()
+                .stack_size(256 * 1024 * 1024)
+                .spawn_scoped(scope, move || worker(i))
+                .is_err()
+            {
+                break;
+            }
+        }
+        // Lane zero always runs, even if the host has no spare threads.
+        worker(0);
+    });
+}
+
 /// Run `f` over `paths` on the rayon pool, admitting them strictly in
 /// order: one worker per pool thread pulls the next index from a shared
 /// counter.
@@ -244,6 +333,25 @@ pub(super) fn analyze_one_path<F>(
     // Bound concurrent memory: a burst of large archives serialises instead of
     // co-residing and OOM-killing the host. Held until this file is done.
     let file_len = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+    // A path outside the directory limit can otherwise reserve the entire
+    // memory gate and wait behind the rest of the scan just to be skipped.
+    // Named files pass a zero limit and still receive full analysis.
+    let oversized = |size: u64| {
+        if max_scan_size > 0 && size > max_scan_size {
+            tracing::debug!(
+                path = %file_path.display(),
+                size_mb = size / (1024 * 1024),
+                limit_mb = max_scan_size / (1024 * 1024),
+                "skipping file exceeding the directory-scan size limit"
+            );
+            skipped.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    };
+    if oversized(file_len) {
+        return;
+    }
     let gate_wait = std::time::Instant::now();
     let _mem_permit = mem_gate.acquire_hinted(file_len, footprint_hint(file_path));
     let gate_wait_ms = gate_wait.elapsed().as_millis() as u64;
@@ -252,18 +360,8 @@ pub(super) fn analyze_one_path<F>(
     // Catch panics from any analyzer so one malformed file doesn't poison the
     // rayon thread pool and kill the entire scan.
     let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // Skip files exceeding the size limit (avoids mmap'ing huge ISOs/disk images).
-        if max_scan_size > 0
-            && let Ok(meta) = std::fs::metadata(file_path)
-            && meta.len() > max_scan_size
-        {
-            tracing::debug!(
-                path = %file_path.display(),
-                size_mb = meta.len() / (1024 * 1024),
-                limit_mb = max_scan_size / (1024 * 1024),
-                "skipping file exceeding the directory-scan size limit"
-            );
-            skipped.fetch_add(1, Ordering::Relaxed);
+        // Recheck in case the file grew while waiting for admission.
+        if max_scan_size > 0 && std::fs::metadata(file_path).is_ok_and(|m| oversized(m.len())) {
             return;
         }
 
@@ -458,7 +556,7 @@ where
         sort_largest_first(&mut paths);
 
         let mem_gate = scan_mem_gate::ScanMemGate::new();
-        for_each_ordered(&paths, &|file_path: &std::path::PathBuf| {
+        for_each_path(&paths, &|file_path: &std::path::PathBuf| {
             analyze_one_path(
                 file_path,
                 options,
@@ -608,7 +706,7 @@ where
 
     crate::mem_profile::start_sampler();
     let mem_gate = scan_mem_gate::ScanMemGate::new();
-    for_each_ordered(&paths, &|file_path: &std::path::PathBuf| {
+    for_each_path(&paths, &|file_path: &std::path::PathBuf| {
         analyze_one_path(
             file_path,
             options,
@@ -646,4 +744,35 @@ where
         analyzed: final_analyzed,
         errors: final_errors,
     })
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::run_lanes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn independent_lanes_visit_each_item_once() {
+        for (split, lanes, wide) in [(0, 4, 1), (3, 4, 2), (9, 4, 2), (9, 1, 1)] {
+            let entries: Vec<_> = (0..9).collect();
+            let items: Vec<_> = entries.iter().collect();
+            let seen: Vec<_> = (0..9).map(|_| AtomicUsize::new(0)).collect();
+            let active = AtomicUsize::new(0);
+            run_lanes(&items[..split], &items[split..], lanes, wide, 2, &|&i| {
+                if i < split {
+                    assert!(active.fetch_add(1, Ordering::SeqCst) < wide);
+                }
+                rayon::join(
+                    || {
+                        seen[i].fetch_add(1, Ordering::Relaxed);
+                    },
+                    || {},
+                );
+                if i < split {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            });
+            assert!(seen.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+        }
+    }
 }

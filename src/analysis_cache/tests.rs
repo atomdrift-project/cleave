@@ -1459,6 +1459,9 @@ fn parallel_report_json_reads_back_as_the_report() {
     }
     let whole: serde_json::Value =
         serde_json::from_slice(&serde_json::to_vec(&report).unwrap()).unwrap();
+    let bytes = serde_json::to_vec(&report).unwrap();
+    assert!(super::bounded_json(&report, bytes.len() - 1).is_none());
+    assert_eq!(super::bounded_json(&report, bytes.len()).unwrap(), bytes);
     let spliced = super::report_json(&mut report).unwrap();
     assert_eq!(report.files.len(), super::PARALLEL_JSON_FILES + 3);
     assert_eq!(

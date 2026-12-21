@@ -239,6 +239,16 @@ pub const VARIABLES: &[Variable] = &[
         "CPU list leaf analysis threads are pinned to (Linux).",
     ),
     var(
+        "CLEAVE_LANE_THREADS",
+        Tuning,
+        "Worker threads per independent archive lane.",
+    ),
+    var(
+        "CLEAVE_LARGE_SCAN_LANES",
+        Tuning,
+        "Maximum archive lanes processing files of 64 MiB or larger.",
+    ),
+    var(
         "CLEAVE_MEMBER_WINDOW_COUNT",
         Tuning,
         "Archive members in flight per window.",

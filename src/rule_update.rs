@@ -24,13 +24,22 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::progress::Progress;
+
+static DOWNLOADS_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Prevent rule downloads for the rest of this process, including automatic
+/// recovery when the installed compiled rules cannot be loaded. Embedders
+/// running offline should call this before resolving or loading any rules.
+pub fn disable_downloads() {
+    DOWNLOADS_DISABLED.store(true, Ordering::Relaxed);
+}
 
 /// Base URL for the public update bucket (`<base>/versions.toml`, `<base>/traits/...`).
 const BASE_URL: &str = "https://updates.atomdrift.org/cleave";
@@ -521,6 +530,13 @@ impl Channel {
 }
 
 fn fetch_manifest(connect: Option<Duration>) -> Result<(Manifest, Channel), Error> {
+    // Even a lazy rule load can reach here. Stop before credentials, device
+    // sign-in or a network request, for both public and paid feeds.
+    if DOWNLOADS_DISABLED.load(Ordering::Relaxed) {
+        return Err(Error::Other(
+            "offline mode requires compatible rules already installed".into(),
+        ));
+    }
     let feed = crate::feed::current();
     let (bytes, channel) = if feed.needs_token() {
         let held =

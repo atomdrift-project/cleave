@@ -1217,9 +1217,10 @@ impl super::CapabilityMapper {
         {
             crate::rule_update::make_loadable(dir_path).map_err(|e| {
                 anyhow::anyhow!(
-                    "{}: the installed compiled rules are for another version of cleave, \
-                     and their sources could not be fetched ({e}); run `cleave rules update`",
-                    dir_path.display()
+                    "{}: cannot load the compiled rules or fetch their sources ({e}). \
+                     Run `{} rules update` when online",
+                    dir_path.display(),
+                    crate::feed::tool()
                 )
             })?;
             if !crate::source_pack::has_source(dir_path) {

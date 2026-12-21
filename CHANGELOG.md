@@ -22,8 +22,8 @@ All notable changes to cleave. Versions follow [semantic versioning](https://sem
 - Inline C, HTML::Mason and Template Toolkit code inside Perl is now analyzed as its own language.
 - Quoted interpreter code is extracted when other options come first, as in `perl -MIO -we`, or across lines.
 - Rules using `query:` over consecutive statements now match when an alternation comes before a literal.
-- Nuitka 4 one-file programs are now unpacked; their bundled code went unscanned.
-- Nuitka and PyInstaller bundles that fail to unpack are reported as partly analyzed; calling them complete was a lie.
+- Nuitka 4 programs are now unpacked, and bundles that fail to unpack are reported as partly analyzed.
+- Linux initrds are unpacked past their first archive, so the compressed main initramfs is no longer skipped.
 - On Unix, scans deadlocked over duplicate files now recover in about a second, not three minutes.
 - Typo checks knew under 100 popular packages each for npm and PyPI; they now know about 1,000.
 - Perl string eval, dynamic require, file do and backticks are no longer missed as calls; backticks are named `qx`.
@@ -39,6 +39,8 @@ All notable changes to cleave. Versions follow [semantic versioning](https://sem
 - The heaviest archive members are analyzed first, so one giant no longer finishes alone.
 - Copies of one archive under different names now share a single walk of its members.
 - PDFs and `package.json` files are parsed once per scan, not twice.
+- Archive-heavy folder scans give each archive its own worker lane, so one no longer waits behind another.
+- Files over the folder-scan size limit are skipped before waiting for memory, not after.
 
 ## 3.3.0 (2026-12-16)
 

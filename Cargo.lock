@@ -1805,7 +1805,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.4.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#54e5300e08a12690b65a98aca1fb8cc343beeb96"
+source = "git+https://github.com/atomdrift-project/filefacts.git#a55fdbac995e270d42aa8f44c6cd164c95e74cc3"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -5260,7 +5260,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#54e5300e08a12690b65a98aca1fb8cc343beeb96"
+source = "git+https://github.com/atomdrift-project/filefacts.git#a55fdbac995e270d42aa8f44c6cd164c95e74cc3"
 dependencies = [
  "cc",
  "tree-sitter-language",

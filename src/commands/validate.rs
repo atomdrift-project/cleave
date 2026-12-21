@@ -964,7 +964,13 @@ fn collect_targets() -> Result<Vec<Target>> {
 
 fn discover_targets(root: &Path) -> Result<Vec<Target>> {
     if !root.is_dir() {
-        anyhow::bail!("missing validation fixture directory: {}", safe_path(root));
+        // Installed rule feeds ship without testdata; validation needs a
+        // traits checkout.
+        anyhow::bail!(
+            "missing validation fixture directory: {}\n\
+             validate needs a traits checkout with testdata/; set CLEAVE_TRAITS_DIR to one",
+            safe_path(root)
+        );
     }
     // Each directory is read once and its subdirectories are read on the
     // pool: one `readdir` at a time over fourteen thousand fixtures is a

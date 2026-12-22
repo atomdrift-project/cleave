@@ -912,6 +912,19 @@ impl UnifiedSourceAnalyzer {
                     &self.engine,
                 );
             }
+            if self.file_type == FileType::Shell
+                && let Some(ctx) = source_ctx
+            {
+                // Standalone crontabs classify as Shell; carve each scheduled
+                // command column as a declared `##shell` leaf so shell AST and
+                // call rules see the real command rather than `* * * * *`.
+                super::declared_sources::append(
+                    &ctx.parsed,
+                    &self.engine,
+                    &mut report,
+                    self.cancellation.as_ref(),
+                );
+            }
             // Borrow the host haystack instead of copying `content` and
             // `report.strings` per member.
             // A module containing only immutable quoted constants has no

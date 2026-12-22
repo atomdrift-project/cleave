@@ -1245,6 +1245,568 @@ pub(crate) fn xor_encoded_machos(
     out
 }
 
+/// Check whether decoded bytes form a complete Apple XML property list.
+fn looks_like_xml_plist(data: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    trimmed.starts_with('<')
+        && trimmed.contains("<plist")
+        && trimmed.contains("</plist>")
+        && (trimmed.contains("<!DOCTYPE plist") || trimmed.contains("<dict>"))
+}
+
+/// Check whether decoded bytes form a Linux systemd unit file.
+fn looks_like_systemd_service(data: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let trimmed = text.trim_start();
+    (trimmed.starts_with("[Unit]") || trimmed.starts_with("[Service]"))
+        && text.contains("[Service]")
+        && (text.contains("ExecStart=") || text.contains("ExecStartPre="))
+}
+
+/// Check whether decoded bytes form a freedesktop `.desktop` entry.
+fn looks_like_desktop_entry(data: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let trimmed = text.trim_start();
+    trimmed.starts_with("[Desktop Entry]")
+        && (text.contains("Exec=") || text.contains("Type=Application"))
+}
+
+/// Check whether decoded bytes form a Windows Scheduled Task XML document.
+fn looks_like_windows_scheduled_task_xml(data: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    trimmed.starts_with('<')
+        && trimmed.contains("<Task")
+        && trimmed.contains("</Task>")
+        && trimmed.contains("<Actions")
+        && trimmed.contains("<Exec")
+}
+
+/// Classify a multi-line shebang script by its interpreter line.
+fn shebang_script_type(data: &[u8]) -> Option<FileType> {
+    let text = std::str::from_utf8(data).ok()?;
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("#!") {
+        return None;
+    }
+    let (first_line, rest) = trimmed.split_once('\n')?;
+    if rest.trim().len() < 12 {
+        return None;
+    }
+    let line = first_line.to_ascii_lowercase();
+    if line.contains("python") {
+        Some(FileType::Python)
+    } else if line.contains("perl") {
+        Some(FileType::Perl)
+    } else if line.contains("ruby") {
+        Some(FileType::Ruby)
+    } else if line.contains("/sh")
+        || line.ends_with(" sh")
+        || line.contains("bash")
+        || line.contains("zsh")
+        || line.contains("dash")
+        || line.contains("ksh")
+    {
+        Some(FileType::Shell)
+    } else {
+        None
+    }
+}
+
+/// Identify high-value persistence configs and shebang scripts recovered from
+/// decoded strings so `process_encoded_payloads` routes them to their native
+/// analyzer rather than skipping them as `FileType::Unknown`.
+fn detect_structured_payload_type(data: &[u8]) -> FileType {
+    if looks_like_xml_plist(data) {
+        return FileType::Plist;
+    }
+    if looks_like_systemd_service(data) {
+        return FileType::SystemdService;
+    }
+    if looks_like_desktop_entry(data) {
+        return FileType::DesktopEntry;
+    }
+    if looks_like_windows_scheduled_task_xml(data) {
+        return FileType::Xml;
+    }
+    if let Some(script_ft) = shebang_script_type(data) {
+        return script_ft;
+    }
+    FileType::Unknown
+}
+
+/// Recover complete single-byte-XOR structured configs (Apple XML plists,
+/// Linux systemd units, XDG `.desktop` entries, Windows Scheduled Task XML)
+/// and multi-line shebang scripts anchored on `stng`'s `XorDecode` strings.
+/// Re-decoding from `data[start..]` recovers the full document even when
+/// `stng` split lines or truncated the extracted string.
+pub(crate) fn xor_embedded_structured_payloads(
+    data: &[u8],
+    strings: &[stng::ExtractedString],
+) -> Vec<ExtractedPayload> {
+    const MAX_DOC_BYTES: usize = 64 * 1024;
+
+    enum AnchorKind {
+        XmlPlistOrTask,
+        IniConfig,
+        ShebangScript,
+    }
+
+    let mut out = Vec::new();
+    let mut seen_offsets = Vec::new();
+
+    for s in strings
+        .iter()
+        .filter(|s| s.method == stng::StringMethod::XorDecode)
+    {
+        let trimmed = s.value.trim_start();
+        let (kind, expected_first) = if trimmed.starts_with("<?xml")
+            || trimmed.starts_with("<!DOCTYPE plist")
+            || trimmed.starts_with("<plist")
+            || trimmed.starts_with("<Task")
+        {
+            (AnchorKind::XmlPlistOrTask, b'<')
+        } else if trimmed.starts_with("[Unit]")
+            || trimmed.starts_with("[Service]")
+            || trimmed.starts_with("[Desktop Entry]")
+        {
+            (AnchorKind::IniConfig, b'[')
+        } else if trimmed.starts_with("#!/") {
+            (AnchorKind::ShebangScript, b'#')
+        } else {
+            continue;
+        };
+
+        let Ok(offset) = usize::try_from(s.data_offset) else {
+            continue;
+        };
+        if seen_offsets.contains(&offset) || offset >= data.len() {
+            continue;
+        }
+        if out.iter().any(|p: &ExtractedPayload| {
+            offset >= p.original_offset && offset < p.original_offset + p.data.len()
+        }) {
+            continue;
+        }
+        let leading_ws = s.value.len() - trimmed.len();
+        let Some(start) = offset.checked_add(leading_ws) else {
+            continue;
+        };
+        let Some(&first_byte) = data.get(start) else {
+            continue;
+        };
+        let key = first_byte ^ expected_first;
+        if key == 0 {
+            continue;
+        }
+
+        let end_limit = (start + MAX_DOC_BYTES).min(data.len());
+        let mut decoded = Vec::with_capacity(1024);
+        for &b in &data[start..end_limit] {
+            let dec = b ^ key;
+            if dec == 0 || (dec < 0x20 && !matches!(dec, b'\n' | b'\r' | b'\t')) {
+                break;
+            }
+            decoded.push(dec);
+            if matches!(kind, AnchorKind::XmlPlistOrTask)
+                && (decoded.ends_with(b"</plist>") || decoded.ends_with(b"</Task>"))
+            {
+                break;
+            }
+        }
+        let detected_type = detect_structured_payload_type(&decoded);
+        if detected_type == FileType::Unknown {
+            continue;
+        }
+        seen_offsets.push(offset);
+        out.push(ExtractedPayload {
+            preview: generate_preview(&decoded),
+            data: decoded,
+            encoding_chain: vec!["xor".to_string()],
+            detected_type,
+            original_offset: start,
+        });
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// Compute the byte extent of a thin Mach-O image from its segment load
+/// commands, returning `None` if the header is malformed.
+fn thin_macho_extent(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 32 {
+        return None;
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (is_64, header_size, seg_cmd) = match magic {
+        0xfeed_facf => (true, 32usize, 0x19u32),  // MH_MAGIC_64 (LE)
+        0xfeed_face => (false, 28usize, 0x01u32), // MH_MAGIC (LE)
+        _ => return None,
+    };
+    let filetype = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let ncmds = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let sizeofcmds = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+    if !(1..=12).contains(&filetype) || ncmds == 0 || ncmds > 512 || sizeofcmds == 0 {
+        return None;
+    }
+    let cmds_end = header_size.checked_add(sizeofcmds)?;
+    if cmds_end > bytes.len() {
+        return None;
+    }
+    let mut cursor = header_size;
+    let mut max_end = cmds_end;
+    let mut saw_segment = false;
+    for _ in 0..ncmds {
+        if cursor + 8 > cmds_end {
+            return None;
+        }
+        let cmd = u32::from_le_bytes([
+            bytes[cursor],
+            bytes[cursor + 1],
+            bytes[cursor + 2],
+            bytes[cursor + 3],
+        ]);
+        let cmdsize = u32::from_le_bytes([
+            bytes[cursor + 4],
+            bytes[cursor + 5],
+            bytes[cursor + 6],
+            bytes[cursor + 7],
+        ]) as usize;
+        if cmdsize < 8 || cursor + cmdsize > cmds_end {
+            return None;
+        }
+        if cmd == seg_cmd {
+            saw_segment = true;
+            let (fileoff, filesize) = if is_64 && cmdsize >= 56 {
+                let off = u64::from_le_bytes(bytes[cursor + 40..cursor + 48].try_into().ok()?);
+                let sz = u64::from_le_bytes(bytes[cursor + 48..cursor + 56].try_into().ok()?);
+                (usize::try_from(off).ok()?, usize::try_from(sz).ok()?)
+            } else if !is_64 && cmdsize >= 40 {
+                let off = u32::from_le_bytes(bytes[cursor + 32..cursor + 36].try_into().ok()?);
+                let sz = u32::from_le_bytes(bytes[cursor + 36..cursor + 40].try_into().ok()?);
+                (off as usize, sz as usize)
+            } else {
+                return None;
+            };
+            if let Some(end) = fileoff.checked_add(filesize) {
+                max_end = max_end.max(end);
+            }
+        }
+        cursor += cmdsize;
+    }
+    (saw_segment && max_end <= bytes.len()).then_some(max_end)
+}
+
+/// Compute the byte extent of an ELF image from its program and section header
+/// tables, returning `None` if the header is malformed.
+fn elf_extent(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
+        return None;
+    }
+    let class = bytes[4];
+    let endian = bytes[5];
+    let version = bytes[6];
+    if !matches!(class, 1 | 2) || !matches!(endian, 1 | 2) || version != 1 {
+        return None;
+    }
+    let le = endian == 1;
+    let r16 = |o: usize| -> Option<u16> {
+        let s: [u8; 2] = bytes.get(o..o + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(s)
+        } else {
+            u16::from_be_bytes(s)
+        })
+    };
+    let r32 = |o: usize| -> Option<u32> {
+        let s: [u8; 4] = bytes.get(o..o + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(s)
+        } else {
+            u32::from_be_bytes(s)
+        })
+    };
+    let r64 = |o: usize| -> Option<u64> {
+        let s: [u8; 8] = bytes.get(o..o + 8)?.try_into().ok()?;
+        Some(if le {
+            u64::from_le_bytes(s)
+        } else {
+            u64::from_be_bytes(s)
+        })
+    };
+
+    let (phoff, shoff, phentsize, phnum, shentsize, shnum) = if class == 2 {
+        (
+            usize::try_from(r64(32)?).ok()?,
+            usize::try_from(r64(40)?).ok()?,
+            r16(54)? as usize,
+            r16(56)? as usize,
+            r16(58)? as usize,
+            r16(60)? as usize,
+        )
+    } else {
+        (
+            r32(28)? as usize,
+            r32(32)? as usize,
+            r16(42)? as usize,
+            r16(44)? as usize,
+            r16(46)? as usize,
+            r16(48)? as usize,
+        )
+    };
+    let mut max_end = if class == 2 { 64usize } else { 52usize };
+    if shoff > 0 && shnum > 0 && shentsize >= 40 && shnum <= 4096 {
+        let sh_end = shoff.checked_add(shnum.checked_mul(shentsize)?)?;
+        max_end = max_end.max(sh_end);
+    }
+    if phoff > 0 && phnum > 0 && phentsize >= 32 && phnum <= 256 {
+        let ph_end = phoff.checked_add(phnum.checked_mul(phentsize)?)?;
+        if ph_end <= bytes.len() {
+            max_end = max_end.max(ph_end);
+            for i in 0..phnum {
+                let base = phoff + i * phentsize;
+                let (p_offset, p_filesz) = if class == 2 && phentsize >= 56 {
+                    (
+                        usize::try_from(r64(base + 8)?).ok()?,
+                        usize::try_from(r64(base + 32)?).ok()?,
+                    )
+                } else if class == 1 && phentsize >= 32 {
+                    (r32(base + 4)? as usize, r32(base + 16)? as usize)
+                } else {
+                    continue;
+                };
+                if let Some(end) = p_offset.checked_add(p_filesz) {
+                    max_end = max_end.max(end);
+                }
+            }
+        }
+    }
+    (max_end > 64 && max_end <= bytes.len()).then_some(max_end)
+}
+
+/// Recover single-byte-XOR embedded thin Mach-O and ELF binaries anchored on
+/// `stng`'s `XorDecode` loader/segment strings (`__PAGEZERO`, `/usr/lib/dyld`,
+/// `/lib64/ld-linux`, `/lib/ld-linux`, `/lib/ld-musl`). Files without those
+/// anchors pay zero scan cost. Offset 0 is skipped (handled by whole-file XOR).
+pub(crate) fn xor_embedded_native_binaries(
+    data: &[u8],
+    strings: &[stng::ExtractedString],
+) -> Vec<ExtractedPayload> {
+    const MAX_BACKSCAN: usize = 16 * 1024;
+    const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+    let mut out = Vec::new();
+    let mut total = 0usize;
+
+    for s in strings
+        .iter()
+        .filter(|s| s.method == stng::StringMethod::XorDecode)
+    {
+        let (is_macho, first_expected) = if s.value == "__PAGEZERO" || s.value == "__TEXT" {
+            (true, b'_')
+        } else if s.value == "/usr/lib/dyld" {
+            (true, b'/')
+        } else if s.value.starts_with("/lib64/ld-linux")
+            || s.value.starts_with("/lib/ld-linux")
+            || s.value.starts_with("/lib/ld-musl")
+        {
+            (false, b'/')
+        } else {
+            continue;
+        };
+
+        let Ok(anchor) = usize::try_from(s.data_offset) else {
+            continue;
+        };
+        if anchor == 0 || anchor >= data.len() {
+            continue;
+        }
+        if out.iter().any(|p: &ExtractedPayload| {
+            anchor >= p.original_offset && anchor < p.original_offset + p.data.len()
+        }) {
+            continue;
+        }
+        let key = data[anchor] ^ first_expected;
+        if key == 0 {
+            continue;
+        }
+
+        let scan_start = anchor.saturating_sub(MAX_BACKSCAN);
+        let window = &data[scan_start..anchor];
+        let magic_candidates: &[[u8; 4]] = if is_macho {
+            &[
+                [0xcf ^ key, 0xfa ^ key, 0xed ^ key, 0xfe ^ key],
+                [0xce ^ key, 0xfa ^ key, 0xed ^ key, 0xfe ^ key],
+            ]
+        } else {
+            &[[0x7f ^ key, b'E' ^ key, b'L' ^ key, b'F' ^ key]]
+        };
+
+        let mut recovered = None;
+        for rel in (0..window.len().saturating_sub(3)).rev() {
+            let candidate_slice = &window[rel..rel + 4];
+            if !magic_candidates.iter().any(|m| m == candidate_slice) {
+                continue;
+            }
+            let start = scan_start + rel;
+            if start == 0 || out.iter().any(|p: &ExtractedPayload| p.original_offset == start) {
+                continue;
+            }
+            let remaining = (data.len() - start).min(MAX_TOTAL_BYTES - total);
+            if remaining < 64 {
+                continue;
+            }
+            // Decode header first (up to 4 KiB) to validate structure before decoding full image.
+            let hdr_len = remaining.min(4096);
+            let hdr: Vec<u8> = data[start..start + hdr_len].iter().map(|b| b ^ key).collect();
+            let extent = if is_macho {
+                // Need full decoded slice up to max possible extent? Compute from header + load cmds.
+                let needed = if hdr.len() >= 24 {
+                    let sz = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
+                    32usize.saturating_add(sz).min(remaining)
+                } else {
+                    continue;
+                };
+                let cmd_buf: Vec<u8> = if needed <= hdr.len() {
+                    hdr
+                } else {
+                    data[start..start + needed].iter().map(|b| b ^ key).collect()
+                };
+                // Temporarily extend length check against `remaining` by validating header cmds.
+                let mut padded_check = None;
+                if let Some(ext) = thin_macho_extent(&cmd_buf) {
+                    padded_check = Some(ext);
+                } else if cmd_buf.len() >= 32 {
+                    // Segment fileoff+filesize exceeds cmd_buf (normal); parse against `remaining`.
+                    let magic = u32::from_le_bytes([cmd_buf[0], cmd_buf[1], cmd_buf[2], cmd_buf[3]]);
+                    let (is_64, header_size, seg_cmd) = match magic {
+                        0xfeed_facf => (true, 32usize, 0x19u32),
+                        0xfeed_face => (false, 28usize, 0x01u32),
+                        _ => continue,
+                    };
+                    let filetype =
+                        u32::from_le_bytes([cmd_buf[12], cmd_buf[13], cmd_buf[14], cmd_buf[15]]);
+                    let ncmds =
+                        u32::from_le_bytes([cmd_buf[16], cmd_buf[17], cmd_buf[18], cmd_buf[19]]);
+                    let sizeofcmds =
+                        u32::from_le_bytes([cmd_buf[20], cmd_buf[21], cmd_buf[22], cmd_buf[23]])
+                            as usize;
+                    if (1..=12).contains(&filetype)
+                        && ncmds > 0
+                        && ncmds <= 512
+                        && header_size + sizeofcmds <= cmd_buf.len()
+                    {
+                        let mut cur = header_size;
+                        let mut max_end = header_size + sizeofcmds;
+                        let mut saw_seg = false;
+                        let mut ok = true;
+                        for _ in 0..ncmds {
+                            if cur + 8 > header_size + sizeofcmds {
+                                ok = false;
+                                break;
+                            }
+                            let cmd = u32::from_le_bytes([
+                                cmd_buf[cur],
+                                cmd_buf[cur + 1],
+                                cmd_buf[cur + 2],
+                                cmd_buf[cur + 3],
+                            ]);
+                            let cmdsize = u32::from_le_bytes([
+                                cmd_buf[cur + 4],
+                                cmd_buf[cur + 5],
+                                cmd_buf[cur + 6],
+                                cmd_buf[cur + 7],
+                            ]) as usize;
+                            if cmdsize < 8 || cur + cmdsize > header_size + sizeofcmds {
+                                ok = false;
+                                break;
+                            }
+                            if cmd == seg_cmd {
+                                saw_seg = true;
+                                if is_64 && cmdsize >= 56 {
+                                    let off = u64::from_le_bytes(
+                                        cmd_buf[cur + 40..cur + 48].try_into().unwrap_or([0; 8]),
+                                    ) as usize;
+                                    let sz = u64::from_le_bytes(
+                                        cmd_buf[cur + 48..cur + 56].try_into().unwrap_or([0; 8]),
+                                    ) as usize;
+                                    max_end = max_end.max(off.saturating_add(sz));
+                                } else if !is_64 && cmdsize >= 40 {
+                                    let off = u32::from_le_bytes(
+                                        cmd_buf[cur + 32..cur + 36].try_into().unwrap_or([0; 4]),
+                                    ) as usize;
+                                    let sz = u32::from_le_bytes(
+                                        cmd_buf[cur + 36..cur + 40].try_into().unwrap_or([0; 4]),
+                                    ) as usize;
+                                    max_end = max_end.max(off.saturating_add(sz));
+                                }
+                            }
+                            cur += cmdsize;
+                        }
+                        if ok && saw_seg && max_end <= remaining {
+                            padded_check = Some(max_end);
+                        }
+                    }
+                }
+                padded_check
+            } else {
+                // ELF: compute extent from header (64B) + program headers (typically within first 4 KiB).
+                let full_candidate: Vec<u8> =
+                    data[start..start + remaining].iter().map(|b| b ^ key).collect();
+                elf_extent(&full_candidate)
+            };
+
+            let Some(ext) = extent else {
+                continue;
+            };
+            if ext < 64 || ext > remaining || start + ext < anchor {
+                continue;
+            }
+            let image: Vec<u8> = data[start..start + ext].iter().map(|b| b ^ key).collect();
+            let ft = if is_macho {
+                FileType::MachO
+            } else {
+                FileType::Elf
+            };
+            recovered = Some((start, image, ft));
+            break;
+        }
+
+        if let Some((start, image, ft)) = recovered {
+            total += image.len();
+            if total > MAX_TOTAL_BYTES {
+                break;
+            }
+            out.push(ExtractedPayload {
+                preview: if ft == FileType::MachO {
+                    "Thin Mach-O image".to_string()
+                } else {
+                    "ELF image".to_string()
+                },
+                data: image,
+                encoding_chain: vec!["xor".to_string()],
+                detected_type: ft,
+                original_offset: start,
+            });
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Process a decoded string from stng and add to payloads
 fn process_decoded_string(
     decoded_str: &stng::ExtractedString,
@@ -1266,12 +1828,13 @@ fn process_decoded_string(
     // cleave: Check for compression and nested encoding
     let (final_bytes, final_chain) = decompress_and_nest(decoded_bytes, encoding_chain, 0);
     let preview = generate_preview(&final_bytes);
+    let detected_type = detect_structured_payload_type(&final_bytes);
 
     payloads.push(ExtractedPayload {
         data: final_bytes,
         encoding_chain: final_chain,
         preview,
-        detected_type: FileType::Unknown, // Will be determined during recursive analysis
+        detected_type,
         original_offset: decoded_str.data_offset as usize,
     });
 }

@@ -725,6 +725,22 @@ pub(crate) fn encoded_payloads(
         file_data,
         stng_strings,
     ));
+    payloads.extend(extractors::encoded_payload::xor_embedded_native_binaries(
+        file_data,
+        stng_strings,
+    ));
+    let xor_structured =
+        extractors::encoded_payload::xor_embedded_structured_payloads(file_data, stng_strings);
+    if !xor_structured.is_empty() {
+        payloads.retain(|p| {
+            !(p.encoding_chain.as_slice() == ["xor"]
+                && xor_structured.iter().any(|xs| {
+                    p.original_offset >= xs.original_offset
+                        && p.original_offset < xs.original_offset + xs.data.len()
+                }))
+        });
+        payloads.extend(xor_structured);
+    }
 
     if file_type == FileType::Pe {
         payloads.extend(extractors::encoded_payload::nrv8_encoded_pes(file_data));

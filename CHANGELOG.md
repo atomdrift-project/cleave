@@ -6,6 +6,8 @@ All notable changes to cleave. Versions follow [semantic versioning](https://sem
 
 ### Features
 
+- Crontab commands are now carved out as shell, so AST and call rules stop choking on the schedule.
+- HTML frame sources, helper-injected scripts, and literal JavaScript `import()` calls are now tracked as references or imports.
 - Add `rule_update::disable_downloads` so offline embedders never touch the network, credentials, or sign-in during rule loads.
 
 ### Fixes

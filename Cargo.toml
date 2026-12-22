@@ -369,6 +369,11 @@ debug = "line-tables-only"  # Faster builds, still debuggable
 # `false` still permits local Thin LTO in optimized crates.
 lto = "off"
 
+# Dependency settings match cleave, filefacts, stng and scan, so sccache can
+# reuse one repo's compiled dependencies in the others. Change them together.
+[profile.dev.package."*"]
+opt-level = 1
+
 # Optimize heavy dependencies in debug builds for faster test execution
 [profile.dev.package.yara-x]
 opt-level = 3

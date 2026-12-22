@@ -2,6 +2,16 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.4.1 (2026-12-21)
+
+### Features
+
+- Add `rule_update::disable_downloads` so offline embedders never touch the network, credentials, or sign-in during rule loads.
+
+### Fixes
+
+- Rule recovery errors now name the active tool instead of hardcoding `cleave`.
+
 ## 3.4.0 (2026-12-20)
 
 ### Security

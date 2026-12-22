@@ -317,3 +317,33 @@ fn test_utf16_regression_prevention() {
     println!("  - Parsed functions: {}", report.functions.len());
     println!("  - Extracted strings: {}", report.strings.len());
 }
+
+/// Analyzers read UTF-16 as UTF-8, but the report must name the file on disk:
+/// a digest or size of the converted text matches nothing else.
+#[test]
+fn utf16_report_keeps_the_original_file_identity() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, text) in [
+        (
+            "prompt.applescript",
+            "tell application \"Finder\"\n\tactivate\nend tell\n",
+        ),
+        ("cwd.py", "import os\nprint(os.getcwd())\n"),
+    ] {
+        let mut bytes = vec![0xFE, 0xFF];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).expect("write sample");
+
+        let report = cleave::analyze_file(&path, &cleave::AnalysisOptions::default())
+            .expect("analyze UTF-16 file");
+        let expected: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(report.target.sha256, expected, "{name}");
+        assert_eq!(report.target.size_bytes, bytes.len() as u64, "{name}");
+    }
+}

@@ -2,6 +2,20 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.5.0 (2026-12-22)
+
+### Features
+
+- Base64, hex and Base85 blobs hidden in SVG and JSON files are now exposed to rules under `encoded.*` facts.
+
+### Fixes
+
+- UTF-16 source files are now reported under their real SHA-256 and size, not those of the converted text.
+- Multi-line UTF-16 strings in Windows and .NET binaries are no longer dropped as garbage.
+- Trace tokens in mail headers and links are no longer reported as encoded payloads, unless they decode to something actionable.
+- Base64 mail bodies and sender logos are rated baseline; encoding mail is not a crime, and contents are still analyzed.
+- Apple binaries signed under the older 2011 Code Signing CA stay trusted.
+
 ## 3.4.1 (2026-12-21)
 
 ### Features

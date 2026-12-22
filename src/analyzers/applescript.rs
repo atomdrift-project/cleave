@@ -59,7 +59,10 @@ impl Analyzer for AppleScriptAnalyzer {
             path: input.path.display().to_string(),
             file_type: "applescript".to_string(),
             size_bytes: input.data.len() as u64,
-            sha256: crate::analyzers::utils::calculate_sha256(input.data),
+            sha256: input
+                .sha256
+                .clone()
+                .unwrap_or_else(|| crate::analyzers::utils::calculate_sha256(input.data)),
             architectures: None,
         };
 

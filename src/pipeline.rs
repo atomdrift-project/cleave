@@ -342,7 +342,19 @@ pub(crate) fn process_encoded_payloads(
                     "gguf-metadata" | "safetensors-metadata" | "onnx-metadata"
                 )
         );
+        // The logo is still analyzed, so script in its SVG is found there.
+        let is_mail_logo = file_type == FileType::Text
+            && payload.encoding_chain.as_slice() == ["base64"]
+            && matches!(payload.detected_type, FileType::Unknown | FileType::Svg)
+            && payload_filter::is_mail_brand_logo(source, payload.original_offset);
+        let is_mime_body = file_type == FileType::Text
+            && payload.detected_type == FileType::Unknown
+            && payload.encoding_chain.as_slice() == ["base64"]
+            && filefacts::fileid::detect_content(&payload.data).is_none()
+            && payload_filter::is_declared_mime_body(source, payload.original_offset);
         let crit = if is_unknown_unicode_escape
+            || is_mime_body
+            || is_mail_logo
             || is_detached_signature_data
             || is_chat_template
             || is_model_metadata
@@ -363,6 +375,10 @@ pub(crate) fn process_encoded_payloads(
         };
         let desc = if is_detached_signature_data {
             "Encoded detached signature data".to_string()
+        } else if is_mail_logo {
+            "Sender's brand logo in a mail header".to_string()
+        } else if is_mime_body {
+            "Base64 body of a mail message part".to_string()
         } else if is_unknown_unicode_escape {
             "Decoded unicode-escape content".to_string()
         } else if payload.detected_type == FileType::Pe
@@ -1308,6 +1324,10 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             structural_start.elapsed().as_millis() as u64,
         )
     };
+    // Analyzers see the normalized text; the report describes the file.
+    if normalized_data.is_some() {
+        report.target.size_bytes = file_size;
+    }
     // Process encoded payloads and analyze them
     let payloads_start = std::time::Instant::now();
     if !encoded_payloads.is_empty() {

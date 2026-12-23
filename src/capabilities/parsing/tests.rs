@@ -926,6 +926,30 @@ fn empty_resolved_for_is_reported_for_composites() {
     );
 }
 
+/// Atomic traits were always range-checked; composites were not, and two
+/// shipped with a precision score where the confidence belongs.
+#[test]
+#[allow(clippy::expect_used)]
+fn a_composite_confidence_out_of_range_is_reported() {
+    for (conf, reported) in [("0", false), ("1.0", false), ("3.5", true), ("-0.1", true)] {
+        let raw: super::super::models::RawCompositeRule = crate::yaml::from_str(&format!(
+            "{{id: c, desc: composite rule here, conf: {conf}, all: [{{id: a}}]}}"
+        ))
+        .expect("composite yaml");
+        let mut warnings = Vec::new();
+        super::apply_composite_defaults(
+            raw,
+            &defaults_for(&["zip"]),
+            &mut warnings,
+            std::path::Path::new("x.yaml"),
+        );
+        let found = warnings
+            .iter()
+            .any(|w| w.contains("Composite 'c'") && w.contains("outside valid range"));
+        assert_eq!(found, reported, "conf: {conf}: {warnings:?}");
+    }
+}
+
 #[test]
 fn test_archive_family_group_preserves_explicit_exclusions() {
     let mut warnings = Vec::new();

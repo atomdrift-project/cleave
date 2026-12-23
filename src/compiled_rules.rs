@@ -41,8 +41,9 @@ use std::path::{Path, PathBuf};
 /// compiling the same rules would give different output; the golden test in
 /// `tests/fixtures/compiled_rules.sha256` fails until you do.
 // 2: the `tables` section. 3: every trait's id in the tables, so a load of
-// one file type's groups has the whole `TraitIdMap`.
-pub(crate) const COMPILED_VERSION: u32 = 3;
+// one file type's groups has the whole `TraitIdMap`. 4: a rule that states no
+// confidence gets 0.7, not 1.0.
+pub(crate) const COMPILED_VERSION: u32 = 4;
 
 /// The compiled rules inside an installed feed directory.
 pub(crate) const COMPILED_FILE: &str = "rules.compiled";

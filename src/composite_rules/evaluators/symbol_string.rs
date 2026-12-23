@@ -1167,31 +1167,33 @@ pub(crate) fn eval_text<'a, 'b>(
         let mut evidence = Vec::new();
 
         if params.case_insensitive {
-            if let Some(match_list) = ctx.string_exact_index_ci().get(&exact_str.to_lowercase()) {
-                for &idx in match_list.iter().take(MAX_EVIDENCE_PER_TRAIT) {
-                    let s = &ctx.report.strings[idx as usize];
-                    if skip_decoded && !s.encoding_chain.is_empty() {
-                        continue;
-                    }
-                    let original_value = s.value.as_str();
-                    let excluded_by_not = trait_not
-                        .map(|exceptions| exceptions.iter().any(|exc| exc.matches(original_value)))
-                        .unwrap_or(false);
-                    let excluded_by_is = !validate_match(original_value, params.is_check);
+            let lowered = exact_str.to_lowercase();
+            for idx in ctx
+                .strings_lowercasing_to(&lowered)
+                .take(MAX_EVIDENCE_PER_TRAIT)
+            {
+                let s = &ctx.report.strings[idx as usize];
+                if skip_decoded && !s.encoding_chain.is_empty() {
+                    continue;
+                }
+                let original_value = s.value.as_str();
+                let excluded_by_not = trait_not
+                    .map(|exceptions| exceptions.iter().any(|exc| exc.matches(original_value)))
+                    .unwrap_or(false);
+                let excluded_by_is = !validate_match(original_value, params.is_check);
 
-                    if !excluded_by_not && !excluded_by_is {
-                        evidence.push(Evidence {
-                            method: "text".to_string(),
-                            source: "string_extractor".to_string(),
-                            value: truncate_evidence_value(original_value),
-                            location: Some(string_info_location(ctx.report, s)),
-                            ..Default::default()
-                        });
-                    }
+                if !excluded_by_not && !excluded_by_is {
+                    evidence.push(Evidence {
+                        method: "text".to_string(),
+                        source: "string_extractor".to_string(),
+                        value: truncate_evidence_value(original_value),
+                        location: Some(string_info_location(ctx.report, s)),
+                        ..Default::default()
+                    });
                 }
             }
-        } else if let Some(match_list) = ctx.string_exact_index().get(exact_str.as_str()) {
-            for &idx in match_list.iter().take(MAX_EVIDENCE_PER_TRAIT) {
+        } else {
+            for idx in ctx.strings_equal_to(exact_str).take(MAX_EVIDENCE_PER_TRAIT) {
                 let s = &ctx.report.strings[idx as usize];
                 if skip_decoded && !s.encoding_chain.is_empty() {
                     continue;

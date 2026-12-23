@@ -1,6 +1,7 @@
 //! Raw-content regex index: per-file-type regex sets and the gate that runs them.
 
 // Split out of the parent module for size; it shares the parent's namespace.
+use super::raw_atoms::{Atoms, Swept};
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::composite_rules::condition::{Engine, shared_byte_engine};
@@ -104,6 +105,22 @@ impl OffsetRecorder {
         false
     }
 
+    /// Take what `pass` recorded as if it had recorded here, after
+    /// everything this holds.
+    pub(super) fn absorb(&mut self, pass: Self) {
+        for (trait_idx, offsets) in pass.map {
+            for offset in offsets {
+                if self.hit(trait_idx, offset) {
+                    break;
+                }
+            }
+        }
+        for trait_idx in pass.overflowed {
+            self.map.remove(&trait_idx);
+            self.overflowed.insert(trait_idx);
+        }
+    }
+
     pub(super) fn finish(mut self) -> FxHashMap<usize, Vec<u32>> {
         for v in self.map.values_mut() {
             v.sort_unstable();
@@ -154,38 +171,17 @@ pub(super) struct FileTypeRegexSet {
     pub(super) no_literal_regexes: Vec<GateRegex>,
     /// Maps no_literal_regexes index -> original pattern index
     pub(super) no_literal_to_original: Vec<usize>,
-    /// Aho-Corasick automaton for CASE-SENSITIVE literal prefix pre-filtering
-    pub(super) cs_literal_prefilter: Option<AhoCorasick>,
-    /// Maps case-sensitive literal index -> pattern indices
-    pub(super) cs_literal_to_patterns: Vec<Vec<usize>>,
-    /// Aho-Corasick automaton for CASE-INSENSITIVE literal prefix pre-filtering
-    pub(super) ci_literal_prefilter: Option<AhoCorasick>,
-    /// Maps case-insensitive literal index -> pattern indices
-    pub(super) ci_literal_to_patterns: Vec<Vec<usize>>,
     /// Pattern indices that have no extractable literal prefix
     pub(super) patterns_without_literals: Vec<usize>,
-    /// Aho-Corasick automaton for case-sensitive word boundary patterns
-    pub(super) cs_word_automaton: Option<AhoCorasick>,
-    /// Maps case-sensitive word pattern index -> trait indices
-    pub(super) cs_word_to_traits: Vec<Vec<usize>>,
-    /// Aho-Corasick automaton for case-insensitive word boundary patterns
-    pub(super) ci_word_automaton: Option<AhoCorasick>,
-    /// Maps case-insensitive word pattern index -> trait indices
-    pub(super) ci_word_to_traits: Vec<Vec<usize>>,
-    /// Candidate-only substring atoms for `type: text`-on-source traits. Unlike
-    /// `*_literal_*` (raw patterns, verified by `individual_regexes`), an atom hit
-    /// here marks the trait a candidate **without** an in-index regex verify — the
-    /// PikeVM in `eval_raw` is the authority. This gates text traits (so PikeVM
-    /// runs only when the atom is present) without compiling a meta-engine per
-    /// text pattern, which is what made `type: text` the RSS hog. No word-boundary
-    /// check (text regex atoms aren't necessarily token-bounded).
-    pub(super) cs_substr_automaton: Option<AhoCorasick>,
-    /// Maps case-sensitive substring-atom index -> trait indices.
-    pub(super) cs_substr_to_traits: Vec<Vec<usize>>,
-    /// Aho-Corasick for case-insensitive substring atoms.
-    pub(super) ci_substr_automaton: Option<AhoCorasick>,
-    /// Maps case-insensitive substring-atom index -> trait indices.
-    pub(super) ci_substr_to_traits: Vec<Vec<usize>>,
+    /// Every atom of the set as one automaton, read once a file: the literal
+    /// atoms of the patterns above, the words, and the substring atoms of
+    /// `type: text` traits. A literal atom makes its patterns candidates for
+    /// `individual_regexes`. A word between word boundaries decides its
+    /// traits. A substring atom makes its traits candidates with no regex
+    /// here to confirm them: the `PikeVM` in `eval_raw` is the authority, and
+    /// runs only where the atom is, with no meta-engine compiled per text
+    /// pattern (which made `type: text` the RSS hog).
+    pub(super) atoms: Option<Atoms>,
 }
 
 impl std::fmt::Debug for FileTypeRegexSet {
@@ -198,66 +194,33 @@ impl std::fmt::Debug for FileTypeRegexSet {
 }
 
 impl FileTypeRegexSet {
-    /// Find matching traits using hybrid literal pre-filtering strategy:
-    /// 1a. Run case-sensitive Aho-Corasick for case-sensitive literal patterns
-    /// 1b. Run case-insensitive Aho-Corasick for case-insensitive literal patterns
-    /// 1c. Run word boundary Aho-Corasick + byte boundary checks (replaces \b regex)
-    /// 1d. Run substring-atom Aho-Corasick for `type: text` trait candidates
-    /// 2. Run individual regexes for patterns with matching literals
-    /// 3. Run smaller RegexSet for patterns without literals (unavoidable)
-    ///
-    /// Every sub-pass is an independent full scan over `content` whose results
-    /// merge as set unions, so on large inputs (a container's raw bytes, a big
-    /// binary) the passes run as parallel rayon tasks — each pass is
-    /// byte-identical to its serial run; parallelism is across passes, never
-    /// across content chunks, so match semantics cannot change. Small inputs
-    /// keep the serial path: archive members already saturate the pool via the
-    /// member fan-out, and fork/join overhead would dominate a small scan.
-    /// Candidate-only counterpart of [`Self::find_matches`]: every atom pass
-    /// plus the no-literal RegexSet, but literal-bucket candidates map to
-    /// their traits without the full-content `verify_literal_candidates`
-    /// step. Serves the gate's decoded-layer union, where over-approximation
-    /// is sound and verification cost is not worth paying.
+    /// Candidate-only counterpart of [`Self::find_matches_classified`]: the
+    /// atom sweep and the no-literal patterns, but literal-bucket candidates
+    /// map to their traits without the full-content
+    /// `verify_literal_candidates` step. Serves the gate's decoded-layer
+    /// union, where over-approximation is sound and verification cost is not
+    /// worth paying.
     pub(super) fn find_candidates(&self, content: &[u8]) -> FxHashSet<usize> {
-        let mut out: FxHashSet<usize> = FxHashSet::default();
-        let mut literal_candidates: FxHashSet<usize> = FxHashSet::default();
-        literal_candidates.extend(Self::ac_first_occurrence_pass(
-            self.cs_literal_prefilter.as_ref(),
-            &self.cs_literal_to_patterns,
-            content,
-        ));
-        literal_candidates.extend(Self::ac_first_occurrence_pass(
-            self.ci_literal_prefilter.as_ref(),
-            &self.ci_literal_to_patterns,
-            content,
-        ));
-        for pattern_idx in literal_candidates {
-            if let Some(trait_indices) = self.pattern_to_traits.get(pattern_idx) {
-                out.extend(trait_indices.iter().copied());
-            }
-        }
-        out.extend(Self::ac_word_boundary_pass(
-            self.cs_word_automaton.as_ref(),
-            &self.cs_word_to_traits,
-            content,
-        ));
-        out.extend(Self::ac_word_boundary_pass(
-            self.ci_word_automaton.as_ref(),
-            &self.ci_word_to_traits,
-            content,
-        ));
-        out.extend(Self::ac_first_occurrence_pass(
-            self.cs_substr_automaton.as_ref(),
-            &self.cs_substr_to_traits,
-            content,
-        ));
-        out.extend(Self::ac_first_occurrence_pass(
-            self.ci_substr_automaton.as_ref(),
-            &self.ci_substr_to_traits,
-            content,
-        ));
+        let swept = self.sweep(content);
+        let mut out: FxHashSet<usize> = swept
+            .literals
+            .iter()
+            .filter_map(|&pattern_idx| self.pattern_to_traits.get(pattern_idx))
+            .flatten()
+            .copied()
+            .collect();
+        out.extend(swept.words);
+        out.extend(swept.substr);
         out.extend(self.no_literal_pass(content));
         out
+    }
+
+    /// The atoms of the set in `content`.
+    fn sweep(&self, content: &[u8]) -> Swept {
+        self.atoms
+            .as_ref()
+            .map(|atoms| atoms.sweep(content))
+            .unwrap_or_default()
     }
 
     /// Merge word / substr / type:raw verify / no-literal / type:text verify
@@ -287,141 +250,31 @@ impl FileTypeRegexSet {
         (traits, verified)
     }
 
+    /// Find matching traits by literal pre-filtering:
+    /// 1. One Aho-Corasick sweep for every atom of the set (see
+    ///    [`Atoms`]): literal atoms, words with their byte boundary checks
+    ///    (in place of a `\b` regex), and substring atoms.
+    /// 2. The individual regexes of the patterns whose literals occur.
+    /// 3. The patterns without literals, each on its own (unavoidable).
     pub(super) fn find_matches_classified(
         &self,
         content: &[u8],
     ) -> (FxHashSet<usize>, FxHashSet<usize>) {
         const PARALLEL_MIN_BYTES: usize = 4 << 20;
-        let mut literal_candidates: FxHashSet<usize> = FxHashSet::default();
-
-        if content.len() >= PARALLEL_MIN_BYTES && crate::rayon_nest::inner_work_parallel() {
-            let (((cand_cs, cand_ci), (word_cs, word_ci)), ((sub_cs, sub_ci), no_lit)) =
-                rayon::join(
-                    || {
-                        rayon::join(
-                            || {
-                                rayon::join(
-                                    || {
-                                        Self::ac_first_occurrence_pass(
-                                            self.cs_literal_prefilter.as_ref(),
-                                            &self.cs_literal_to_patterns,
-                                            content,
-                                        )
-                                    },
-                                    || {
-                                        Self::ac_first_occurrence_pass(
-                                            self.ci_literal_prefilter.as_ref(),
-                                            &self.ci_literal_to_patterns,
-                                            content,
-                                        )
-                                    },
-                                )
-                            },
-                            || {
-                                rayon::join(
-                                    || {
-                                        Self::ac_word_boundary_pass(
-                                            self.cs_word_automaton.as_ref(),
-                                            &self.cs_word_to_traits,
-                                            content,
-                                        )
-                                    },
-                                    || {
-                                        Self::ac_word_boundary_pass(
-                                            self.ci_word_automaton.as_ref(),
-                                            &self.ci_word_to_traits,
-                                            content,
-                                        )
-                                    },
-                                )
-                            },
-                        )
-                    },
-                    || {
-                        rayon::join(
-                            || {
-                                rayon::join(
-                                    || {
-                                        Self::ac_first_occurrence_pass(
-                                            self.cs_substr_automaton.as_ref(),
-                                            &self.cs_substr_to_traits,
-                                            content,
-                                        )
-                                    },
-                                    || {
-                                        Self::ac_first_occurrence_pass(
-                                            self.ci_substr_automaton.as_ref(),
-                                            &self.ci_substr_to_traits,
-                                            content,
-                                        )
-                                    },
-                                )
-                            },
-                            || self.no_literal_pass(content),
-                        )
-                    },
-                );
-            literal_candidates.extend(cand_cs);
-            literal_candidates.extend(cand_ci);
-            let mut words = word_cs;
-            words.extend(word_ci);
-            let mut substr = sub_cs;
-            substr.extend(sub_ci);
-            return self.assemble_matches(words, substr, &literal_candidates, &no_lit, content);
-        }
-
-        // Step 1a/1b: patterns with matching case-sensitive / case-insensitive
-        // literals (the CI automaton was built with lowercased literals and
-        // ascii_case_insensitive=true).
-        literal_candidates.extend(Self::ac_first_occurrence_pass(
-            self.cs_literal_prefilter.as_ref(),
-            &self.cs_literal_to_patterns,
-            content,
-        ));
-        literal_candidates.extend(Self::ac_first_occurrence_pass(
-            self.ci_literal_prefilter.as_ref(),
-            &self.ci_literal_to_patterns,
-            content,
-        ));
-
-        // Step 1c: word boundary patterns via Aho-Corasick + cheap byte checks
-        let mut words = Self::ac_word_boundary_pass(
-            self.cs_word_automaton.as_ref(),
-            &self.cs_word_to_traits,
-            content,
-        );
-        words.extend(Self::ac_word_boundary_pass(
-            self.ci_word_automaton.as_ref(),
-            &self.ci_word_to_traits,
-            content,
-        ));
-
-        // Step 1d: substring atoms for `type: text` traits. Atom hit is
-        // candidate-only until `assemble_matches` verifies the real regex.
-        let mut substr = Self::ac_first_occurrence_pass(
-            self.cs_substr_automaton.as_ref(),
-            &self.cs_substr_to_traits,
-            content,
-        );
-        substr.extend(Self::ac_first_occurrence_pass(
-            self.ci_substr_automaton.as_ref(),
-            &self.ci_substr_to_traits,
-            content,
-        ));
-
+        // The sweep and the patterns without a literal are independent full
+        // scans of the content: side by side on a large one.
+        let (swept, no_lit) =
+            if content.len() >= PARALLEL_MIN_BYTES && crate::rayon_nest::inner_work_parallel() {
+                rayon::join(|| self.sweep(content), || self.no_literal_pass(content))
+            } else {
+                (self.sweep(content), self.no_literal_pass(content))
+            };
         tracing::trace!(
             "Hybrid prefilter: {} literal candidates, {} no-literal patterns",
-            literal_candidates.len(),
+            swept.literals.len(),
             self.patterns_without_literals.len()
         );
-
-        self.assemble_matches(
-            words,
-            substr,
-            &literal_candidates,
-            &self.no_literal_pass(content),
-            content,
-        )
+        self.assemble_matches(swept.words, swept.substr, &swept.literals, &no_lit, content)
     }
 
     /// Same presence semantics as [`Self::find_matches`], but records every
@@ -433,145 +286,15 @@ impl FileTypeRegexSet {
         content: &[u8],
         rec: &mut OffsetRecorder,
     ) -> (FxHashSet<usize>, FxHashSet<usize>) {
-        let mut words: FxHashSet<usize> = FxHashSet::default();
-        let mut substr: FxHashSet<usize> = FxHashSet::default();
-        let mut literal_candidates: FxHashSet<usize> = FxHashSet::default();
-
-        if let Some(ac) = self.cs_literal_prefilter.as_ref() {
-            literal_candidates.extend(Self::ac_record_offsets(
-                ac,
-                &self.cs_literal_to_patterns,
-                content,
-                rec,
-                Some(&self.pattern_to_traits),
-            ));
-        }
-        if let Some(ac) = self.ci_literal_prefilter.as_ref() {
-            literal_candidates.extend(Self::ac_record_offsets(
-                ac,
-                &self.ci_literal_to_patterns,
-                content,
-                rec,
-                Some(&self.pattern_to_traits),
-            ));
-        }
-        if let Some(ac) = self.cs_word_automaton.as_ref() {
-            words.extend(Self::ac_record_word_offsets(
-                ac,
-                &self.cs_word_to_traits,
-                content,
-                rec,
-            ));
-        }
-        if let Some(ac) = self.ci_word_automaton.as_ref() {
-            words.extend(Self::ac_record_word_offsets(
-                ac,
-                &self.ci_word_to_traits,
-                content,
-                rec,
-            ));
-        }
-        if let Some(ac) = self.cs_substr_automaton.as_ref() {
-            substr.extend(Self::ac_record_offsets(
-                ac,
-                &self.cs_substr_to_traits,
-                content,
-                rec,
-                None,
-            ));
-        }
-        if let Some(ac) = self.ci_substr_automaton.as_ref() {
-            substr.extend(Self::ac_record_offsets(
-                ac,
-                &self.ci_substr_to_traits,
-                content,
-                rec,
-                None,
-            ));
-        }
-
+        let swept = self
+            .atoms
+            .as_ref()
+            .map(|atoms| atoms.sweep_recording(content, rec, &self.pattern_to_traits))
+            .unwrap_or_default();
         let no_lit = self.no_literal_pass(content);
-        self.assemble_matches(words, substr, &literal_candidates, &no_lit, content)
+        self.assemble_matches(swept.words, swept.substr, &swept.literals, &no_lit, content)
     }
 
-    pub(super) fn ac_record_offsets(
-        ac: &AhoCorasick,
-        index_map: &[Vec<usize>],
-        content: &[u8],
-        rec: &mut OffsetRecorder,
-        via_patterns: Option<&[Vec<usize>]>,
-    ) -> FxHashSet<usize> {
-        let mut out = FxHashSet::default();
-        let words_len = index_map.len().div_ceil(64);
-        let mut seen = vec![0u64; words_len];
-        let mut exhausted = vec![0u64; words_len];
-        for mat in ac.find_overlapping_iter(content) {
-            let idx = mat.pattern().as_usize();
-            let word_idx = idx >> 6;
-            let bit = 1u64 << (idx & 63);
-            if exhausted[word_idx] & bit != 0 {
-                continue;
-            }
-            let Some(mapped) = index_map.get(idx) else {
-                exhausted[word_idx] |= bit;
-                continue;
-            };
-            if seen[word_idx] & bit == 0 {
-                seen[word_idx] |= bit;
-                out.extend(mapped.iter().copied());
-            }
-            if record_mapped(rec, mapped, via_patterns, mat.start() as u32) {
-                exhausted[word_idx] |= bit;
-            }
-        }
-        out
-    }
-
-    pub(super) fn ac_record_word_offsets(
-        ac: &AhoCorasick,
-        word_to_traits: &[Vec<usize>],
-        content: &[u8],
-        rec: &mut OffsetRecorder,
-    ) -> FxHashSet<usize> {
-        let mut out = FxHashSet::default();
-        let content_len = content.len();
-        let words_len = word_to_traits.len().div_ceil(64);
-        let mut seen = vec![0u64; words_len];
-        let mut exhausted = vec![0u64; words_len];
-        for mat in ac.find_overlapping_iter(content) {
-            let idx = mat.pattern().as_usize();
-            let word_idx = idx >> 6;
-            let bit = 1u64 << (idx & 63);
-            if exhausted[word_idx] & bit != 0 {
-                continue;
-            }
-            let start = mat.start();
-            let end = mat.end();
-            let before_ok = start == 0
-                || !content[start - 1].is_ascii_alphanumeric() && content[start - 1] != b'_';
-            let after_ok =
-                end == content_len || !content[end].is_ascii_alphanumeric() && content[end] != b'_';
-            if before_ok
-                && after_ok
-                && let Some(trait_indices) = word_to_traits.get(idx)
-            {
-                if seen[word_idx] & bit == 0 {
-                    seen[word_idx] |= bit;
-                    out.extend(trait_indices.iter().copied());
-                }
-                if rec.hit_traits(trait_indices, start as u32) {
-                    exhausted[word_idx] |= bit;
-                }
-            }
-        }
-        out
-    }
-
-    /// One Aho-Corasick pass collecting the mapped indices of every distinct
-    /// automaton pattern that occurs in `content`, with early exit once all
-    /// patterns have been seen. Serves steps 1a/1b (literal → candidate
-    /// pattern indices) and 1d (substring atom → trait indices) — both only
-    /// care about first occurrence.
     /// Minimum content size for chunk-parallel AC sweeps. Below this a single
     /// serial pass wins; above it the slowest pass otherwise runs alone at one
     /// core for the whole blob (container-scope sweeps over tens of MB were a
@@ -593,6 +316,10 @@ impl FileTypeRegexSet {
             .collect()
     }
 
+    /// One Aho-Corasick pass collecting the mapped indices of every distinct
+    /// automaton pattern that occurs in `content`, with early exit once all
+    /// patterns have been seen. Serves the hex index, which has an automaton
+    /// of its own.
     pub(super) fn ac_first_occurrence_pass(
         ac: Option<&AhoCorasick>,
         index_map: &[Vec<usize>],
@@ -641,77 +368,6 @@ impl FileTypeRegexSet {
                     out.extend(mapped.iter().copied());
                 }
                 if seen_count == total {
-                    break;
-                }
-            }
-        }
-        out
-    }
-
-    /// Step 1c: word patterns via Aho-Corasick, keeping only occurrences with
-    /// non-word bytes (or content edges) on both sides.
-    pub(super) fn ac_word_boundary_pass(
-        ac: Option<&AhoCorasick>,
-        word_to_traits: &[Vec<usize>],
-        content: &[u8],
-    ) -> FxHashSet<usize> {
-        let Some(ac) = ac else {
-            return FxHashSet::default();
-        };
-        if content.len() >= 2 * Self::AC_CHUNK_BYTES && crate::rayon_nest::inner_work_parallel() {
-            use rayon::prelude::*;
-            return Self::ac_chunk_ranges(content.len(), ac.max_pattern_len().saturating_sub(1))
-                .par_iter()
-                .map(|&(lo, hi)| Self::ac_word_boundary_serial(ac, word_to_traits, content, lo, hi))
-                .reduce(FxHashSet::default, |mut a, b| {
-                    a.extend(b);
-                    a
-                });
-        }
-        Self::ac_word_boundary_serial(ac, word_to_traits, content, 0, content.len())
-    }
-
-    /// Serial word-boundary sweep over `content[lo..hi]`. Boundary bytes are
-    /// read from the FULL content at the match's global offsets, so chunk
-    /// edges cannot fabricate or lose a boundary.
-    pub(super) fn ac_word_boundary_serial(
-        ac: &AhoCorasick,
-        word_to_traits: &[Vec<usize>],
-        content: &[u8],
-        lo: usize,
-        hi: usize,
-    ) -> FxHashSet<usize> {
-        let mut out = FxHashSet::default();
-        let content_len = content.len();
-        let total = word_to_traits.len();
-        // Overlapping iteration for the same reason as
-        // `ac_first_occurrence_pass`: a word contained in a longer word's
-        // match span must still get its own boundary check. `satisfied` skips
-        // re-checking words that already passed, and exits once every word
-        // has.
-        let mut satisfied = vec![0u64; total.div_ceil(64)];
-        let mut satisfied_count = 0usize;
-        for mat in ac.find_overlapping_iter(&content[lo..hi]) {
-            let idx = mat.pattern().as_usize();
-            let word_idx = idx >> 6;
-            let bit = 1u64 << (idx & 63);
-            if satisfied[word_idx] & bit != 0 {
-                continue;
-            }
-            let start = lo + mat.start();
-            let end = lo + mat.end();
-            let before_ok = start == 0
-                || !content[start - 1].is_ascii_alphanumeric() && content[start - 1] != b'_';
-            let after_ok =
-                end == content_len || !content[end].is_ascii_alphanumeric() && content[end] != b'_';
-            if before_ok
-                && after_ok
-                && let Some(trait_indices) = word_to_traits.get(idx)
-            {
-                out.extend(trait_indices.iter().copied());
-                satisfied[word_idx] |= bit;
-                satisfied_count += 1;
-                if satisfied_count == total {
                     break;
                 }
             }
@@ -1224,29 +880,19 @@ impl RawContentRegexIndex {
                 }
             }
         }
-        let (cs_literal_prefixes, cs_literal_to_patterns) = group_by_key(cs_literals);
-        let (ci_literal_prefixes, ci_literal_to_patterns) = group_by_key(ci_literals);
-        let (cs_words, cs_word_to_traits) = group_by_case(words, false);
-        let (ci_words, ci_word_to_traits) = group_by_case(words, true);
-        let (cs_substr, cs_substr_to_traits) = group_by_case(substr, false);
-        let (ci_substr, ci_substr_to_traits) = group_by_case(substr, true);
-
-        // The six automata and the no-literal regexes are independent, and on
-        // a single-file run the analysis waits for this set: build them all
-        // at once.
-        let (automata, no_literal) = rayon::join(
+        // The automaton and the no-literal regexes are independent, and on a
+        // single-file run the analysis waits for this set: build them side
+        // by side.
+        let (atoms, no_literal) = rayon::join(
             || {
-                [
-                    (&cs_literal_prefixes, false),
-                    (&ci_literal_prefixes, true),
-                    (&cs_words, false),
-                    (&ci_words, true),
-                    (&cs_substr, false),
-                    (&ci_substr, true),
-                ]
-                .into_par_iter()
-                .map(|(keys, ci)| build_index_automaton(keys, ci))
-                .collect::<Vec<_>>()
+                Atoms::build([
+                    group_by_key(cs_literals),
+                    group_by_key(ci_literals),
+                    group_by_case(words, false),
+                    group_by_case(words, true),
+                    group_by_case(substr, false),
+                    group_by_case(substr, true),
+                ])
             },
             || {
                 // Compiled individually (see `no_literal_pass`): a
@@ -1268,14 +914,6 @@ impl RawContentRegexIndex {
                     .collect::<Vec<_>>()
             },
         );
-        let [
-            cs_literal_prefilter,
-            ci_literal_prefilter,
-            cs_word_automaton,
-            ci_word_automaton,
-            cs_substr_automaton,
-            ci_substr_automaton,
-        ]: [Option<AhoCorasick>; 6] = automata.try_into().ok()?;
         let (no_literal_regexes, no_literal_to_original): (Vec<GateRegex>, Vec<usize>) =
             no_literal.into_iter().unzip();
 
@@ -1292,19 +930,8 @@ impl RawContentRegexIndex {
                 individual_regexes: Vec::new(),
                 no_literal_regexes: Vec::new(),
                 no_literal_to_original: Vec::new(),
-                cs_literal_prefilter: None,
-                cs_literal_to_patterns: Vec::new(),
-                ci_literal_prefilter: None,
-                ci_literal_to_patterns: Vec::new(),
                 patterns_without_literals: Vec::new(),
-                cs_word_automaton,
-                cs_word_to_traits,
-                ci_word_automaton,
-                ci_word_to_traits,
-                cs_substr_automaton,
-                cs_substr_to_traits,
-                ci_substr_automaton,
-                ci_substr_to_traits,
+                atoms,
             });
         }
 
@@ -1319,19 +946,8 @@ impl RawContentRegexIndex {
             individual_regexes,
             no_literal_regexes,
             no_literal_to_original,
-            cs_literal_prefilter,
-            cs_literal_to_patterns,
-            ci_literal_prefilter,
-            ci_literal_to_patterns,
             patterns_without_literals,
-            cs_word_automaton,
-            cs_word_to_traits,
-            ci_word_automaton,
-            ci_word_to_traits,
-            cs_substr_automaton,
-            cs_substr_to_traits,
-            ci_substr_automaton,
-            ci_substr_to_traits,
+            atoms,
         })
     }
 

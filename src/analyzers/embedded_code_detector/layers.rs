@@ -72,6 +72,7 @@ pub(super) fn file_type_for_script_language(language: &str) -> Option<FileType> 
         "powershell" => Some(FileType::PowerShell),
         "lua" => Some(FileType::Lua),
         "vbscript" => Some(FileType::Vbs),
+        "html" => Some(FileType::Html),
         _ => None,
     }
 }
@@ -126,6 +127,8 @@ pub(super) fn host_may_contain_script_obfuscation(content: &str) -> bool {
     (content.contains("__builtins__") && content.contains("copyright.__str__"))
         || ((content.contains("5578712") || content.contains("5145329"))
             && content.contains("charAt"))
+        // A page written through a rotating substitution alphabet.
+        || (content.contains(".substring(1)") && content.contains("document"))
         || NEEDLES.iter().any(|needle| content.contains(*needle))
         || content
             .as_bytes()
@@ -290,6 +293,31 @@ pub(crate) fn analyze_decoded_script_layer(
     current_depth: usize,
     emit_encoded_powershell: bool,
 ) -> Option<FileAnalysis> {
+    analyze_decoded_page_layer(
+        parent_path,
+        decoded,
+        offset,
+        file_type,
+        lineage,
+        engine,
+        current_depth,
+        emit_encoded_powershell,
+    )
+    .map(|(layer, _)| layer)
+}
+
+/// [`analyze_decoded_script_layer`], with the layers of the scripts a decoded
+/// page declares. Only HTML has any.
+fn analyze_decoded_page_layer(
+    parent_path: &str,
+    decoded: &str,
+    offset: u64,
+    file_type: FileType,
+    lineage: &crate::analyzers::Lineage,
+    engine: &crate::Engine,
+    current_depth: usize,
+    emit_encoded_powershell: bool,
+) -> Option<(FileAnalysis, Vec<FileAnalysis>)> {
     if current_depth >= MAX_DECODE_DEPTH || decoded.len() < MIN_ENCODED_SIZE {
         return None;
     }
@@ -304,7 +332,7 @@ pub(crate) fn analyze_decoded_script_layer(
             .without_embedded_detection()
             .with_parent(lineage.parent, lineage.encoding.clone())
             .analyze_source_as_configured(Path::new(&virtual_path), decoded)
-    } else if file_type == FileType::Vbs {
+    } else if matches!(file_type, FileType::Vbs | FileType::Html) {
         super::super::generic::GenericAnalyzer::new(file_type)
             .with_engine(engine.clone())
             .without_embedded_detection()
@@ -328,13 +356,12 @@ pub(crate) fn analyze_decoded_script_layer(
     }
     capture_layer_context(&mut report, decoded.as_bytes(), file_type, engine);
 
-    let (leaf, _) = report.into_leaf(
+    Some(report.into_leaf(
         engine,
         virtual_path,
         (current_depth + 1) as u32,
         decoded.as_bytes(),
-    );
-    Some(leaf)
+    ))
 }
 
 /// Turn `stng::script::deobfuscate_script` payloads into embed layers.
@@ -397,7 +424,7 @@ pub(crate) fn analyze_script_deobfuscation_layers(
         let encoding_chain = encoding_chain_for_deobfuscation(&result);
         let emit_encoded_powershell = file_type == FileType::PowerShell
             && encoding_chain.iter().any(|step| step == "base64-utf16le");
-        if let Some(layer) = analyze_decoded_script_layer(
+        if let Some((layer, scripts)) = analyze_decoded_page_layer(
             parent_path,
             &result.decoded,
             result.offset as u64,
@@ -408,6 +435,7 @@ pub(crate) fn analyze_script_deobfuscation_layers(
             emit_encoded_powershell,
         ) {
             layers.push(layer);
+            layers.extend(scripts);
         }
     }
 

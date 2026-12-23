@@ -837,10 +837,7 @@ fn test_eval_string_exact_duplicate_offsets() {
     let result = eval_text(&params, None, &ctx, None);
     assert!(result.matched);
     assert_eq!(result.match_count, 2);
-    let idx = ctx
-        .string_exact_index()
-        .get("/bin/sh")
-        .expect("duplicate values share one exact-index key");
+    let idx: Vec<u32> = ctx.strings_equal_to("/bin/sh").collect();
     assert_eq!(idx.as_slice(), &[0, 1]);
 }
 

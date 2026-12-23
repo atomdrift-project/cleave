@@ -95,13 +95,7 @@ impl TraitDefinition {
     /// Returns an error message if invalid, None otherwise.
     #[must_use]
     pub(crate) fn check_confidence(&self) -> Option<String> {
-        if self.conf < 0.0 || self.conf > 1.0 {
-            return Some(format!(
-                "conf: {} is outside valid range [0.0, 1.0]",
-                self.conf
-            ));
-        }
-        None
+        super::confidence_error(self.conf)
     }
 
     /// Check if size constraints are valid.

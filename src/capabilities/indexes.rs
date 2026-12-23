@@ -27,6 +27,7 @@ mod literal_index;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use literal_index::*;
 
+mod raw_atoms;
 mod raw_index;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use raw_index::*;

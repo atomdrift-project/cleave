@@ -735,3 +735,52 @@ fn test_kv_json_output() {
     });
     assert!(has_name, "expected package.name=demo entry, got {:?}", arr);
 }
+
+/// The `test-rules` verdict comes from a scan of the target, which must run
+/// the YARA rules: without them every `type: yara` rule read NOT MATCHED on a
+/// file its own trace showed it matching.
+#[test]
+fn test_rules_reports_a_matching_yara_rule_as_matched() {
+    let dir = TempDir::new().unwrap();
+    let rules = dir.path().join("traits/micro-behaviors/test");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(
+        rules.join("traits.yaml"),
+        r#"
+defaults:
+  platforms: [unix]
+  for: [shell]
+traits:
+  - id: yara-marker
+    desc: Marker found by YARA
+    crit: notable
+    conf: 0.9
+    if:
+      type: yara
+      source: |
+        rule yara_marker { strings: $m = "marker-7f3a" condition: $m }
+"#,
+    )
+    .unwrap();
+    for (name, body, verdict) in [
+        ("hit.sh", "#!/bin/sh\necho marker-7f3a\n", "MATCHED "),
+        ("miss.sh", "#!/bin/sh\necho other\n", "NOT MATCHED "),
+    ] {
+        let file = dir.path().join(name);
+        fs::write(&file, body).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cleave"))
+            .arg("--traits-dir")
+            .arg(dir.path().join("traits"))
+            .args(["test-rules", "--rules", "micro-behaviors/test::yara-marker"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.lines().any(
+                |line| line.starts_with(&format!("{verdict}micro-behaviors/test::yara-marker"))
+            ),
+            "{name}: expected {verdict}\n{stdout}"
+        );
+    }
+}

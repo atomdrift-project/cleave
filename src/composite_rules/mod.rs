@@ -33,8 +33,8 @@ pub(crate) use condition::{
 pub(crate) use context::{EvaluationContext, FindingScope};
 pub(crate) use section_map::SectionMap;
 pub(crate) use traits::{
-    ANONYMOUS_LEAF_PREFIX, CompositeTrait, DowngradeConditions, Scope, TraitDefinition,
-    inert_condition,
+    ANONYMOUS_LEAF_PREFIX, CompositeTrait, DEFAULT_CONFIDENCE, DowngradeConditions, Scope,
+    TraitDefinition, confidence_error, inert_condition,
 };
 
 pub(crate) use types::Arch;

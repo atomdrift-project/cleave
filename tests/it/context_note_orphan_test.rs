@@ -105,14 +105,17 @@ fn raw_ip_url_in_an_archive_member_keeps_its_annotation() -> anyhow::Result<()> 
         "no trait matched the raw-IP URL at byte {ip_at}; fixture no longer exercises the bug"
     );
 
-    let annotated = cleave::context::notes(&member.findings, &member.context)
+    // The note that wins may start before the URL: one on the whole assignment
+    // annotates it too.
+    let notes = cleave::context::notes(&member.findings, &member.context);
+    let annotated = notes
         .iter()
         .flatten()
-        .any(|n| n.off >= ip_at && n.off < ip_end);
+        .any(|n| n.off < ip_end && ip_at < n.off + u64::from(n.len));
     assert!(
         annotated,
         "the raw-IP URL matched {matched:?} but rendered no annotation: \
-         a note that won the span was deleted after capture"
+         a note that won the span was deleted after capture; rendered {notes:?}"
     );
     Ok(())
 }

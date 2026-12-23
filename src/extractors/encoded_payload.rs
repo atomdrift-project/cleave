@@ -1660,7 +1660,11 @@ pub(crate) fn xor_embedded_native_binaries(
                 continue;
             }
             let start = scan_start + rel;
-            if start == 0 || out.iter().any(|p: &ExtractedPayload| p.original_offset == start) {
+            if start == 0
+                || out
+                    .iter()
+                    .any(|p: &ExtractedPayload| p.original_offset == start)
+            {
                 continue;
             }
             let remaining = (data.len() - start).min(MAX_TOTAL_BYTES - total);
@@ -1669,7 +1673,10 @@ pub(crate) fn xor_embedded_native_binaries(
             }
             // Decode header first (up to 4 KiB) to validate structure before decoding full image.
             let hdr_len = remaining.min(4096);
-            let hdr: Vec<u8> = data[start..start + hdr_len].iter().map(|b| b ^ key).collect();
+            let hdr: Vec<u8> = data[start..start + hdr_len]
+                .iter()
+                .map(|b| b ^ key)
+                .collect();
             let extent = if is_macho {
                 // Need full decoded slice up to max possible extent? Compute from header + load cmds.
                 let needed = if hdr.len() >= 24 {
@@ -1681,7 +1688,10 @@ pub(crate) fn xor_embedded_native_binaries(
                 let cmd_buf: Vec<u8> = if needed <= hdr.len() {
                     hdr
                 } else {
-                    data[start..start + needed].iter().map(|b| b ^ key).collect()
+                    data[start..start + needed]
+                        .iter()
+                        .map(|b| b ^ key)
+                        .collect()
                 };
                 // Temporarily extend length check against `remaining` by validating header cmds.
                 let mut padded_check = None;
@@ -1689,7 +1699,8 @@ pub(crate) fn xor_embedded_native_binaries(
                     padded_check = Some(ext);
                 } else if cmd_buf.len() >= 32 {
                     // Segment fileoff+filesize exceeds cmd_buf (normal); parse against `remaining`.
-                    let magic = u32::from_le_bytes([cmd_buf[0], cmd_buf[1], cmd_buf[2], cmd_buf[3]]);
+                    let magic =
+                        u32::from_le_bytes([cmd_buf[0], cmd_buf[1], cmd_buf[2], cmd_buf[3]]);
                     let (is_64, header_size, seg_cmd) = match magic {
                         0xfeed_facf => (true, 32usize, 0x19u32),
                         0xfeed_face => (false, 28usize, 0x01u32),
@@ -1762,8 +1773,10 @@ pub(crate) fn xor_embedded_native_binaries(
                 padded_check
             } else {
                 // ELF: compute extent from header (64B) + program headers (typically within first 4 KiB).
-                let full_candidate: Vec<u8> =
-                    data[start..start + remaining].iter().map(|b| b ^ key).collect();
+                let full_candidate: Vec<u8> = data[start..start + remaining]
+                    .iter()
+                    .map(|b| b ^ key)
+                    .collect();
                 elf_extent(&full_candidate)
             };
 

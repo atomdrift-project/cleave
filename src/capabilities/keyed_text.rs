@@ -34,9 +34,15 @@ pub(crate) enum KeySchedule {
     /// A key of eight bytes, repeated.
     #[serde(rename = "repeating-8")]
     Repeating8,
+    /// A key of sixteen bytes, repeated.
+    #[serde(rename = "repeating-16")]
+    Repeating16,
 }
 
 impl KeySchedule {
+    /// Longest key any schedule repeats.
+    const MAX_PERIOD: usize = Self::Repeating16.period();
+
     /// Bytes after which the key repeats.
     pub(crate) const fn period(self) -> usize {
         match self {
@@ -44,6 +50,7 @@ impl KeySchedule {
             Self::Repeating2 => 2,
             Self::Repeating4 => 4,
             Self::Repeating8 => 8,
+            Self::Repeating16 => 16,
         }
     }
 
@@ -270,7 +277,7 @@ impl Period {
     fn read(&self, data: &[u8], at: usize, text: usize) -> Option<Keyed> {
         let plain = self.texts.get(text)?;
         let cipher = data.get(at..at.checked_add(plain.len())?)?;
-        let mut key = [0_u8; 8];
+        let mut key = [0_u8; KeySchedule::MAX_PERIOD];
         let key = key.get_mut(..self.period)?;
         for ((key, cipher), plain) in key.iter_mut().zip(cipher).zip(plain.iter()) {
             *key = cipher ^ plain;
@@ -355,6 +362,10 @@ mod tests {
             (KeySchedule::Repeating1, &[0x5a_u8][..]),
             (KeySchedule::Repeating2, &[0x5a, 0xc3]),
             (KeySchedule::Repeating4, &[0x5a, 0xc3, 0x11, 0x80]),
+            (
+                KeySchedule::Repeating16,
+                b"\x5a\xc3\x11\x80\x07\xe2\x39\x44\xb1\x6d\xf8\x1c\x95\x2e\x73\xaa",
+            ),
         ] {
             let mut data = vec![0xff_u8; 33];
             data.extend(under(key, COMMAND));

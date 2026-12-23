@@ -240,7 +240,11 @@ fn embedded_xor_plist_is_recovered_from_split_anchor() {
             0x80,
             StringMethod::XorDecode,
         ),
-        ExtractedString::new("<plist version=\"1.0\">", 0x80 + 142, StringMethod::XorDecode),
+        ExtractedString::new(
+            "<plist version=\"1.0\">",
+            0x80 + 142,
+            StringMethod::XorDecode,
+        ),
     ];
     let out = xor_embedded_structured_payloads(&carrier, &anchors);
     assert_eq!(out.len(), 1);

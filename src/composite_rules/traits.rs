@@ -135,8 +135,20 @@ macro_rules! timed_eval {
     }};
 }
 
-fn default_confidence() -> f32 {
-    1.0
+/// The confidence of a rule that states none: enough for its findings to be
+/// reported and weighed, short of what consumers ask of a finding that decides
+/// a verdict. A rule claims more by saying so, and 1.0 only where a false
+/// positive is impossible.
+pub(crate) const DEFAULT_CONFIDENCE: f32 = 0.7;
+
+const fn default_confidence() -> f32 {
+    DEFAULT_CONFIDENCE
+}
+
+/// Why `conf` is not a confidence, or `None` when it is one.
+pub(crate) fn confidence_error(conf: f32) -> Option<String> {
+    (!(0.0..=1.0).contains(&conf))
+        .then(|| format!("conf: {conf} is outside valid range [0.0, 1.0]"))
 }
 
 /// The `if:` of an override ([`TraitDefinition::is_override`]): a reference to
@@ -830,7 +842,8 @@ pub(crate) struct TraitDefinition {
     /// Memo for [`Self::requires_non_ascii`]. `serde(skip)`: derived state only.
     #[serde(skip)]
     pub(crate) requires_non_ascii: std::sync::OnceLock<bool>,
-    /// Confidence score (0.5 = heuristic, 1.0 = definitive)
+    /// Confidence score (0.5 = heuristic, 1.0 = definitive); [`DEFAULT_CONFIDENCE`]
+    /// when the rule states none
     #[serde(default = "default_confidence")]
     pub conf: f32,
 
@@ -937,7 +950,7 @@ impl Default for TraitDefinition {
             requires_non_ascii: std::sync::OnceLock::new(),
             id: String::new(),
             desc: String::new(),
-            conf: default_confidence(),
+            conf: DEFAULT_CONFIDENCE,
             crit: Criticality::default(),
             mbc: None,
             attack: None,
@@ -1098,7 +1111,7 @@ impl Default for CompositeTrait {
             desc: String::new(),
             id_shared: std::sync::OnceLock::new(),
             desc_shared: std::sync::OnceLock::new(),
-            conf: default_confidence(),
+            conf: DEFAULT_CONFIDENCE,
             crit: Criticality::default(),
             mbc: None,
             attack: None,

@@ -11,7 +11,8 @@ use crate::composite_rules::{
     TextQuery, TreeSitterQuery,
 };
 use crate::composite_rules::{
-    CompositeTrait, Condition, FileType as RuleFileType, Platform, TraitDefinition,
+    CompositeTrait, Condition, DEFAULT_CONFIDENCE, FileType as RuleFileType, Platform,
+    TraitDefinition, confidence_error,
 };
 use crate::types::Criticality;
 use std::collections::HashSet;
@@ -423,7 +424,7 @@ pub(crate) fn apply_trait_defaults(
         requires_non_ascii: std::sync::OnceLock::new(),
         id: raw.id,
         desc: raw.desc,
-        conf: raw.conf.or(defaults.conf).unwrap_or(1.0),
+        conf: raw.conf.or(defaults.conf).unwrap_or(DEFAULT_CONFIDENCE),
         crit: criticality,
         mbc: apply_string_default(raw.mbc, &defaults.mbc),
         attack: apply_string_default(raw.attack, &defaults.attack),
@@ -1436,6 +1437,10 @@ pub(crate) fn apply_composite_defaults(
         check_conditions(&downgrade.any, "downgrade.any");
         check_conditions(&downgrade.all, "downgrade.all");
     }
+    let conf = raw.conf.or(defaults.conf).unwrap_or(DEFAULT_CONFIDENCE);
+    if let Some(error) = confidence_error(conf) {
+        warnings.push(format!("Composite '{}': {error}", raw.id));
+    }
     for w in &mut warnings[warn_start..] {
         *w = format!("{} (in {})", w, path.display());
     }
@@ -1453,7 +1458,7 @@ pub(crate) fn apply_composite_defaults(
         desc: raw.desc,
         id_shared: std::sync::OnceLock::new(),
         desc_shared: std::sync::OnceLock::new(),
-        conf: raw.conf.or(defaults.conf).unwrap_or(1.0),
+        conf,
         crit: criticality,
         mbc: apply_string_default(raw.mbc, &defaults.mbc),
         attack: apply_string_default(raw.attack, &defaults.attack),

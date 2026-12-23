@@ -11,7 +11,7 @@
 //! Comprehensive test coverage for the core capability mapping functionality.
 
 use super::mapper::CapabilityMapper;
-use crate::composite_rules::{Platform, SectionMap};
+use crate::composite_rules::{DEFAULT_CONFIDENCE, Platform, SectionMap};
 use crate::types::{AnalysisReport, Criticality};
 use tempfile::TempDir;
 
@@ -719,6 +719,43 @@ traits:
     let trait_def = mapper.find_trait("test/defaults::check").unwrap();
     // Defaults should be applied
     assert_eq!(trait_def.crit, Criticality::Suspicious);
+}
+
+/// Certainty is a claim a rule makes for itself: one that states no confidence
+/// gets a typical value, whichever kind of rule it is.
+#[test]
+fn an_unstated_confidence_is_not_certainty() {
+    let yaml = r#"
+defaults:
+  for: [shell]
+traits:
+  - id: "test/conf::unstated"
+    desc: "States no confidence"
+    if: { type: text, substr: "alpha" }
+  - id: "test/conf::certain"
+    desc: "States certainty"
+    conf: 1.0
+    if: { type: text, substr: "beta" }
+composite_rules:
+  - id: "test/conf::both-unstated"
+    desc: "Combines without a confidence"
+    all: [{ id: "test/conf::unstated" }, { id: "test/conf::certain" }]
+  - id: "test/conf::both-certain"
+    desc: "Combines with certainty"
+    conf: 1.0
+    all: [{ id: "test/conf::unstated" }, { id: "test/conf::certain" }]
+"#;
+    let (_dir, path) = create_test_yaml(yaml);
+    let mapper = CapabilityMapper::from_yaml(&path).unwrap();
+    let atomic = |id| mapper.find_trait(id).unwrap().conf;
+    assert_eq!(atomic("test/conf::unstated"), DEFAULT_CONFIDENCE);
+    assert_eq!(atomic("test/conf::certain"), 1.0);
+    let composite = |id: &str| {
+        let rule = mapper.composite_rules().iter().find(|rule| rule.id == id);
+        rule.unwrap().conf
+    };
+    assert_eq!(composite("test/conf::both-unstated"), DEFAULT_CONFIDENCE);
+    assert_eq!(composite("test/conf::both-certain"), 1.0);
 }
 
 #[test]

@@ -16,6 +16,7 @@ use crate::{cli, composite_rules, process_yara_result, test_rules};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Test and debug composite rules against a sample file.
 ///
@@ -180,11 +181,18 @@ pub fn run(
     // (a string table, a base64 blob, an overlay) and each archive member as
     // its own file, and runs container passes the trace re-creates from the
     // same code, but only the scan decides. Deriving the verdict from the
-    // scan is what keeps test-rules from ever disagreeing with it.
+    // scan is what keeps test-rules from ever disagreeing with it. That scan
+    // needs the YARA rules too: without them no `type: yara` rule ever fires,
+    // and each one reads NOT MATCHED on a file it matches.
     let options = crate::AnalysisOptions {
         platforms,
         ..Default::default()
     };
+    let engine = crate::Engine::new(
+        capability_mapper.clone(),
+        yara_loaded.then(|| Arc::new(yara_engine)),
+        engine.settings().clone(),
+    );
     match crate::pipeline::analyze_file_with_engine(path, &options, &engine, None, None) {
         Ok(full) => {
             for result in &mut results {

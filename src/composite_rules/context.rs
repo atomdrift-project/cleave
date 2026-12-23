@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use crate::hash_str;
+use exact_index::ExactIndex;
 
 /// Only matching nodes need report-form evidence. Store the fields the AST
 /// matcher reads and defer formatting locations and allocating offset lists.
@@ -278,8 +279,8 @@ impl<'a> FindingScope<'a> {
 pub(crate) struct FileEvalCaches {
     kv_offsets: Arc<OnceLock<FxHashMap<String, u64>>>,
     lossy_utf8: Arc<OnceLock<Scanned<String>>>,
-    string_exact_index: Arc<OnceLock<FxHashMap<String, Vec<u32>>>>,
-    string_exact_index_ci: Arc<OnceLock<FxHashMap<String, Vec<u32>>>>,
+    string_exact_index: Arc<OnceLock<ExactIndex>>,
+    string_exact_index_ci: Arc<OnceLock<ExactIndex>>,
     encoded_string_indices: Arc<OnceLock<Vec<u32>>>,
     literal_string_indices: Arc<OnceLock<Vec<u32>>>,
     flow_call_index: Arc<OnceLock<FxHashMap<(u64, usize), Vec<usize>>>>,
@@ -394,14 +395,12 @@ pub(crate) struct EvaluationContext<'a> {
     pub(crate) measured_ast_queries: Option<&'a rustc_hash::FxHashSet<String>>,
     /// Node kinds and short node texts collected during the source walk.
     pub(crate) ast_node_text: Option<&'a super::evaluators::NodeTextIndex<'a>>,
-    /// Index for O(1) exact string lookups. Values are indices into
-    /// `report.strings` (not cloned strings) — the source is always
-    /// `string_extractor` and the value/offset are looked up from the entry, so
-    /// we don't duplicate every extracted string into the index.
-    pub string_exact_index: Arc<OnceLock<FxHashMap<String, Vec<u32>>>>,
-    /// Index for O(1) case-insensitive exact lookups (key = lowercased value,
-    /// values = `report.strings` indices).
-    pub string_exact_index_ci: Arc<OnceLock<FxHashMap<String, Vec<u32>>>>,
+    /// Which of `report.strings` equal a value: see
+    /// [`Self::strings_equal_to`].
+    pub(crate) string_exact_index: Arc<OnceLock<ExactIndex>>,
+    /// Which of `report.strings` lowercase to a value: see
+    /// [`Self::strings_lowercasing_to`].
+    pub(crate) string_exact_index_ci: Arc<OnceLock<ExactIndex>>,
     /// Lazily-built list of `report.strings` indices whose value is a decoded
     /// layer (non-empty `encoding_chain`). `type: text`'s second pass scans only
     /// these so a pattern can match content that appears only after base64/xor/…
@@ -851,32 +850,40 @@ impl<'a> EvaluationContext<'a> {
         }
     }
 
-    pub(crate) fn string_exact_index(&self) -> &FxHashMap<String, Vec<u32>> {
-        self.string_exact_index.get_or_init(|| {
-            let mut index: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-            for (i, s) in self.report.strings.iter().enumerate() {
-                index
-                    .entry(s.value.as_str().to_string())
-                    .or_default()
-                    .push(i as u32);
-            }
-            index
-        })
+    /// Indices into `report.strings`, ascending, of the values equal to
+    /// `exact`.
+    pub(crate) fn strings_equal_to<'s>(&'s self, exact: &'s str) -> impl Iterator<Item = u32> + 's {
+        let strings = &self.report.strings;
+        self.string_exact_index
+            .get_or_init(|| {
+                ExactIndex::build(strings.iter().map(|s| s.value.as_str()), |value, _| {
+                    value.as_bytes()
+                })
+            })
+            .candidates(exact.as_bytes())
+            .filter(move |&at| strings.get(at as usize).is_some_and(|s| s.value == exact))
     }
 
-    /// Get or build the case-insensitive exact string index (key = lowercased
-    /// value, values = `report.strings` indices).
-    pub(crate) fn string_exact_index_ci(&self) -> &FxHashMap<String, Vec<u32>> {
-        self.string_exact_index_ci.get_or_init(|| {
-            let mut index: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-            for (i, s) in self.report.strings.iter().enumerate() {
-                index
-                    .entry(s.value.to_lowercase())
-                    .or_default()
-                    .push(i as u32);
-            }
-            index
-        })
+    /// Indices into `report.strings`, ascending, of the values that lowercase
+    /// to `lowered`, itself the result of [`str::to_lowercase`].
+    pub(crate) fn strings_lowercasing_to<'s>(
+        &'s self,
+        lowered: &'s str,
+    ) -> impl Iterator<Item = u32> + 's {
+        let strings = &self.report.strings;
+        self.string_exact_index_ci
+            .get_or_init(|| {
+                ExactIndex::build(
+                    strings.iter().map(|s| s.value.as_str()),
+                    exact_index::lowercased,
+                )
+            })
+            .candidates(lowered.as_bytes())
+            .filter(move |&at| {
+                strings
+                    .get(at as usize)
+                    .is_some_and(|s| s.value.to_lowercase() == lowered)
+            })
     }
 
     /// Get or build the list of `report.strings` indices that carry a decoded
@@ -1472,6 +1479,8 @@ fn mask_markup_comments(
     }
     Ok(output)
 }
+
+mod exact_index;
 
 #[cfg(test)]
 mod markup_comment_tests;

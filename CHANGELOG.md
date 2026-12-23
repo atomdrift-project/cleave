@@ -2,6 +2,41 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.6.0 (2026-12-23)
+
+### Features
+
+- Breaking: rules that state no `conf` now get 0.7, not 1.0; certainty must be claimed, not assumed.
+- Breaking: YARA rules that loop over bytes to decode them are no longer run; use `type: encoded`.
+- Breaking: third-party YARA rules that hash whole files, sections or resources are dropped, as they read far too much.
+- Rules can find text hidden under an unknown repeating XOR key, up to 16 bytes long, with `key:`.
+- Single-byte XOR no longer hides embedded ELF and Mach-O binaries, plists, systemd units, scheduled tasks or scripts.
+- Strings behind rolling, indexed and seeded XOR routines in Windows and Linux binaries are now decoded.
+- Programs that shell scripts feed to interpreters through pipes, here-strings, `sudo` or saved heredocs are now analyzed.
+- Base 36 and 62 Packer JavaScript, and pages written through rotating alphabets, are now unpacked.
+- Base64 text XORed with one byte, and NSIS `System::Call` loader calls in data files, are now decoded.
+- Validation now flags hostile rules that claim `conf: 1.0` on a single kind of evidence.
+
+### Fixes
+
+- The `test-rules` command said matching YARA rules did not match, because it scanned without them.
+- Up to 32 programs embedded in a shell script are analyzed, not 8, so decoys cannot hide the payload.
+- Functions in Go ELF binaries linked with C code are now listed at their real addresses.
+- Compiled rules left by an older version are no longer reused after an upgrade that changes how rules compile.
+- Composite rules with a confidence outside 0 to 1 are now reported, instead of quietly accepted.
+
+### Optimizations
+
+- Raw content is swept for rule patterns by one automaton, instead of reading every file six times.
+- Strings, structure and functions of large ELF binaries are read in parallel, not one after another.
+- Go ELF functions are taken from the binary's own table, instead of being rediscovered by disassembly.
+- Large ZIP members are inflated and hashed ahead, while the previous one is still being read.
+- An archive's own YARA scan now runs beside the analysis of its members, not after it.
+- Files are read and unpacked while the rules are still loading, instead of waiting for them.
+- Data-flow call rules look calls up by name, instead of walking every call in the file.
+- Syntax queries are no longer batched, as that cost more than it saved; `CLEAVE_AST_BATCH=1` restores it.
+- Library users can pass a file already read to `analyze_file_read`, so it is hashed once, not twice.
+
 ## 3.5.0 (2026-12-22)
 
 ### Features

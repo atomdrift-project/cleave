@@ -352,7 +352,7 @@ impl Engine {
         path: P,
         options: &AnalysisOptions,
     ) -> anyhow::Result<AnalysisReport> {
-        crate::analyze_path_under(path.as_ref(), options, &EngineFor::Given(self))
+        crate::analyze_path_under(path.as_ref(), options, &EngineFor::Given(self), None)
     }
 
     /// Analyze `data`, labeled `filename` for type detection and reporting

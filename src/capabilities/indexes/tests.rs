@@ -766,6 +766,38 @@ fn test_regex_candidate_strings_lists() {
     assert!(!lists.contains_key(&0));
 }
 
+/// Enough strings to be swept as spans side by side give the lists one
+/// sweep does: ascending across the spans, a list over the cap only in sum
+/// dropped, and an atom only in a pseudo entry an empty list.
+#[test]
+fn test_regex_candidate_strings_lists_across_spans() {
+    let traits = vec![
+        make_text_regex_trait("fetch-cmd", r"\bfetch\s+(-|https?://|ftp://)"),
+        make_text_regex_trait("curl-cmd", r"curl\s+-"),
+        make_text_regex_trait("winrar", r"(?i)\bwinrar\b"),
+    ];
+    let index = StringMatchIndex::build(&traits);
+    let native = 10_000;
+    let mut strings: Vec<StringInfo> = (0..native)
+        .map(|i| match (i % 3000 == 7, i % 10 < 6) {
+            (true, true) => make_string("fetch - curl -s"),
+            (true, false) => make_string("fetch -"),
+            (false, true) => make_string("curl -s"),
+            (false, false) => make_string("nothing"),
+        })
+        .collect();
+    strings.push(make_string("WinRAR"));
+    let refs: Vec<&StringInfo> = strings.iter().collect();
+    let (cands, lists) = index.find_regex_candidate_strings(&refs, native);
+    assert_eq!(cands.len(), 3);
+    assert_eq!(
+        lists.get(&0).map(Vec::as_slice),
+        Some(&[7u32, 3007, 6007, 9007][..])
+    );
+    assert!(!lists.contains_key(&1), "6000 strings is over the cap");
+    assert_eq!(lists.get(&2).map(Vec::len), Some(0));
+}
+
 /// A regex trait with NO extractable atom must always be a candidate
 /// (it can't be prefiltered). This is the case the precompute must never drop.
 #[test]

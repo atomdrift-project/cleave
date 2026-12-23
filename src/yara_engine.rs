@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-mod sources;
+pub(crate) mod sources;
 mod warm;
 
 mod matches;
@@ -424,7 +424,8 @@ rule cleave_engine_probe {
                 // namespace and filetype routing semantics. Invalidate older
                 // caches that used short IDs or unnormalized language labels.
                 // v5: large buckets are sharded (`shard_large_buckets`).
-                bytes.extend_from_slice(b"cleave-yara-routing-canonical-labels-v5");
+                // v6: a decoder in a condition is not compiled (`decodes_in_condition`).
+                bytes.extend_from_slice(b"cleave-yara-routing-canonical-labels-v6");
                 crate::cache::digest_bytes(&bytes)
             }
             Err(_) => u64::MAX,
@@ -1462,7 +1463,9 @@ impl YaraEngine {
                 if if_cond.get("type").and_then(|v| v.as_str()) != Some("yara") {
                     continue;
                 }
-                let Some(source) = if_cond.get("source").and_then(|v| v.as_str()) else {
+                // A decoder in a condition is not compiled: `validate` lists them.
+                let source = if_cond.get("source").and_then(|v| v.as_str());
+                let Some(source) = source.filter(|s| !sources::decodes_in_condition(s)) else {
                     continue;
                 };
                 let item_for = Self::yaml_string_list(item.get("for"));

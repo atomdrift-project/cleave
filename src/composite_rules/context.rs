@@ -283,7 +283,7 @@ pub(crate) struct FileEvalCaches {
     encoded_string_indices: Arc<OnceLock<Vec<u32>>>,
     literal_string_indices: Arc<OnceLock<Vec<u32>>>,
     flow_call_index: Arc<OnceLock<FxHashMap<(u64, usize), Vec<usize>>>>,
-    call_sites: Arc<OnceLock<FxHashMap<Box<str>, Vec<usize>>>>,
+    call_sites: Arc<OnceLock<CallSites>>,
     flow_targets: Arc<OnceLock<Vec<String>>>,
     html_comment_free_source: Arc<OnceLock<Scanned<Option<Vec<u8>>>>>,
     comment_free_source: Arc<OnceLock<Scanned<Option<Vec<u8>>>>>,
@@ -294,6 +294,17 @@ pub(crate) struct FileEvalCaches {
 /// bucketed by `node.kind_id()`. Regular grammar symbols (`0..node_kind_count`)
 /// live in `by_kind`; builtin symbols (`ERROR = u16::MAX`, `ERROR_REPEAT`, etc.)
 /// live in `overflow` (empty for error-free parses).
+/// A file's call symbols by target, each list in symbol order, so a call rule
+/// reads the calls its name selects and not every symbol (see `eval_call`).
+#[derive(Debug, Default)]
+pub(crate) struct CallSites {
+    /// By the target as written.
+    pub written: FxHashMap<Box<str>, Vec<usize>>,
+    /// By the target as written and by the one the flow graph resolves it to,
+    /// where that differs. Built when the first flow-constrained rule asks.
+    pub resolved: OnceLock<FxHashMap<Box<str>, Vec<usize>>>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct AstNodesByKind<'a> {
     by_kind: Box<[Vec<tree_sitter::Node<'a>>]>,
@@ -402,9 +413,8 @@ pub(crate) struct EvaluationContext<'a> {
     pub literal_string_indices: Arc<OnceLock<Vec<u32>>>,
     /// Call candidates by source offset and arity, in flow-value order.
     pub flow_call_index: Arc<OnceLock<FxHashMap<(u64, usize), Vec<usize>>>>,
-    /// The file's call symbols by written target, each list in symbol order
-    /// (see `eval_call`).
-    pub call_sites: Arc<OnceLock<FxHashMap<Box<str>, Vec<usize>>>>,
+    /// The file's call symbols by target (see `eval_call`).
+    pub call_sites: Arc<OnceLock<CallSites>>,
     /// Distinct, sorted call targets of the filefacts flow graph (see
     /// `origin_matches`).
     pub flow_targets: Arc<OnceLock<Vec<String>>>,

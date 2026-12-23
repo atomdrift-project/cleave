@@ -195,6 +195,8 @@ const VALIDATORS: &[(&str, Check)] = &[
     ("pathological-regexes", patterns::pathological_regexes),
     ("uncompilable-ast-queries", patterns::uncompilable_ast_queries),
     ("long-queries", patterns::long_queries),
+    ("whole-file-hashes", patterns::whole_file_hashes),
+    ("decoders-in-conditions", patterns::decoders_in_conditions),
     ("non-capturing-groups", patterns::non_capturing_groups),
     ("incompatible-regexes", patterns::incompatible_regexes),
     ("brittle-path-patterns", patterns::brittle_path_patterns),

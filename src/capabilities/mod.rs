@@ -27,6 +27,7 @@
 pub(crate) mod derivation_memo;
 mod error_formatting;
 pub(crate) mod indexes;
+pub(crate) mod keyed_text;
 mod mapper;
 #[cfg(feature = "lint")]
 pub(crate) use mapper::change_scope::scope_key;
@@ -41,6 +42,7 @@ pub(crate) mod validation;
 pub(crate) use mapper::AnalysisBorrow;
 pub(crate) use mapper::TraitIdMap;
 pub(crate) use mapper::evaluate_merged::merge_filefacts_context;
+pub(crate) use mapper::evaluate_traits::ByteSweeps;
 pub(crate) use mapper::evaluate_traits::log_raw_gate_stats;
 pub(crate) use mapper::evaluate_traits::record_ast_kind_node;
 pub(crate) use mapper::filters::Citations;

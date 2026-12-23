@@ -64,6 +64,43 @@ fn analyze_bytes_shared_matches_owned() {
     assert_eq!(shared.findings.len(), owned.findings.len());
 }
 
+/// `analyze_file_read` analyzes the bytes it is handed, under their digest,
+/// and reports what `analyze_file` reports for a file holding them: a file
+/// rewritten after the read is not read again.
+#[test]
+#[allow(clippy::expect_used)]
+fn analyze_file_read_is_of_the_bytes_read() {
+    use std::io::Write;
+
+    // Distinct payloads so the content-keyed report cache can't collide.
+    let payload = b"#!/bin/sh\necho analyze_file_read_parity_probe\n";
+    let options = AnalysisOptions {
+        yara: false,
+        ..Default::default()
+    };
+    let mut tmp = tempfile::Builder::new()
+        .suffix(".sh")
+        .tempfile()
+        .expect("create temp file");
+    tmp.write_all(payload).expect("write test content");
+    tmp.flush().expect("flush test content");
+    let fresh = analyze_file(tmp.path(), &options).expect("analysis from the path");
+
+    let read = file_io::FileRead::open(tmp.path()).expect("read");
+    let digest = read.sha256().to_owned();
+    tmp.write_all(b"echo appended_after_the_read\n")
+        .expect("rewrite test content");
+    tmp.flush().expect("flush test content");
+    let held = analyze_file_read(tmp.path(), read, &options).expect("analysis from the read");
+
+    assert_eq!(digest, analyzers::utils::calculate_sha256(payload));
+    assert_eq!(held.target.sha256, digest);
+    assert_eq!(held.target.size_bytes, payload.len() as u64);
+    assert_eq!(held.target.sha256, fresh.target.sha256);
+    assert_eq!(held.target.file_type, fresh.target.file_type);
+    assert_eq!(held.findings.len(), fresh.findings.len());
+}
+
 /// A cache-hit report carries the cache donor's `file.basename`/`file.stem`
 /// (the cache is content-keyed); the hit path must re-stamp them with the
 /// name of the file actually analyzed.

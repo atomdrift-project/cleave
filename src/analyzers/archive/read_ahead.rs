@@ -1,8 +1,12 @@
-//! Decode a slow stream ahead of the thread that reads it.
+//! Decode a slow stream, or an archive's next large member, ahead of the
+//! thread that reads it.
 
+use super::guards::MIN_ZIP_BOMB_UNCOMPRESSED_SIZE;
+use super::utils::calculate_sha256;
+use crate::types::ArchiveEntry;
 use std::io::{self, Read};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::thread::Scope;
+use std::thread::{Scope, ScopedJoinHandle};
 
 /// Bytes decoded per hand-off to the reader.
 const CHUNK: usize = 1 << 20;
@@ -87,6 +91,115 @@ impl Read for ReadAhead {
     }
 }
 
+/// The smallest member worth a thread of its own: below it, starting the
+/// thread costs more of the walk than inflating the member does.
+const MEMBER_AHEAD_MIN_BYTES: u64 = 4 << 20;
+
+/// One ZIP member inflated to its declared size, as
+/// [`super::zip::read_indexed_member_prefix`] gives it.
+pub(super) struct MemberRead {
+    /// The member's bytes, and whether it inflates past its declared size.
+    pub(super) read: anyhow::Result<(Vec<u8>, bool)>,
+    /// The SHA-256 of those bytes, when the helper thread read them.
+    pub(super) sha256: Option<String>,
+}
+
+impl MemberRead {
+    fn of(data: &[u8], entry: &ArchiveEntry, hashed: bool) -> Self {
+        let read = super::zip::read_indexed_member_prefix(data, entry, entry.size_bytes);
+        let sha256 = match &read {
+            Ok((bytes, _)) if hashed => Some(calculate_sha256(bytes)),
+            _ => None,
+        };
+        Self { read, sha256 }
+    }
+}
+
+/// Inflates a ZIP walk's large members one ahead of the walk.
+///
+/// The walk inflates and hashes members in order on one thread, and analyzes
+/// none of a window until all of it is read: an archive of two 40 MB
+/// libraries spent 130 ms there with the pool idle. The next large member is
+/// inflated and hashed on a helper thread while the walk reads the one before
+/// it. The helper asks the rayon pool for nothing (see [`ReadAhead`]).
+///
+/// The walk's guards have not judged a member when it is read ahead. So only
+/// the large member after the one the walk is at is read ahead, none is as
+/// large as the compression-ratio guard can reject
+/// ([`MIN_ZIP_BOMB_UNCOMPRESSED_SIZE`]), and one the walk then passes over
+/// is the last: an archive built to waste the reading wastes one member
+/// below that size.
+pub(super) struct MembersAhead<'scope, 'env> {
+    scope: &'scope Scope<'scope, 'env>,
+    data: &'env [u8],
+    entries: &'env [ArchiveEntry],
+    /// The members worth reading ahead that the walk has not reached, in order.
+    large: std::iter::Peekable<std::vec::IntoIter<usize>>,
+    pending: Option<(usize, ScopedJoinHandle<'scope, MemberRead>)>,
+}
+
+impl<'scope, 'env> MembersAhead<'scope, 'env> {
+    /// Read the large members of `entries`, which index `data`, ahead on
+    /// threads of `scope`; none when not `enabled`.
+    pub(super) fn new(
+        scope: &'scope Scope<'scope, 'env>,
+        data: &'env [u8],
+        entries: &'env [ArchiveEntry],
+        enabled: bool,
+    ) -> Self {
+        let large: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                enabled
+                    && !entry.encrypted
+                    && entry.compression_method.as_deref() == Some("deflate")
+                    && (MEMBER_AHEAD_MIN_BYTES..MIN_ZIP_BOMB_UNCOMPRESSED_SIZE)
+                        .contains(&entry.size_bytes)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        Self {
+            scope,
+            data,
+            entries,
+            large: large.into_iter().peekable(),
+            pending: None,
+        }
+    }
+
+    /// The member at `index` of the entries, read to its declared size. The
+    /// walk asks in ascending order, for the members it reads.
+    ///
+    /// The next large member starts before this one is waited for or read
+    /// here, so the two are inflated side by side.
+    pub(super) fn read(&mut self, index: usize) -> MemberRead {
+        let helper = match self.pending.take_if(|(at, _)| *at <= index) {
+            Some((at, helper)) if at == index => Some(helper),
+            Some(_) => {
+                // Passed over by the walk: no more is read ahead.
+                self.large = Vec::new().into_iter().peekable();
+                None
+            }
+            None => None,
+        };
+        while self.large.next_if(|&at| at <= index).is_some() {}
+        if self.pending.is_none()
+            && let Some(&next) = self.large.peek()
+        {
+            let (data, entry) = (self.data, &self.entries[next]);
+            self.pending = std::thread::Builder::new()
+                .name("archive-read-ahead".into())
+                .spawn_scoped(self.scope, move || MemberRead::of(data, entry, true))
+                .ok()
+                .map(|helper| (next, helper));
+        }
+        helper
+            .and_then(|helper| helper.join().ok())
+            .unwrap_or_else(|| MemberRead::of(self.data, &self.entries[index], false))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -134,6 +247,101 @@ mod tests {
             assert_eq!(error.to_string(), "stream cut");
             assert_eq!(out.len(), good, "the prefix is delivered whole");
         });
+    }
+
+    /// Deflated `members` laid end to end, and the entries that index them.
+    fn deflated(members: &[(Vec<u8>, flate2::Compression)]) -> (Vec<u8>, Vec<ArchiveEntry>) {
+        use std::io::Write as _;
+        let mut data = Vec::new();
+        let entries = members
+            .iter()
+            .map(|(bytes, level)| {
+                let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), *level);
+                encoder.write_all(bytes).unwrap();
+                let packed = encoder.finish().unwrap();
+                let entry = ArchiveEntry {
+                    size_bytes: bytes.len() as u64,
+                    compressed_size: Some(packed.len() as u64),
+                    data_offset: Some(data.len() as u64),
+                    compression_method: Some("deflate".into()),
+                    ..Default::default()
+                };
+                data.extend_from_slice(&packed);
+                entry
+            })
+            .collect();
+        (data, entries)
+    }
+
+    /// `len` bytes that do not compress, so no member is a bomb by ratio.
+    fn noise(len: u64, seed: u32) -> (Vec<u8>, flate2::Compression) {
+        let mut state = seed;
+        let bytes = (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        (bytes, flate2::Compression::none())
+    }
+
+    /// Which of `asked`, read in that order, came back hashed by a helper.
+    /// Every member read must be the member read in place.
+    fn hashed(data: &[u8], entries: &[ArchiveEntry], enabled: bool, asked: &[usize]) -> Vec<usize> {
+        std::thread::scope(|scope| {
+            let mut ahead = MembersAhead::new(scope, data, entries, enabled);
+            asked
+                .iter()
+                .filter(|&&index| {
+                    let entry = &entries[index];
+                    let got = ahead.read(index);
+                    let want = super::super::zip::read_indexed_member_prefix(
+                        data,
+                        entry,
+                        entry.size_bytes,
+                    )
+                    .unwrap();
+                    assert!(got.read.unwrap() == want, "member {index} as read in place");
+                    if let Some(sha256) = &got.sha256 {
+                        assert_eq!(sha256, &calculate_sha256(&want.0), "member {index}");
+                    }
+                    got.sha256.is_some()
+                })
+                .copied()
+                .collect()
+        })
+    }
+
+    #[test]
+    fn large_members_are_read_one_ahead_of_the_walk() {
+        let floor = MEMBER_AHEAD_MIN_BYTES;
+        let (data, entries) = deflated(&[
+            noise(100, 1),
+            noise(floor, 2),
+            noise(floor + 1, 3),
+            noise(10, 4),
+            noise(floor - 1, 5),
+            noise(floor, 6),
+        ]);
+        let all = [0, 1, 2, 3, 4, 5];
+        assert_eq!(hashed(&data, &entries, true, &all), [1, 2, 5]);
+        assert_eq!(hashed(&data, &entries, false, &all), [0usize; 0]);
+        // The first member is read where it is asked for: nothing came before
+        // it to read it under.
+        assert_eq!(hashed(&data, &entries, true, &all[1..]), [2, 5]);
+    }
+
+    #[test]
+    fn a_member_the_walk_passes_over_ends_the_reading_ahead() {
+        let floor = MEMBER_AHEAD_MIN_BYTES;
+        let (data, entries) = deflated(&[
+            noise(100, 1),
+            noise(floor, 2),
+            noise(floor, 3),
+            noise(floor, 4),
+        ]);
+        // Member 1 is read ahead under member 0, and never asked for.
+        assert_eq!(hashed(&data, &entries, true, &[0, 2, 3]), [0usize; 0]);
     }
 
     #[test]

@@ -3274,3 +3274,66 @@ traits:
         "the demotion is recorded identically"
     );
 }
+
+/// A trait that names a text and `key: repeating-8` matches the text where a
+/// file keeps it under any eight-byte XOR key, and the report gains the whole
+/// decoded string; a load refuses a text too short to find that way.
+#[test]
+fn a_text_under_a_repeating_key_is_decoded_and_matched() {
+    let rules = |text: &str| {
+        format!(
+            r#"
+traits:
+  - id: "test/keyed::firewall-flush"
+    desc: "firewall flush command under a key"
+    crit: notable
+    conf: 0.9
+    if:
+      type: encoded
+      key: repeating-8
+      substr: "{text}"
+"#
+        )
+    };
+    let (_dir, path) = create_test_yaml(&rules("iptables -F; iptables -X"));
+    let mapper = CapabilityMapper::from_yaml(&path).unwrap();
+
+    let key = [0x91_u8, 0x02, 0xfe, 0x47, 0x33, 0xa0, 0x5c, 0x0d];
+    let whole = "sh -c 'iptables -F; iptables -X' >/dev/null";
+    let mut data = vec![0_u8; 37];
+    data.extend(whole.bytes().zip(key.iter().cycle()).map(|(b, k)| b ^ k));
+    data.extend([0_u8; 16]);
+    let mut report = create_test_report_with_size(data.len() as u64);
+    mapper.evaluate_and_merge_findings(&mut report, &data, None, None);
+
+    let decoded: Vec<_> = report
+        .strings
+        .iter()
+        .filter(|s| s.encoding_chain == ["xor"])
+        .map(|s| (s.offset, s.value.as_str()))
+        .collect();
+    assert_eq!(decoded, [(Some(37), whole)]);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.id == "test/keyed::firewall-flush"),
+        "{:?}",
+        report.findings.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+
+    // Evaluating again decodes nothing twice.
+    mapper.evaluate_and_merge_findings(&mut report, &data, None, None);
+    assert_eq!(report.strings.len(), 1);
+
+    // The loader refuses a text too short to tell from ordinary data.
+    let sought = |text: &str| {
+        crate::composite_rules::Condition::Encoded(crate::composite_rules::EncodedQuery {
+            key: Some(crate::capabilities::keyed_text::KeySchedule::Repeating8),
+            substr: Some(text.to_string()),
+            ..Default::default()
+        })
+    };
+    assert!(sought("iptables -F; iptables -X").validate().is_ok());
+    assert!(sought("iptables -F").validate().is_err());
+}

@@ -1708,6 +1708,117 @@ rule test_rule {
 }
 
 #[test]
+fn rules_that_hash_the_whole_file_are_dropped() {
+    let source = r#"
+import "hash"
+
+rule KeepStrings {
+    strings:
+        $a = "keep"
+    condition:
+        $a
+}
+
+rule WholeFileSha1 {
+    condition:
+        hash.sha1(0, filesize) == "994e3f5dd082f5d82f9cc84108a60d359910ba79"
+}
+
+rule WholeFileMd5Spaced {
+    condition:
+        filesize < 1MB and hash.md5( 0 ,filesize ) == "d41d8cd98f00b204e9800998ecf8427e"
+}
+
+rule KeepHeaderHash {
+    condition:
+        hash.sha256(0, 512) == "076a27c79e5ace2a3d47f9dd2e83e4ff6ea8872b3c2218f66c92b89b55f36560"
+}
+"#;
+
+    let (filtered, count) =
+        YaraEngine::filter_unusable_rules(source, rule_start_re().expect("valid test regex"));
+
+    assert_eq!(count, 2);
+    assert!(filtered.contains("rule KeepStrings"));
+    assert!(!filtered.contains("rule WholeFileSha1"));
+    assert!(!filtered.contains("rule WholeFileMd5Spaced"));
+    assert!(filtered.contains("rule KeepHeaderHash"));
+
+    let mut compiler = yara_x::Compiler::new();
+    assert!(compiler.add_source(filtered.as_bytes()).is_ok());
+}
+
+#[test]
+fn a_condition_that_decodes_is_told_from_one_that_compares() {
+    for kept in [
+        // No loop over a range.
+        "rule r { strings: $a = \"x\" condition: $a and uint8(@a + 1) ^ 0x20 == 0x41 }",
+        // Loops over matches, compares only.
+        "rule r { strings: $a = \"MZ\" condition: for any i in (1..#a): (uint16(@a[i] + 2) == 0x5a4d) }",
+        // A few loops around matches with one XOR: cheap.
+        "rule r { strings: $a = \"x\" condition: for any i in (1..#a): (uint8(@a[i] + 1) ^ uint8(@a[i] + 2) == 1) }",
+        // The decoder is a comment.
+        "rule r { strings: $a = \"x\" condition: $a // for any i in (0..filesize): (uint8(i) ^ 1 == 2)\n }",
+        "rule r { strings: $a = \"for any i in (0..filesize): uint8(i) ^ 1\" }",
+    ] {
+        assert!(!sources::decodes_in_condition(kept), "{kept}");
+    }
+    for dropped in [
+        "rule r { condition: for any i in (0..filesize - 2): (uint8(i) ^ uint8(i + 1) == 0x3c) }",
+        "rule r { condition: for any i in (0 .. pe.sections[0].raw_data_size): (uint32(i) >> 8 == 1) }",
+        "rule r { strings: $a = \"x\" condition: for any i in (1..#a): (for any j in (1..8): (\
+         for any k in (0..3): (for any m in (0..3): (uint8(@a[i] + j + k) ^ uint8(@a[i] + m) == 1)))) }",
+    ] {
+        assert!(sources::decodes_in_condition(dropped), "{dropped}");
+    }
+}
+
+#[test]
+fn an_inline_rule_that_decodes_in_its_condition_is_not_compiled() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("rules.yaml"),
+        r#"traits:
+  - id: plain
+    for: [elf]
+    if:
+      type: yara
+      source: |
+        rule plain { strings: $a = "needle" condition: $a }
+  - id: decoder
+    for: [elf]
+    if:
+      type: yara
+      source: |
+        rule decoder { condition: for any i in (0..filesize - 2): (uint8(i) ^ uint8(i + 1) == 0x3c) }
+"#,
+    )
+    .expect("write rules");
+    let (_, namespaces) = YaraEngine::collect_inline_trait_sources_tiered(dir.path());
+    assert_eq!(namespaces, ["inline.plain"], "{namespaces:?}");
+}
+
+#[test]
+fn a_hash_of_part_of_a_file_is_not_a_whole_file_hash() {
+    for kept in [
+        "hash.md5(0, 1024) == \"x\"",
+        "hash.sha256(pe.overlay.offset, filesize) == \"x\"",
+        "hash.sha1(0, filesize - 4) == \"x\"",
+        "hash.crc32(\"0, filesize\") == 1",
+        "hash.md5(uint32(0), filesize) == \"x\"",
+    ] {
+        assert!(!sources::hashes_whole_file(kept), "{kept}");
+    }
+    for dropped in [
+        "hash.md5(0, filesize) == \"x\"",
+        "hash.checksum32(0,filesize) == 1",
+        "$a and hash.sha256(\n  0,\n  filesize\n) == \"x\"",
+    ] {
+        assert!(sources::hashes_whole_file(dropped), "{dropped}");
+    }
+}
+
+#[test]
 fn test_filter_disabled_rules() {
     let source = r#"
 rule KeepMe {

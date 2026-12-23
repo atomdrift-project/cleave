@@ -237,7 +237,7 @@ impl YaraEngine {
     /// Large monolithic files (like YARAForge's single .yar with ~11K rules) are split
     /// per-rule so each rule goes to the correct bucket(s).
     ///
-    /// Returns `(tier_sources, rule_contexts, total_source_count, vt_skipped, disabled_count)`.
+    /// Returns `(tier_sources, rule_contexts, total_source_count, unusable_count, disabled_count)`.
     /// `tier_sources` maps each filetype bucket (or [`FALLBACK_BUCKET`]) to its
     /// list of `(namespace, source)` pairs.
     #[cfg(test)]
@@ -310,7 +310,7 @@ impl YaraEngine {
             path: PathBuf,
             namespace: String,
             split: SplitSource,
-            vt_stripped: usize,
+            unusable_stripped: usize,
             disabled_stripped: usize,
         }
 
@@ -336,12 +336,13 @@ impl YaraEngine {
 
             let raw_source = String::from_utf8_lossy(&bytes);
 
-            let (raw_source, vt_stripped) = if raw_source.contains("vt.") {
-                let (filtered, count) = Self::filter_vt_rules(&raw_source, re);
-                (std::borrow::Cow::Owned(filtered), count)
-            } else {
-                (raw_source, 0)
-            };
+            let (raw_source, unusable_stripped) =
+                if raw_source.contains("vt.") || raw_source.contains("hash.") {
+                    let (filtered, count) = Self::filter_unusable_rules(&raw_source, re);
+                    (std::borrow::Cow::Owned(filtered), count)
+                } else {
+                    (raw_source, 0)
+                };
 
             if raw_source.trim().is_empty() {
                 return None;
@@ -361,7 +362,7 @@ impl YaraEngine {
                 path: path.clone(),
                 namespace,
                 split,
-                vt_stripped,
+                unusable_stripped,
                 disabled_stripped,
             })
         };
@@ -380,19 +381,19 @@ impl YaraEngine {
         // thousands per file.
         let mut fragments = 0;
         let mut rule_count = 0;
-        let mut vt_skipped = 0;
+        let mut unusable_count = 0;
         let mut disabled_count = 0;
         let mut tier_counts: HashMap<String, usize> = HashMap::new();
 
         for p in processed {
-            if p.vt_stripped > 0 {
+            if p.unusable_stripped > 0 {
                 tracing::debug!(
-                    "{}: stripped {} rule(s) requiring VirusTotal context",
+                    "{}: stripped {} rule(s) that need VirusTotal context or hash the whole file",
                     p.path.display(),
-                    p.vt_stripped,
+                    p.unusable_stripped,
                 );
             }
-            vt_skipped += p.vt_stripped;
+            unusable_count += p.unusable_stripped;
             disabled_count += p.disabled_stripped;
             rule_count += p.split.contexts.len();
             rule_contexts.extend(p.split.contexts);
@@ -420,7 +421,7 @@ impl YaraEngine {
             tier_sources,
             rule_contexts,
             rule_count,
-            vt_skipped,
+            unusable_count,
             disabled_count,
         )
     }
@@ -814,12 +815,13 @@ impl YaraEngine {
         (result, removed)
     }
 
-    /// Strip individual rules that reference the VirusTotal module (`vt.`) from source.
+    /// Strip the rules this scanner has no use for: those that reference the
+    /// VirusTotal module (`vt.`), which has no data here, and those that
+    /// digest the whole file (see [`hashes_whole_file`]).
     ///
-    /// Returns the filtered source and the count of removed rules. Rules that don't
-    /// reference `vt.` are preserved. This replaces the old whole-file skip which
-    /// incorrectly dropped the entire YARAForge monolithic collection.
-    pub(super) fn filter_vt_rules(source: &str, re: &regex::Regex) -> (String, usize) {
+    /// Returns the filtered source and the count of removed rules; every other
+    /// rule is kept as it is.
+    pub(super) fn filter_unusable_rules(source: &str, re: &regex::Regex) -> (String, usize) {
         let mut rule_ranges: Vec<(usize, usize)> = Vec::new();
         for cap in re.captures_iter(source) {
             let Some(rule_start_match) = cap.get(0) else {
@@ -834,9 +836,9 @@ impl YaraEngine {
         }
 
         // Fill end positions: each rule ends where the next begins
-        let vt_starts: Vec<usize> = rule_ranges.iter().map(|r| r.0).collect();
+        let starts: Vec<usize> = rule_ranges.iter().map(|r| r.0).collect();
         for (i, range) in rule_ranges.iter_mut().enumerate() {
-            range.1 = vt_starts.get(i + 1).copied().unwrap_or(source.len());
+            range.1 = starts.get(i + 1).copied().unwrap_or(source.len());
         }
 
         let mut result = String::with_capacity(source.len());
@@ -845,7 +847,7 @@ impl YaraEngine {
 
         for (start, end) in &rule_ranges {
             let rule_text = &source[*start..*end];
-            if rule_text.contains("vt.") {
+            if rule_text.contains("vt.") || hashes_whole_file(rule_text) {
                 // Skip this rule, keep content before it
                 if *start > last_end {
                     result.push_str(&source[last_end..*start]);
@@ -865,6 +867,77 @@ impl YaraEngine {
 
         (result, removed)
     }
+}
+
+/// Whether a rule digests the whole file, as `hash.sha1(0, filesize)` does.
+///
+/// Such a rule names one file by its MD5, SHA-1 or SHA-256, and to ask it
+/// YARA reads every byte of every file it scans: 0.1 s of a 40 MB library's
+/// scan went to three digests no rule matched. A file is already known here
+/// by its SHA-256 (`file.sha256` in a trait, and the known-bad lists), so
+/// these rules are dropped instead of run.
+pub(crate) fn hashes_whole_file(rule: &str) -> bool {
+    rule.match_indices("hash.").any(|(at, _)| {
+        let Some((_, rest)) = rule[at..].split_once('(') else {
+            return false;
+        };
+        let Some((arguments, _)) = rest.split_once(')') else {
+            return false;
+        };
+        let mut arguments = arguments.split(',').map(str::trim);
+        arguments.next() == Some("0")
+            && arguments.next() == Some("filesize")
+            && arguments.next().is_none()
+    })
+}
+
+/// Loops in a condition from which it is a decoder, whatever they range over.
+const DECODER_LOOPS: usize = 4;
+
+/// Whether a rule's condition is itself a decoder: it loops over a range,
+/// reads bytes with `uint8()` and its kin, and XORs or shifts what it reads,
+/// either across the file (a bound names `filesize` or a section's size) or
+/// in [`DECODER_LOOPS`] loops or more.
+///
+/// YARA interprets such a condition one byte at a time, at every place its
+/// strings match: 121 of 2,805 inline rules were 71% of the YARA time of the
+/// slowest rules over the fixtures. They are not compiled. What they looked
+/// for is decoded once by the string extractor or an unpacker instead, and
+/// matched as it reads (`type: encoded`).
+///
+/// A source of several rules is judged whole, from its first condition on.
+pub(crate) fn decodes_in_condition(source: &str) -> bool {
+    let Some((_, condition)) = source.split_once("condition:") else {
+        return false;
+    };
+    let (Some(reads), Some(loops), Some(ranges), Some(whole)) = (
+        static_regex!(r"\bu?int(?:8|16|32|64)(?:be)?\("),
+        static_regex!(r"\bfor\s+(?:any|all|none|\d+)\s"),
+        static_regex!(
+            r"\bfor\s+(?:any|all|none|\d+)\s+\w+(?:\s*,\s*\w+)?\s+in\s+\(([^()]*(?:\([^()]*\)[^()]*)*)\.\.([^()]*(?:\([^()]*\)[^()]*)*)\)"
+        ),
+        static_regex!(r"filesize|\.size\b|raw_data_size|\.length\b"),
+    ) else {
+        return false;
+    };
+    let condition: String = condition
+        .lines()
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .flat_map(|code| [code, "\n"])
+        .collect();
+    if !["^", "<<", ">>"].iter().any(|op| condition.contains(op)) || !reads.is_match(&condition) {
+        return false;
+    }
+    let mut ranges = ranges.captures_iter(&condition).peekable();
+    ranges.peek().is_some()
+        && (loops.find_iter(&condition).count() >= DECODER_LOOPS
+            || ranges.any(|range| {
+                range
+                    .iter()
+                    .skip(1)
+                    .flatten()
+                    .any(|bound| whole.is_match(bound.as_str()))
+            }))
 }
 
 fn contains_word_ci(haystack: &str, word: &str) -> bool {

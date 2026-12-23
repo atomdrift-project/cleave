@@ -8,13 +8,13 @@ use crate::capabilities::validation::{
     check_regex_or_overlapping_exact, check_regex_should_be_exact,
     check_same_string_different_types, find_ast_function_call_should_use_symbol,
     find_backtracking_regex_patterns, find_brittle_path_patterns,
-    find_case_insensitive_overlap_issues, find_duplicate_atomic_traits,
-    find_duplicate_composite_rules, find_duplicate_inline_exclusions,
+    find_case_insensitive_overlap_issues, find_decoders_in_conditions,
+    find_duplicate_atomic_traits, find_duplicate_composite_rules, find_duplicate_inline_exclusions,
     find_incompatible_regex_features, find_literal_regex_patterns,
     find_literals_covered_by_regexes, find_long_queries, find_memory_hungry_regex_patterns,
     find_non_capturing_groups, find_raw_should_use_text, find_regex_literal_overlap_issues,
     find_slow_regex_patterns, find_string_literal_should_use_text, find_string_pattern_duplicates,
-    find_structural_regex_duplicates, find_uncompilable_ast_queries,
+    find_structural_regex_duplicates, find_uncompilable_ast_queries, find_whole_file_hashes,
 };
 
 /// Duplicate atomic traits, duplicate composites, and inline exclusions
@@ -245,6 +245,31 @@ pub(super) fn long_queries<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
     report(move |warnings| {
         if let Some(messages) = long {
             warnings.collect_as("long-query", |warnings| warnings.extend(messages));
+        }
+    })
+}
+
+/// Flag inline YARA whose condition is a decoder: the scanner does not run it.
+pub(super) fn decoders_in_conditions<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
+    let decoders = collect_early("decode-in-condition", |w| {
+        find_decoders_in_conditions(input.trait_definitions, input.composite_rules, w);
+    });
+    report(move |warnings| {
+        if let Some(messages) = decoders {
+            warnings.collect_as("decode-in-condition", |warnings| warnings.extend(messages));
+        }
+    })
+}
+
+/// Flag inline YARA that digests the whole file; `file.sha256` already holds
+/// that digest.
+pub(super) fn whole_file_hashes<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
+    let hashes = collect_early("whole-file-hash", |w| {
+        find_whole_file_hashes(input.trait_definitions, input.composite_rules, w);
+    });
+    report(move |warnings| {
+        if let Some(messages) = hashes {
+            warnings.collect_as("whole-file-hash", |warnings| warnings.extend(messages));
         }
     })
 }

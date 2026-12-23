@@ -15,6 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod heredoc;
 mod layers;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use layers::*;
@@ -23,7 +24,11 @@ mod binary_payloads;
 #[allow(clippy::wildcard_imports)]
 use binary_payloads::*;
 
-const MAX_INTERP_SNIPPETS: usize = 8;
+/// The most programs taken from one script. A few decoys must not use it up.
+const MAX_INTERP_SNIPPETS: usize = 32;
+
+/// The least code worth analyzing by itself.
+const MIN_SNIPPET: usize = 8;
 
 fn interpreter_file_type(interp: &str, invocation: &str) -> Option<FileType> {
     match interp {
@@ -103,33 +108,11 @@ fn closing_quote(rest: &str, quote: char) -> Option<usize> {
     None
 }
 
-/// Matches a shell heredoc feeding source code into an interpreter on stdin:
-/// `python3 - <<'PY'`, `python3 - "$1" "${2:-}" <<'PY'`,
-/// `python3 /dev/stdin "$1" <<'PY'`, `node /proc/self/fd/0 <<'JS'`,
-/// `ruby <<-EOF`, `perl <<'PL'`, `osascript <<'EOF'`,
-/// `osascript -l JavaScript <<'EOF'`.
-///
-/// Positional arguments are accepted only after an explicit stdin-script
-/// operand (`-`, `/dev/stdin`, or `/proc/self/fd/0`) so
-/// `python3 script.py <<'DATA'` (stdin data for a script file) is not
-/// misclassified as embedded source code.
-fn heredoc_interp_re() -> Option<&'static Regex> {
-    static_regex!(
-        r#"(?:^|[\s;&|(])(?:/[A-Za-z0-9_./-]+/)?(python3|python|nodejs|node|deno|bun|ruby|perl|php|osascript)(?i:\.exe)?(?:\s+(?:-l\s+(?:JavaScript|AppleScript|javascript|applescript)|-[A-Za-z0-9_=-]+))*(?:\s+(?:-|(?:/dev/stdin|/proc/self/fd/0))(?:\s+[^;&|<>\n]{1,256})?)?\s*<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]{0,63})'|"([A-Za-z_][A-Za-z0-9_-]{0,63})"|\\?([A-Za-z_][A-Za-z0-9_-]{0,63}))"#
-    )
-}
-
 fn line_slice_at(s: &str, pos: usize) -> (&str, usize) {
     match s[pos..].find('\n') {
         Some(rel) => (&s[pos..pos + rel], pos + rel + 1),
         None => (&s[pos..], s.len()),
     }
-}
-
-fn has_inline_eval_flag(segment: &str) -> bool {
-    segment
-        .split_ascii_whitespace()
-        .any(|tok| matches!(tok, "-c" | "-e" | "-r" | "--eval"))
 }
 
 /// The inline code of the first interpreter invocation in the line of `s`
@@ -163,76 +146,56 @@ fn extract_inline_on_line<'a>(
             .or_else(|| last.map(|i| open + i))?,
     };
     let code = s.get(open..close)?;
-    if code.len() < 8 {
+    if code.len() < MIN_SNIPPET {
         return None;
     }
     Some((interpreter_file_type(interp, full)?, open, code))
 }
 
 /// Extract all interpreter-dispatched source snippets from a shell-like text:
-/// both single-line `-c`/`-e`/`-r`/`--eval` arguments and heredoc bodies
-/// (`python3 - <<'PY'`, `node - <<'JS'`, `ruby - <<'RB'`, etc.).
-/// Returns `(file_type, byte_offset_in_s, code_slice)` sorted in source order.
+/// `-c`/`-e`/`-r`/`--eval` arguments, and the programs [`heredoc`] finds
+/// (`python3 - <<'PY'`, `cat <<EOF | ruby`, `perl <<< '...'`).
+/// Returns `(file_type, byte_offset_in_s, code_slice)`, by the line each is on.
 pub(crate) fn extract_interpreter_snippets(s: &str) -> Vec<(FileType, usize, &str)> {
     let mut out = Vec::new();
+    let mut script = heredoc::Script::new(s);
     let mut pos = 0;
     while pos < s.len() && out.len() < MAX_INTERP_SNIPPETS {
         let line_start = pos;
         let (raw_line, next_pos) = line_slice_at(s, pos);
+        pos = next_pos;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            pos = next_pos;
             continue;
         }
-        if let Some(caps) = heredoc_interp_re().and_then(|re| re.captures(line))
-            && let Some(full) = caps.get(0)
-            && !line[..full.start()].contains('#')
-            && !has_inline_eval_flag(full.as_str())
-            && let Some(ft) = caps
-                .get(1)
-                .and_then(|m| interpreter_file_type(m.as_str(), full.as_str()))
-            && let Some(delim) = caps
-                .get(3)
-                .or_else(|| caps.get(4))
-                .or_else(|| caps.get(5))
-                .map(|m| m.as_str())
-        {
-            let strip_tabs = caps.get(2).is_some_and(|m| m.as_str() == "-");
-            let body_start = next_pos;
-            let mut scan = body_start;
-            let mut closed_at = None;
-            while scan < s.len() {
-                let scan_start = scan;
-                let (scan_raw, scan_next) = line_slice_at(s, scan);
-                let scan_line = scan_raw.strip_suffix('\r').unwrap_or(scan_raw);
-                let candidate = if strip_tabs {
-                    scan_line.trim_start_matches('\t')
-                } else {
-                    scan_line
-                };
-                if candidate == delim {
-                    closed_at = Some((scan_start, scan_next));
-                    break;
-                }
-                scan = scan_next;
+        let programs = script.programs_at(line_start);
+        if let Some((ft, open, mut code)) = extract_inline_on_line(s, line_start, line) {
+            // The last quote on the line may be the heredoc delimiter's.
+            if programs.is_some()
+                && let Some(quote) = s[..open].chars().next_back()
+                && let Some(end) = closing_quote(code, quote)
+            {
+                code = &code[..end];
             }
-            if let Some((body_end, after_delim)) = closed_at {
-                let code = &s[body_start..body_end];
-                if code.trim().len() >= 8 {
-                    out.push((ft, body_start, code));
-                }
-                pos = after_delim;
-                continue;
+            let end = open + code.len();
+            // Past this line lies the heredoc's text, not the rest of a quote.
+            if programs.is_none() || end <= next_pos {
+                out.push((ft, open, code));
+                // Code that ran past this line is not searched as shell.
+                pos = pos.max(line_slice_at(s, end).1);
             }
         }
-        pos = next_pos;
-        if let Some((ft, open, code)) = extract_inline_on_line(s, line_start, line) {
-            out.push((ft, open, code));
-            // Code that ran past this line is not searched as shell.
-            pos = pos.max(line_slice_at(s, open + code.len()).1);
+        if let Some(programs) = programs {
+            pos = programs.resume;
+            out.extend(programs.bodies.into_iter().filter_map(|(ft, body)| {
+                let start = body.start;
+                let code = s.get(body)?;
+                (code.trim().len() >= MIN_SNIPPET).then_some((ft, start, code))
+            }));
         }
     }
+    out.truncate(MAX_INTERP_SNIPPETS);
     out
 }
 

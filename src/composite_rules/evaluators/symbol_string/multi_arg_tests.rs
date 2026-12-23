@@ -258,6 +258,66 @@ fn canonical_chained_call_provenance_uses_its_own_arguments() {
 }
 
 #[test]
+fn a_flow_rule_selects_a_call_by_either_of_its_names_once() {
+    use crate::composite_rules::context::EvaluationContext;
+    use crate::composite_rules::types::FileType;
+    use crate::types::{AnalysisReport, FilefactsView, TargetInfo};
+
+    let source = "package p\nimport rt \"example.org/runtime\"\n\
+                  func run(){ rt.Send(acquire()); rt.Keep(acquire()); rt.Send(\"public\") }";
+    let parsed = filefacts::OpenOptions::new()
+        .path(std::path::Path::new("a.go"))
+        .open(source.as_bytes());
+    let mut report = AnalysisReport::new(TargetInfo {
+        path: "a.go".into(),
+        file_type: "go".into(),
+        size_bytes: source.len() as u64,
+        sha256: String::new(),
+        architectures: None,
+    });
+    report.filefacts = Some(FilefactsView {
+        flow: parsed.flow().cloned(),
+        symbols: parsed.symbols().into_iter().cloned().collect(),
+        ..Default::default()
+    });
+    let filter: ArgFilter =
+        crate::yaml::from_str("index: 0\nfrom:\n  call: '^acquire$'\n").unwrap();
+    // One context throughout, so every rule after the first reads the index
+    // the first one built.
+    let ctx = EvaluationContext::new(&report, source.as_bytes(), FileType::Go, &[], None, None);
+    for (exact, substr, regex, expected) in [
+        // The name the flow graph resolves the call to, and the one written.
+        (Some("example.org/runtime.Send"), None, None, 1),
+        (Some("rt.Send"), None, None, 1),
+        // Both names answer these: still one call each.
+        (None, Some("Send"), None, 1),
+        (
+            None,
+            None,
+            Some(r"^(rt|example\.org/runtime)\.(Send|Keep)$"),
+            2,
+        ),
+        // Only the resolved name answers this one.
+        (None, Some("example.org"), None, 2),
+        (None, Some("absent"), None, 0),
+    ] {
+        let result = super::eval_call(
+            exact.map(String::from).as_ref(),
+            substr.map(String::from).as_ref(),
+            regex.map(String::from).as_ref(),
+            Some(&filter),
+            None,
+            super::CallSite::default(),
+            &ctx,
+        );
+        assert_eq!(
+            result.match_count, expected,
+            "exact {exact:?}, substr {substr:?}, regex {regex:?}"
+        );
+    }
+}
+
+#[test]
 fn flow_gaps_survive_negative_matches_folding_cache_and_compact_output() {
     use crate::composite_rules::context::EvaluationContext;
     use crate::composite_rules::types::FileType;

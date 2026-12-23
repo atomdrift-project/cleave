@@ -106,6 +106,28 @@ impl Condition {
     /// the `ast-query-compile` validator.
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
+            Condition::Encoded(EncodedQuery {
+                key: Some(key),
+                exact,
+                substr,
+                word,
+                regex,
+                case_insensitive,
+                ..
+            }) => {
+                let Some(text) = exact.as_ref().or(substr.as_ref()).or(word.as_ref()) else {
+                    anyhow::bail!("`key:` needs the text to find: `exact:`, `substr:` or `word:`");
+                };
+                if regex.is_some() || *case_insensitive {
+                    anyhow::bail!(
+                        "`key:` finds one text as it is written: no `regex:` or `case_insensitive:`"
+                    );
+                }
+                if let Some(why) = key.refuses(text) {
+                    anyhow::bail!("`key:` cannot find {text:?}: {why}");
+                }
+                Ok(())
+            }
             Condition::Symbol(query) => {
                 if matches!(query.kind, Some(SymbolKind::Bind)) {
                     if query.args.is_some() {
@@ -346,6 +368,7 @@ impl Condition {
             source, compiled, ..
         } = self
             && compiled.is_none()
+            && !crate::yara_engine::sources::decodes_in_condition(source)
         {
             let mut compiler = yara_x::Compiler::new();
             compiler.new_namespace("inline");

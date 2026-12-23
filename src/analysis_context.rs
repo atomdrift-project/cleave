@@ -90,6 +90,16 @@ pub struct AnalysisContext<'a> {
     /// A YARA scan of `content` run beside the parse, until the engine takes
     /// it.
     yara_ahead: std::sync::Mutex<Option<YaraAhead>>,
+    /// The raw-content gate of `content` swept beside the parse, until the
+    /// evaluation takes it.
+    raw_gate_ahead: std::sync::Mutex<Option<RawGateAhead>>,
+}
+
+/// A raw-content gate sweep and the file type it was swept as.
+#[derive(Debug)]
+struct RawGateAhead {
+    file_type: crate::composite_rules::FileType,
+    hits: crate::capabilities::indexes::RawGateHits,
 }
 
 /// A YARA scan and the file-type buckets it ran over.
@@ -145,7 +155,44 @@ impl<'a> AnalysisContext<'a> {
             content,
             parsed,
             yara_ahead: std::sync::Mutex::new(None),
+            raw_gate_ahead: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Hold the raw-content gate `hits` of this context's bytes, swept as a
+    /// file of `file_type` beside the parse, for the evaluation to take in
+    /// place of its own.
+    pub(crate) fn hold_raw_gate(
+        &self,
+        file_type: crate::composite_rules::FileType,
+        hits: crate::capabilities::indexes::RawGateHits,
+    ) {
+        *self
+            .raw_gate_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(RawGateAhead { file_type, hits });
+    }
+
+    /// The gate held for `data` as a file of `file_type`: `None` unless
+    /// `data` is this context's bytes and the type is the one swept, since
+    /// which traits the gate indexes depends on both. Taken once.
+    pub(crate) fn take_raw_gate(
+        &self,
+        data: &[u8],
+        file_type: &crate::composite_rules::FileType,
+    ) -> Option<crate::capabilities::indexes::RawGateHits> {
+        if !std::ptr::eq(data, self.content) {
+            return None;
+        }
+        let mut held = self
+            .raw_gate_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.as_ref()?.file_type != *file_type {
+            return None;
+        }
+        held.take().map(|ahead| ahead.hits)
     }
 
     /// Hold a YARA `scan` of this context's bytes over the `filters` buckets,

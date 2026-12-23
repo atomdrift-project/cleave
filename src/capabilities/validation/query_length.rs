@@ -55,7 +55,7 @@ pub(crate) fn find_long_queries(
     composites: &[CompositeTrait],
     warnings: &mut Vec<String>,
 ) {
-    let mut check = |kind: &str, id: &str, defined_in: &Path, place: &str, leg: &Condition| {
+    each_leg(traits, composites, |kind, id, defined_in, place, leg| {
         let Some((body, label)) = query_body(leg) else {
             return;
         };
@@ -79,8 +79,17 @@ pub(crate) fn find_long_queries(
              with `near_lines:` where position matters). The rewrite need not match exactly \
              what the query did, only enough to keep out false positives."
         ));
-    };
+    });
+}
 
+/// Call `check` with every condition a rule lists, the rule's kind, id and
+/// file, and the list it sits in: a trait's `if:`, `unless:` and `downgrade:`
+/// legs, and a composite's `all:`, `any:`, `unless:` and `downgrade:` legs.
+pub(super) fn each_leg(
+    traits: &[TraitDefinition],
+    composites: &[CompositeTrait],
+    mut check: impl FnMut(&str, &str, &Path, &str, &Condition),
+) {
     for t in traits {
         let mut leg = |place, condition| check("trait", &t.id, &t.defined_in, place, condition);
         leg("if:", &t.r#if);

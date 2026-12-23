@@ -811,7 +811,10 @@ impl StringMatchIndex {
         strings: &[&StringInfo],
         native_len: usize,
     ) -> (FxHashSet<usize>, FxHashMap<usize, Vec<u32>>) {
-        let mut candidates = FxHashSet::default();
+        /// Strings swept per job. A list holds ascending indices whichever
+        /// job found them, so the spans only have to be joined in order.
+        const SPAN: usize = 4096;
+
         let mut lists: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
         let mut full: FxHashSet<usize> = FxHashSet::default();
         let cap = native_len / 2 + 64;
@@ -821,48 +824,80 @@ impl StringMatchIndex {
             (self.atom_ci_automaton.as_ref(), &self.atom_ci_to_traits),
         ];
         if automata.iter().any(|(ac, _)| ac.is_some()) {
-            // One pattern can hit many times inside one string (every URL
-            // carries `http`): remember the last string each pattern was
-            // seen in and map it to its traits once per string.
-            let mut last_seen: [Vec<u32>; 2] = [
-                vec![u32::MAX; self.atom_cs_to_traits.len()],
-                vec![u32::MAX; self.atom_ci_to_traits.len()],
-            ];
-            for (i, &string_info) in strings.iter().enumerate() {
-                let value = string_info.value.as_str();
-                for (k, (ac, to_traits)) in automata.iter().enumerate() {
-                    let Some(ac) = ac else { continue };
-                    let seen = &mut last_seen[k];
-                    for mat in ac.find_overlapping_iter(value) {
-                        let pattern_idx = mat.pattern().as_usize();
-                        if seen[pattern_idx] == i as u32 {
-                            continue;
-                        }
-                        seen[pattern_idx] = i as u32;
-                        for &trait_idx in &to_traits[pattern_idx] {
-                            if full.contains(&trait_idx) {
+            // The lists of the strings from `first` on, and the traits whose
+            // list outgrew the cap among them.
+            let sweep = |first: usize, span: &[&StringInfo]| {
+                let mut lists: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
+                let mut full: FxHashSet<usize> = FxHashSet::default();
+                // One pattern can hit many times inside one string (every URL
+                // carries `http`): remember the last string each pattern was
+                // seen in and map it to its traits once per string.
+                let mut last_seen: [Vec<u32>; 2] = [
+                    vec![u32::MAX; self.atom_cs_to_traits.len()],
+                    vec![u32::MAX; self.atom_ci_to_traits.len()],
+                ];
+                for (i, &string_info) in (first..).zip(span) {
+                    let value = string_info.value.as_str();
+                    for (k, (ac, to_traits)) in automata.iter().enumerate() {
+                        let Some(ac) = ac else { continue };
+                        let seen = &mut last_seen[k];
+                        for mat in ac.find_overlapping_iter(value) {
+                            let pattern_idx = mat.pattern().as_usize();
+                            if seen[pattern_idx] == i as u32 {
                                 continue;
                             }
-                            let list = match lists.entry(trait_idx) {
-                                std::collections::hash_map::Entry::Vacant(v) => {
-                                    candidates.insert(trait_idx);
-                                    v.insert(Vec::new())
+                            seen[pattern_idx] = i as u32;
+                            for &trait_idx in &to_traits[pattern_idx] {
+                                if full.contains(&trait_idx) {
+                                    continue;
                                 }
-                                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                            };
-                            if i < native_len && list.last() != Some(&(i as u32)) {
-                                list.push(i as u32);
-                                if list.len() > cap {
-                                    lists.remove(&trait_idx);
-                                    full.insert(trait_idx);
+                                let list = lists.entry(trait_idx).or_default();
+                                if i < native_len && list.last() != Some(&(i as u32)) {
+                                    list.push(i as u32);
+                                    if list.len() > cap {
+                                        lists.remove(&trait_idx);
+                                        full.insert(trait_idx);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                (lists, full)
+            };
+            if strings.len() >= 2 * SPAN && crate::rayon_nest::inner_work_parallel() {
+                use rayon::prelude::*;
+                let spans: Vec<_> = strings
+                    .par_chunks(SPAN)
+                    .enumerate()
+                    .map(|(n, span)| sweep(n * SPAN, span))
+                    .collect();
+                for (span_lists, span_full) in spans {
+                    for trait_idx in span_full {
+                        lists.remove(&trait_idx);
+                        full.insert(trait_idx);
+                    }
+                    for (trait_idx, found) in span_lists {
+                        if full.contains(&trait_idx) {
+                            continue;
+                        }
+                        let list = lists.entry(trait_idx).or_default();
+                        list.extend(found);
+                        if list.len() > cap {
+                            lists.remove(&trait_idx);
+                            full.insert(trait_idx);
+                        }
+                    }
+                }
+            } else {
+                (lists, full) = sweep(0, strings);
             }
         }
 
+        // A trait with a list, or one whose list outgrew the cap, had an
+        // atom in some string.
+        let mut candidates = full;
+        candidates.extend(lists.keys().copied());
         candidates.extend(self.regex_traits_without_atoms.iter().copied());
         (candidates, lists)
     }

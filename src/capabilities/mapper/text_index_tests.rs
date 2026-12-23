@@ -162,8 +162,10 @@ fn the_classification_covers_every_trait_whatever_was_indexed() {
     assert_eq!(kinds.string_match_index.total_patterns, 0, "no automaton");
 }
 
+/// The types met past the limit share the index over every trait, and a
+/// type indexed before it keeps its own.
 #[test]
-fn many_file_types_share_the_index_over_every_trait() {
+fn file_types_past_the_limit_share_the_index_over_every_trait() {
     let mapper = mapper();
     let types = [
         RuleFileType::Pe,
@@ -179,5 +181,7 @@ fn many_file_types_share_the_index_over_every_trait() {
     let next = mapper.text_indexes(types[MAX_TYPE_TEXT_INDEXES]);
     let all = mapper.text_indexes.all.get().expect("built past the limit");
     assert!(Arc::ptr_eq(&next, all));
-    assert!(Arc::ptr_eq(&mapper.text_indexes(RuleFileType::Pe), all));
+    let own = mapper.text_indexes(RuleFileType::Pe);
+    assert!(!Arc::ptr_eq(&own, all));
+    assert!(Arc::ptr_eq(&own, &mapper.text_indexes(RuleFileType::Pe)));
 }

@@ -206,7 +206,7 @@ pub const VARIABLES: &[Variable] = &[
     var(
         "CLEAVE_AST_BATCH",
         Tuning,
-        "0 evaluates syntax-tree queries one at a time.",
+        "1 answers a file's syntax-tree queries in one shared walk instead of one at a time.",
     ),
     var(
         "CLEAVE_AST_ANCHORS",

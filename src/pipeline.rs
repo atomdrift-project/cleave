@@ -803,7 +803,7 @@ fn cached_report(
         options,
         engine.settings(),
         &path_string,
-        Some(engine.rules().as_ref()),
+        || Some(engine.rules().as_ref()),
     ) {
         report.analysis_timestamp = Some(chrono::Utc::now());
         report.cache_hit = true;
@@ -816,7 +816,7 @@ fn cached_report(
         options,
         engine.settings(),
         &path_string,
-        Some(engine.rules().as_ref()),
+        || Some(engine.rules().as_ref()),
     )?;
     tracing::debug!(sha256, "analysis cache hit (file, cross-context)");
     Some(report_from_file_analysis(fa, path_string))

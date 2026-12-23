@@ -71,8 +71,14 @@ impl ArchiveAnalyzer {
             let mut pyarmor = pyarmor_members::Collector::default();
             let mut rc4 = (report.target.file_type == FileType::ApkAndroid.report_file_type())
                 .then(rc4_members::Collector::default);
+            let mut ahead = super::super::read_ahead::MembersAhead::new(
+                scope,
+                data,
+                indexed_entries,
+                crate::rayon_nest::inner_work_parallel(),
+            );
 
-            for entry in indexed_entries {
+            for (index, entry) in indexed_entries.iter().enumerate() {
                 if self.is_cancelled() {
                     anyhow::bail!("Analysis cancelled during ZIP member read");
                 }
@@ -171,11 +177,8 @@ impl ArchiveAnalyzer {
                 // check trusted: a few KB of deflate can otherwise inflate to
                 // gigabytes in memory. A member that inflates past it keeps
                 // its declared bytes, as readers that trust the header do.
-                let (file_data, overran) = match super::super::zip::read_indexed_member_prefix(
-                    data,
-                    entry,
-                    uncompressed,
-                ) {
+                let super::super::read_ahead::MemberRead { read, sha256 } = ahead.read(index);
+                let (file_data, overran) = match read {
                     Ok(read) => read,
                     // A damaged stream (a hole a partial download left) costs
                     // the bytes past the damage, not the member or the archive.
@@ -218,7 +221,7 @@ impl ArchiveAnalyzer {
                 let logical_path = Path::new(&relative_path);
                 let file_type =
                     crate::analyzers::detect_file_type_from_data(logical_path, &file_data);
-                let sha256 = calculate_sha256(&file_data);
+                let sha256 = sha256.unwrap_or_else(|| calculate_sha256(&file_data));
                 let member = MemoryArchiveMember {
                     relative_path,
                     data: file_data.into(),

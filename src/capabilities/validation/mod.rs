@@ -31,6 +31,7 @@
 
 mod composite;
 mod constraints;
+mod decode_in_condition;
 mod directory_whitelist;
 mod duplicates;
 pub(crate) mod emitted;
@@ -41,6 +42,7 @@ mod query_length;
 pub(crate) mod regex_cost;
 mod rule_regexes;
 mod taxonomy;
+mod whole_file_hash;
 
 // Shared types used across validation modules
 pub(super) mod shared {
@@ -172,6 +174,7 @@ pub(crate) use composite::{
 };
 
 // Pattern quality checks
+pub(crate) use decode_in_condition::find_decoders_in_conditions;
 pub(crate) use patterns::{
     find_ast_function_call_should_use_symbol, find_backtracking_regex_patterns,
     find_brittle_path_patterns, find_incompatible_regex_features, find_literal_regex_patterns,
@@ -181,6 +184,7 @@ pub(crate) use patterns::{
 };
 pub(crate) use query_length::find_long_queries;
 pub(crate) use regex_cost::find_pathological_regex_patterns;
+pub(crate) use whole_file_hash::find_whole_file_hashes;
 
 // Taxonomy validation
 pub(crate) use directory_whitelist::validate_directory_structure;

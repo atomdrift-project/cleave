@@ -1084,6 +1084,29 @@ pub(crate) const VALIDATOR_SPECS: &[ValidatorSpec] = &[
               structural relationship no native trait expresses.",
     },
     ValidatorSpec {
+        id: "whole-file-hash",
+        category: ValidatorCategory::Quality,
+        display_id: "file-hash",
+        description: "YARA `source:` digests the whole file (`hash.sha256(0, filesize)`): YARA \
+                      reads every byte of every file the rule covers to compute a digest the \
+                      scanner already has.",
+        fix: "Name the file with `type: value`, `path: file.sha256` and `exact:` (`regex:` for \
+              several digests). An MD5 or SHA-1 has no native form: look the file up and use \
+              its SHA-256.",
+    },
+    ValidatorSpec {
+        id: "decode-in-condition",
+        category: ValidatorCategory::Quality,
+        display_id: "yara-decode",
+        description: "YARA `source:` decodes in its condition: it loops over bytes it reads \
+                      with `uint8()` and XORs or shifts them. YARA interprets that one byte at \
+                      a time wherever the rule's strings match, so the scanner does not run \
+                      the rule and it matches nothing.",
+        fix: "Match the decoded text with `type: encoded`: the string extractor decodes \
+              Base64, XOR and keystream text once per file. For a packed script, have an \
+              unpacker rebuild the stage and match that.",
+    },
+    ValidatorSpec {
         id: "ast-text-call-performance",
         category: ValidatorCategory::Policy,
         display_id: "ast-call",

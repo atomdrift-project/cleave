@@ -1274,6 +1274,12 @@ pub(crate) struct RawQuery {
 pub(crate) struct EncodedQuery {
     #[serde(default)]
     pub encoding: Option<EncodingSpec>,
+    /// On a trait's `if:` with `exact:`, `substr:` or `word:`: the text is
+    /// also sought in the file's bytes under an unknown XOR key of this
+    /// schedule, and the string it is in decoded (see
+    /// [`crate::capabilities::keyed_text`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<crate::capabilities::keyed_text::KeySchedule>,
     #[serde(default)]
     pub exact: Option<String>,
     #[serde(default)]

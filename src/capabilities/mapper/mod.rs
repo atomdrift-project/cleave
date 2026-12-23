@@ -28,6 +28,9 @@ use std::sync::{Arc, OnceLock};
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod absent_needle_tests;
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod byte_sweeps_tests;
+#[cfg(test)]
 mod compiled_text_tests;
 mod content_signature;
 #[cfg(test)]
@@ -119,18 +122,21 @@ impl TextIndexes {
     }
 }
 
-/// Where a mapper keeps its [`TextIndexes`]: one over every trait, or one
-/// per file type until a process has met [`MAX_TYPE_TEXT_INDEXES`] types.
+/// Where a mapper keeps its [`TextIndexes`]: one per file type for the first
+/// [`MAX_TYPE_TEXT_INDEXES`] types a process meets, and one over every trait
+/// for the types after them.
 #[derive(Debug, Default)]
 pub(super) struct TextIndexSlots {
     all: OnceLock<Arc<TextIndexes>>,
     by_type: parking_lot::RwLock<rustc_hash::FxHashMap<RuleFileType, Arc<TextIndexes>>>,
+    /// The types [`CapabilityMapper::warm_text_indexes`] has been asked for.
+    warmed: parking_lot::Mutex<rustc_hash::FxHashSet<RuleFileType>>,
 }
 
-/// Most file types a mapper indexes one by one before it builds the index
-/// over every trait instead. A one-file run meets one or two types and saves
-/// most of the build; a scan meeting many would hold the patterns rules share
-/// across types once per type (rules average ~5 types each).
+/// Most file types a mapper indexes one by one; a type met after them reads
+/// the index over every trait. A one-file run meets one or two types and
+/// saves most of the build; a scan meeting many would hold the patterns rules
+/// share across types once per type (rules average ~5 types each).
 const MAX_TYPE_TEXT_INDEXES: usize = 4;
 
 impl MatchIndexes {
@@ -362,6 +368,9 @@ pub struct CapabilityMapper {
     /// gate reads this to decide which members must keep their flattened
     /// `kv` after folding (see `shared_resources`).
     pub(super) kv_sibling_basenames: Arc<OnceLock<std::collections::BTreeSet<String>>>,
+    /// The texts the loaded rules seek under a key (`key:` on a trait's
+    /// `type: encoded`), built on first use and shared across clones.
+    pub(super) keyed_texts: Arc<OnceLock<crate::capabilities::keyed_text::KeyedTexts>>,
     /// Index of every trait id the loaded rules can reference (exact,
     /// short-suffix, or directory-prefix — mirroring `eval_trait`), computed
     /// once on first use. The member-fold early strip keeps any finding this
@@ -614,6 +623,14 @@ impl TraitRefIndex {
 }
 
 impl CapabilityMapper {
+    /// The content signature of trait `idx`, derived on first use: deriving
+    /// one parses the trait's regex, and a run that analyzes one file reads
+    /// only its type's traits, a fraction of the ~100k.
+    fn signature(&self, idx: usize) -> &content_signature::Requirement {
+        self.match_indexes().signatures[idx]
+            .get_or_init(|| content_signature::Requirement::of(self.rules.trait_def(idx)))
+    }
+
     /// The match indexes, built on first use from `trait_definitions`+`platforms`.
     ///
     /// Only the trait-matching (analysis) path calls this; composite evaluation
@@ -637,63 +654,6 @@ impl CapabilityMapper {
     /// one discards it — redundant CPU in a narrow window, in exchange for a shape
     /// in which no thread ever waits on another thread's build. `warm_indexes`
     /// collapses that window for callers that know they are about to fan out.
-    /// The string and symbol indexes for evaluating `file_type`: over every
-    /// trait once a fan-out built that ([`Self::warm_indexes`]) or the process
-    /// has indexed [`MAX_TYPE_TEXT_INDEXES`] types, else over just the traits
-    /// that can apply to `file_type`. Either gives every applicable trait the
-    /// same matches and evidence: searches are overlapping and caps are per
-    /// trait, so no pattern shadows another.
-    pub(super) fn text_indexes(&self, file_type: RuleFileType) -> Arc<TextIndexes> {
-        self.rules.note_file_type(file_type);
-        if let Some(all) = self.text_indexes.all.get() {
-            return Arc::clone(all);
-        }
-        {
-            let by_type = self.text_indexes.by_type.read();
-            if let Some(hit) = by_type.get(&file_type) {
-                return Arc::clone(hit);
-            }
-            if by_type.len() >= MAX_TYPE_TEXT_INDEXES {
-                drop(by_type);
-                return self.all_text_indexes();
-            }
-        }
-        // Built before any lock is taken, as in `match_indexes`: it fans out.
-        let built = Arc::new(TextIndexes::build(&self.rules, &self.platforms, &|idx| {
-            crate::composite_rules::FileType::rule_applies_to(
-                &self.rules.trait_def(idx).r#for,
-                file_type,
-            )
-        }));
-        Arc::clone(
-            self.text_indexes
-                .by_type
-                .write()
-                .entry(file_type)
-                .or_insert(built),
-        )
-    }
-
-    /// The string and symbol indexes over every trait.
-    pub(super) fn all_text_indexes(&self) -> Arc<TextIndexes> {
-        if let Some(all) = self.text_indexes.all.get() {
-            return Arc::clone(all);
-        }
-        let built = Arc::new(TextIndexes::build(&self.rules, &self.platforms, &|_| true));
-        let all = Arc::clone(self.text_indexes.all.get_or_init(|| built));
-        // Nothing reads the per-type ones from here on.
-        self.text_indexes.by_type.write().clear();
-        all
-    }
-
-    /// The content signature of trait `idx`, derived on first use: deriving
-    /// one parses the trait's regex, and a run that analyzes one file reads
-    /// only its type's traits, a fraction of the ~100k.
-    fn signature(&self, idx: usize) -> &content_signature::Requirement {
-        self.match_indexes().signatures[idx]
-            .get_or_init(|| content_signature::Requirement::of(self.rules.trait_def(idx)))
-    }
-
     pub(super) fn match_indexes(&self) -> &MatchIndexes {
         // Fast path: already built.
         if let Some(built) = self.indexes.get() {
@@ -1169,6 +1129,30 @@ impl CapabilityMapper {
         })
     }
 
+    /// The texts the loaded rules seek under a key: every trait whose `if:`
+    /// is `type: encoded` with `key:`.
+    pub(crate) fn keyed_texts(&self) -> &crate::capabilities::keyed_text::KeyedTexts {
+        use crate::composite_rules::{Condition, EncodedQuery};
+        self.keyed_texts.get_or_init(|| {
+            // The traits held: a subset of the rules seeks what it can match.
+            let sought = self.rules.loaded_traits().filter_map(|(_, rule)| {
+                let Condition::Encoded(EncodedQuery {
+                    key: Some(key),
+                    exact,
+                    substr,
+                    word,
+                    ..
+                }) = &rule.r#if
+                else {
+                    return None;
+                };
+                let text = exact.as_ref().or(substr.as_ref()).or(word.as_ref())?;
+                Some((*key, text.as_str(), rule.r#for.as_slice()))
+            });
+            crate::capabilities::keyed_text::KeyedTexts::new(sought)
+        })
+    }
+
     /// The lowercased sibling basenames the loaded rule set can read via
     /// `<filename>::` kv paths — the only member basenames whose flattened
     /// `kv` is consulted after the member folds into its container.
@@ -1527,6 +1511,13 @@ pub(crate) struct RegexCandidateStrings {
     pub native_len: usize,
 }
 
+/// Whether the prefilters of the file `binary_data` are built side by side:
+/// from a megabyte, when this thread may hand work to the pool. Below that
+/// each is done before a second thread could take another.
+pub(super) fn prefilters_side_by_side(binary_data: &[u8]) -> bool {
+    binary_data.len() >= 1 << 20 && crate::rayon_nest::inner_work_parallel()
+}
+
 pub(super) fn build_string_prefilter(
     index: &StringMatchIndex,
     file_type: &RuleFileType,
@@ -1577,17 +1568,25 @@ pub(super) fn build_string_prefilter(
     let pseudo_strings = build_string_pseudo_entries(report);
     let all_strings: Vec<&crate::types::StringInfo> =
         report.strings.iter().chain(pseudo_strings.iter()).collect();
-    let (matched, evidence) = if index.has_patterns() {
-        index.find_matches_with_evidence(&all_strings)
-    } else {
-        (
-            rustc_hash::FxHashSet::default(),
-            rustc_hash::FxHashMap::default(),
-        )
+    let matches = || {
+        if index.has_patterns() {
+            index.find_matches_with_evidence(&all_strings)
+        } else {
+            Default::default()
+        }
     };
-    let t_lists = std::time::Instant::now();
-    let (regex_candidates, lists) =
-        index.find_regex_candidate_strings(&all_strings, report.strings.len());
+    let candidates = || {
+        let t_lists = std::time::Instant::now();
+        let lists = index.find_regex_candidate_strings(&all_strings, report.strings.len());
+        (lists, t_lists.elapsed())
+    };
+    // Two sweeps of the same strings, each into a set of its own.
+    let ((matched, evidence), ((regex_candidates, lists), lists_elapsed)) =
+        if prefilters_side_by_side(binary_data) {
+            rayon::join(matches, candidates)
+        } else {
+            (matches(), candidates())
+        };
     let total_ms = t_prefilter.elapsed().as_millis();
     if total_ms >= 100 {
         tracing::info!(
@@ -1595,7 +1594,7 @@ pub(super) fn build_string_prefilter(
             bytes = all_strings.iter().map(|s| s.value.len()).sum::<usize>(),
             lists = lists.len(),
             list_entries = lists.values().map(Vec::len).sum::<usize>(),
-            lists_ms = t_lists.elapsed().as_millis() as u64,
+            lists_ms = lists_elapsed.as_millis() as u64,
             total_ms = total_ms as u64,
             "slow string prefilter"
         );
@@ -1763,6 +1762,7 @@ pub(crate) mod loader_yaml;
 pub(crate) mod lookup;
 pub(crate) mod store;
 pub(crate) mod tables;
+mod text_indexes;
 
 pub(super) use helpers::flags;
 

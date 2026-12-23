@@ -232,6 +232,7 @@ fn create_encoded_substr(
     create_test_trait(
         id,
         Condition::Encoded(EncodedQuery {
+            key: None,
             exact: None,
             substr: Some(pattern.to_string()),
             regex: None,

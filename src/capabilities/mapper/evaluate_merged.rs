@@ -228,6 +228,23 @@ pub(crate) fn raw_gate_plan_with_source_cap(
 }
 
 impl super::CapabilityMapper {
+    /// The raw-content gate of a binary too large for [`raw_gate_plan`],
+    /// by presence alone, for a caller with a core idle while the binary is
+    /// parsed. Swept there it costs the evaluation nothing and spares it
+    /// every content regex whose atom is absent: on a 43 MB library that
+    /// halved the evaluation's work, where the same sweep made within the
+    /// evaluation costs what it saves.
+    pub(crate) fn sweep_raw_gate(
+        &self,
+        binary_data: &[u8],
+        file_type: &RuleFileType,
+    ) -> Option<crate::capabilities::indexes::RawGateHits> {
+        let index = &self.match_indexes().raw_content_regex_index;
+        index
+            .has_patterns()
+            .then(|| index.find_matches_detailed(binary_data, file_type, false))
+    }
+
     /// Pre-compute raw content regex matches once for the binary.
     /// This is expensive (converts entire binary to string and runs regex set)
     /// so we do it once and pass to all trait evaluation calls.
@@ -327,6 +344,28 @@ impl super::CapabilityMapper {
         // Detect file type once
         let file_type = self.evaluation_file_type(report, binary_data.len());
 
+        // Text the rules seek under a key is decoded before anything reads
+        // the file's strings, so that every rule matches it as it reads.
+        let keyed = self.keyed_texts();
+        if !keyed.is_empty() {
+            for found in keyed.decode(binary_data, file_type) {
+                let known = |known: &crate::types::StringInfo| {
+                    known.offset == Some(found.offset) && !known.encoding_chain.is_empty()
+                };
+                if !report.strings.iter().any(known) {
+                    report.strings.push(crate::types::StringInfo {
+                        value: found.text.into(),
+                        offset: Some(found.offset),
+                        encoding: "utf8".into(),
+                        string_type: None,
+                        section: None,
+                        encoding_chain: vec!["xor".into()],
+                        fragments: None,
+                    });
+                }
+            }
+        }
+
         // Build section map ONCE for location-constrained matching.
         // Skip parsing for files that don't have sections (saves ~100ms per file).
         let file_size = binary_data.len() as u64;
@@ -368,13 +407,19 @@ impl super::CapabilityMapper {
             }
         }
 
-        // Use precomputed regex matches if provided, otherwise compute now
+        // Use precomputed regex matches if provided, then a sweep made
+        // beside the parse, otherwise compute now
         let mut raw_regex_hits = precomputed_raw_regex.unwrap_or_else(|| {
-            self.precompute_raw_regex_matches(
-                binary_data,
-                &file_type,
-                file_type.uses_raw_text_search_in(report),
-            )
+            let ahead = analysis
+                .filefacts
+                .and_then(|ctx| ctx.take_raw_gate(binary_data, &file_type));
+            ahead.map(Some).unwrap_or_else(|| {
+                self.precompute_raw_regex_matches(
+                    binary_data,
+                    &file_type,
+                    file_type.uses_raw_text_search_in(report),
+                )
+            })
         });
         // The gate scanned raw bytes, but `type: text` also matches decoded
         // string layers (base64/xor chains — `eval_text`'s second pass). A
@@ -465,36 +510,50 @@ impl super::CapabilityMapper {
         let t_strings = std::time::Instant::now();
 
         let text = self.text_indexes(file_type);
-        let string_prefilter = super::build_string_prefilter(
-            &text.string_match_index,
-            &file_type,
-            binary_data,
-            report,
-        );
+        let shared: &AnalysisReport = report;
+        let prefilter_strings = || {
+            super::build_string_prefilter(&text.string_match_index, &file_type, binary_data, shared)
+        };
+        // Run symbol matching ONCE. The haystack spans import/export symbol
+        // tables and every source-AST projection (calls, members, binds,
+        // identifiers) so `kind: member`/`bind`/`identifier` traits become
+        // candidates on pure-source files that carry no imports/exports.
+        let prefilter_symbols = || {
+            let all_symbols = super::build_all_symbols(shared);
+            let symbol_matched_traits = if all_symbols.is_empty() {
+                FxHashSet::default()
+            } else {
+                text.symbol_match_index.find_matches(&all_symbols)
+            };
+            (
+                symbol_matched_traits,
+                text.literal_match_index.find_candidates(shared),
+            )
+        };
+        let prefilter_hex = || {
+            (!text.hex_match_index.is_empty())
+                .then(|| text.hex_match_index.find_matches(binary_data))
+        };
+        // Each reads the report and the bytes and writes a set of its own. On
+        // a large file the string sweeps and the hex sweep are the longest,
+        // so all of them run side by side: the strings' two inside
+        // `build_string_prefilter`.
+        let (string_prefilter, ((symbol_matched_traits, literal_candidates), hex_matched_traits)) =
+            if super::prefilters_side_by_side(binary_data) {
+                rayon::join(prefilter_strings, || {
+                    rayon::join(prefilter_symbols, prefilter_hex)
+                })
+            } else {
+                (prefilter_strings(), (prefilter_symbols(), prefilter_hex()))
+            };
         let string_matched_traits = string_prefilter.matched;
         let cached_evidence = string_prefilter.evidence;
         let regex_candidates = string_prefilter.regex_candidates;
         let regex_candidate_strings = string_prefilter.regex_candidate_strings;
         let source_text_prefiltered = string_prefilter.source_text_prefiltered;
-
-        // Run symbol matching ONCE. The haystack spans import/export symbol
-        // tables and every source-AST projection (calls, members, binds,
-        // identifiers) so `kind: member`/`bind`/`identifier` traits become
-        // candidates on pure-source files that carry no imports/exports.
-        let all_symbols = super::build_all_symbols(report);
-        let symbol_matched_traits = if all_symbols.is_empty() {
-            FxHashSet::default()
-        } else {
-            text.symbol_match_index.find_matches(&all_symbols)
-        };
-        let literal_candidates = text.literal_match_index.find_candidates(report);
-        let hex_matched_traits = if text.hex_match_index.is_empty() {
-            None
-        } else {
-            Some(text.hex_match_index.find_matches(binary_data))
-        };
         let file_signatures = std::sync::OnceLock::new();
         let eval_bits = std::sync::OnceLock::new();
+        let file_caches = crate::composite_rules::context::FileEvalCaches::default();
 
         let _d_strings = t_strings.elapsed();
 
@@ -530,7 +589,9 @@ impl super::CapabilityMapper {
             literal_candidates: Some(&literal_candidates),
             hex_matched_traits: hex_matched_traits.as_ref(),
             file_signatures: &file_signatures,
+            raw_signature: None,
             eval_bits: &eval_bits,
+            file_caches: &file_caches,
             arch_ranges,
             ast_kind_cache,
             source_text_prefiltered,

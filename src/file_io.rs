@@ -53,6 +53,40 @@ pub enum FileData {
     Shared(Bytes),
 }
 
+/// A file's bytes with the SHA-256 of exactly those bytes.
+///
+/// A caller that needs the digest before the analysis, to look the file up
+/// in a cache of its own, reads the file here and hands the read to
+/// [`crate::analyze_file_read`]: the file is then read and hashed once, not
+/// once by each. The digest is never taken apart from the bytes it is of,
+/// since a file can change between two reads.
+#[derive(Debug)]
+pub struct FileRead {
+    pub(crate) data: FileData,
+    pub(crate) sha256: String,
+}
+
+impl FileRead {
+    /// Read and hash the file at `path`.
+    ///
+    /// # Errors
+    /// When the file cannot be read.
+    pub fn open(path: &Path) -> Result<Self> {
+        let data = read_file_smart(path)?;
+        let sha256 = data.sha256().map_or_else(
+            || crate::analyzers::utils::calculate_sha256(data.as_slice()),
+            str::to_owned,
+        );
+        Ok(Self { data, sha256 })
+    }
+
+    /// Hex SHA-256 of the file as read.
+    #[must_use]
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
 impl FileData {
     /// Get the data as a byte slice
     #[must_use]
@@ -512,6 +546,23 @@ mod tests {
             data.sha256(),
             Some(crate::analyzers::utils::calculate_sha256(&file).as_str())
         );
+    }
+
+    #[test]
+    fn a_read_carries_the_digest_of_its_own_bytes() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(b"first contents").unwrap();
+        temp_file.flush().unwrap();
+        let read = FileRead::open(temp_file.path()).unwrap();
+        // The file changes after the read: the read keeps what it hashed.
+        temp_file.write_all(b", then more").unwrap();
+        temp_file.flush().unwrap();
+        assert_eq!(read.data.as_slice(), b"first contents");
+        assert_eq!(
+            read.sha256(),
+            crate::analyzers::utils::calculate_sha256(b"first contents")
+        );
+        assert!(FileRead::open(&temp_file.path().join("missing")).is_err());
     }
 
     #[test]

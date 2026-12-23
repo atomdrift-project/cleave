@@ -246,7 +246,7 @@ fn byte_identical_twins_keep_their_own_rows() {
         &opts,
         &settings_of(&opts),
         "/t/sample.cmd",
-        None,
+        || None,
     );
     let got_bat = report_cache_lookup(
         sha,
@@ -254,7 +254,7 @@ fn byte_identical_twins_keep_their_own_rows() {
         &opts,
         &settings_of(&opts),
         "/t/sample.bat",
-        None,
+        || None,
     );
     assert_eq!(
         got_cmd.map(|r| r.target.path).as_deref(),
@@ -280,7 +280,7 @@ fn incomplete_reports_are_not_cached() {
     let settings = settings_of(&opts);
     let revision = ambient_traits_revision();
     let lookup = |sha: &str, report: &AnalysisReport| {
-        report_cache_lookup(sha, "elf", &opts, &settings, &report.target.path, None)
+        report_cache_lookup(sha, "elf", &opts, &settings, &report.target.path, || None)
     };
 
     for (n, gap) in [
@@ -340,7 +340,7 @@ fn store_keys_on_the_traits_the_analysis_ran_under() {
             &opts,
             &settings_of(&opts),
             "/test/sample.bin",
-            None
+            || None
         )
         .is_none(),
         "a report evaluated under the pre-reload traits was served to a \
@@ -495,7 +495,7 @@ fn a_named_file_without_rules_requires_its_original_path() {
     let opts = AnalysisOptions::default();
     let settings = settings_of(&opts);
     let lookup = |sha: &str, file_type: &str, path: &str| {
-        named_file_report_lookup(sha, file_type, &opts, &settings, path, None)
+        named_file_report_lookup(sha, file_type, &opts, &settings, path, || None)
     };
     let first = "/t/installer.dmg";
     assert!(lookup(sha, "dmg", first).is_none(), "nothing stored yet");
@@ -569,7 +569,7 @@ fn a_named_file_cache_checks_filename_rules_before_reuse() {
         ambient_traits_revision(),
     );
     let lookup =
-        |name| named_file_report_lookup(sha, "javascript", &opts, &settings, name, Some(&rules));
+        |name| named_file_report_lookup(sha, "javascript", &opts, &settings, name, || Some(&rules));
     assert!(lookup(path).is_some());
     assert!(lookup("/mail/invoice.js").is_none());
     assert!(lookup("/other/invoice.pdf.js").is_some());
@@ -587,7 +587,7 @@ fn a_member_report_stays_bound_to_its_path() {
     ]);
     let own = ["pkg/installer.dmg", "pkg/installer.dmg##base64"];
     let adopted = |files: &[&str], to: &str| {
-        cached_report_under(report_with("member", files[0], files), to, Some(&rules))
+        cached_report_under(report_with("member", files[0], files), to, || Some(&rules))
     };
     assert!(adopted(&own, "pkg/installer(1).dmg").is_none());
     assert!(adopted(&own, "pkg/vendor/installer.dmg").is_none());
@@ -599,7 +599,7 @@ fn a_member_report_stays_bound_to_its_path() {
         ["lib/installer.dmg", "lib/installer.dmg##base64"]
     );
     // Without rules there is no telling, so only the same path is served.
-    let unruled = |to: &str| cached_report_under(report_with("member", own[0], &own), to, None);
+    let unruled = |to: &str| cached_report_under(report_with("member", own[0], &own), to, || None);
     assert!(unruled("lib/installer.dmg").is_none());
     assert!(unruled(own[0]).is_some());
 
@@ -618,15 +618,15 @@ fn a_member_report_stays_bound_to_its_path() {
 fn cached_negative_results_require_an_origin() {
     let mut file = test_file_analysis("path-origin", "rust");
     file.path.clear();
-    assert!(cached_file_under(file.clone(), "build.rs", None).is_none());
+    assert!(cached_file_under(file.clone(), "build.rs", || None).is_none());
     file.path = "build.rs".to_string();
-    assert!(cached_file_under(file, "build.rs", None).is_some());
+    assert!(cached_file_under(file, "build.rs", || None).is_some());
 
     let mut report = test_report("path-origin");
     report.target.path.clear();
-    assert!(cached_report_under(report.clone(), "build.rs", None).is_none());
+    assert!(cached_report_under(report.clone(), "build.rs", || None).is_none());
     report.target.path = "build.rs".to_string();
-    assert!(cached_report_under(report, "build.rs", None).is_some());
+    assert!(cached_report_under(report, "build.rs", || None).is_some());
 }
 
 #[test]
@@ -645,7 +645,7 @@ fn file_cache_rejects_archive_roots_even_without_retained_members() {
                 &options,
                 &settings_of(&options),
                 &report.target.path,
-                None
+                || None
             )
             .is_none()
         );

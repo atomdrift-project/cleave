@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_SCRIPTS: usize = 100;
-const MAX_STEP_INTERP_SNIPPETS: usize = 4;
+const MAX_STEP_INTERP_SNIPPETS: usize = 16;
 const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 10 * 1024 * 1024;
 

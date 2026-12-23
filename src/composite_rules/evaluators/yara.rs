@@ -718,9 +718,18 @@ fn anchored_hex_matches(
     }
     for atom in atoms {
         // Starts are constrained by the location range; matching bytes may
-        // extend beyond its end, just as in the unanchored verifier.
+        // extend beyond its end, just as in the unanchored verifier. A hit
+        // that ends past `reach` begins too late for any start in the range,
+        // so the search stops there: nine atoms absent from a 43 MB library's
+        // `.rodata` were each searched for to the end of the file, 90 ms on
+        // one thread that the rest of the evaluation waited for.
+        let reach = search_end
+            .saturating_add(atom.prefix_max)
+            .saturating_add(atom.bytes.len())
+            .saturating_sub(1)
+            .min(data.len());
         let finder = memchr::memmem::Finder::new(atom.bytes);
-        for offset in finder.find_iter(&data[search_start..]) {
+        for offset in finder.find_iter(&data[search_start..reach]) {
             let abs_atom = search_start + offset;
             let Some(hi) = abs_atom.checked_sub(atom.prefix_min) else {
                 continue;

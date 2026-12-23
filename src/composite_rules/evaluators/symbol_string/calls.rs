@@ -61,10 +61,30 @@ pub(crate) fn eval_call<'a>(
     // A minified bundle holds tens of thousands of calls and meets thousands
     // of call rules: a rule reads the calls its name selects, not every one.
     // A flow rule also matches a call's canonical target, which only the flow
-    // graph knows, and a rule with no name matches them all.
-    let named = !needs_flow && (exact.is_some() || substr.is_some() || compiled_regex.is_some());
+    // graph knows, so it selects from the calls listed under either name. A
+    // rule with no name matches them all.
+    let named = exact.is_some() || substr.is_some() || compiled_regex.is_some();
     let selected = named.then(|| {
-        let sites = ctx.call_sites.get_or_init(|| call_sites(&view.symbols));
+        let sites = ctx
+            .call_sites
+            .get_or_init(|| crate::composite_rules::context::CallSites {
+                written: call_sites(&view.symbols, |_, _, _| None),
+                ..Default::default()
+            });
+        let sites = if needs_flow {
+            // Asked on every evaluation, as the loop below asks per call: a
+            // file with calls and no usable flow graph records that gap.
+            let flow = (!sites.written.is_empty()).then(|| flow(ctx)).flatten();
+            sites.resolved.get_or_init(|| {
+                call_sites(&view.symbols, |offset, target, argument_count| {
+                    flow_call(ctx, flow?, offset, target, argument_count)?
+                        .target
+                        .as_deref()
+                })
+            })
+        } else {
+            &sites.written
+        };
         let mut selected: Vec<usize> = match (exact, substr, compiled_regex.as_ref()) {
             (Some(e), _, _) => sites.get(e.as_str()).cloned().unwrap_or_default(),
             (_, Some(s), _) => sites_named(sites, |target| target.contains(s.as_str())),
@@ -72,6 +92,8 @@ pub(crate) fn eval_call<'a>(
             (None, None, None) => Vec::new(),
         };
         selected.sort_unstable();
+        // A call listed under both its names is still one call.
+        selected.dedup();
         selected
     });
     let symbols: Box<dyn Iterator<Item = &filefacts::Symbol>> = match &selected {
@@ -192,17 +214,34 @@ pub(crate) fn eval_call<'a>(
     }
 }
 
-/// A file's call symbols by written target, each list in symbol order.
-fn call_sites(symbols: &[filefacts::Symbol]) -> rustc_hash::FxHashMap<Box<str>, Vec<usize>> {
+/// A file's call symbols by written target, each list in symbol order. A call
+/// that `canonical` gives a second name (from its offset, written target and
+/// argument count) is listed under that one too.
+fn call_sites<'a>(
+    symbols: &[filefacts::Symbol],
+    canonical: impl Fn(Option<u64>, &str, usize) -> Option<&'a str>,
+) -> rustc_hash::FxHashMap<Box<str>, Vec<usize>> {
     let mut sites = rustc_hash::FxHashMap::<Box<str>, Vec<usize>>::default();
+    let mut list = |target: &str, i: usize| match sites.get_mut(target) {
+        Some(at) => at.push(i),
+        None => {
+            sites.insert(target.into(), vec![i]);
+        }
+    };
     for (i, sym) in symbols.iter().enumerate() {
-        if let filefacts::Symbol::Call { target, .. } = sym {
+        if let filefacts::Symbol::Call {
+            target,
+            args,
+            offset,
+            ..
+        } = sym
+        {
             let target = target.as_deref().unwrap_or("");
-            match sites.get_mut(target) {
-                Some(at) => at.push(i),
-                None => {
-                    sites.insert(target.into(), vec![i]);
-                }
+            list(target, i);
+            if let Some(canonical) = canonical(*offset, target, args.len())
+                && canonical != target
+            {
+                list(canonical, i);
             }
         }
     }

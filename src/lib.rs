@@ -198,7 +198,7 @@ pub use types::diff::{
 pub use types::traits_findings::{Evidence, Finding, FindingKind, Trait, TraitKind};
 
 // Re-export cache management functions
-pub use shared_resources::{reload_capability_mapper, set_skip_traits_override};
+pub use shared_resources::{preload_rules, reload_capability_mapper, set_skip_traits_override};
 
 mod scan;
 #[allow(clippy::wildcard_imports)]
@@ -478,6 +478,26 @@ pub struct AnalysisOptions {
     /// known-good file only while it is unchanged). Not part of the analysis
     /// cache key.
     pub skip_predicate: Option<SkipPredicate>,
+    /// Optional caller-supplied observer, told the report file type of each
+    /// archive member as its analysis begins: on whichever worker analyzes
+    /// it, once per member, so a type is named as often as it occurs. Lets a
+    /// caller ready what it keeps per type (the model that scores members of
+    /// that type) while the rest of the archive is analyzed. A member served
+    /// from a cache is not named. Not part of the analysis cache key.
+    pub member_types: Option<MemberTypes>,
+}
+
+/// Caller-supplied observer of archive member types (see
+/// [`AnalysisOptions::member_types`]). `Arc` so it is cheap to share across
+/// the rayon fan-out. A newtype so [`AnalysisOptions`] can keep deriving
+/// `Debug`.
+#[derive(Clone)]
+pub struct MemberTypes(pub Arc<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for MemberTypes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemberTypes(..)")
+    }
 }
 
 /// Caller-supplied "skip analysis of this file" predicate (see
@@ -743,6 +763,7 @@ impl Default for AnalysisOptions {
             phase: None,
             dedicated_pool: false,
             skip_predicate: None,
+            member_types: None,
         }
     }
 }
@@ -924,7 +945,21 @@ pub fn regex_store_usage() -> [(usize, usize, usize, u64); 2] {
 ///
 /// An `AnalysisReport` containing all extracted features, findings, and metrics.
 pub fn analyze_file<P: AsRef<Path>>(path: P, options: &AnalysisOptions) -> Result<AnalysisReport> {
-    analyze_path_under(path.as_ref(), options, &EngineFor::Options)
+    analyze_path_under(path.as_ref(), options, &EngineFor::Options, None)
+}
+
+/// [`analyze_file`] for a file the caller has already read: `read` is what
+/// [`file_io::FileRead::open`] returned for `path`, and the analysis is of
+/// those bytes under that digest, with no second read.
+///
+/// # Errors
+/// As [`analyze_file`].
+pub fn analyze_file_read<P: AsRef<Path>>(
+    path: P,
+    read: file_io::FileRead,
+    options: &AnalysisOptions,
+) -> Result<AnalysisReport> {
+    analyze_path_under(path.as_ref(), options, &EngineFor::Options, Some(read))
 }
 
 /// Where a single-file entry point gets its engine: one the caller holds, or
@@ -953,7 +988,7 @@ impl EngineFor<'_> {
                 options,
                 engine.settings(),
                 label,
-                Some(engine.rules().as_ref()),
+                || Some(engine.rules().as_ref()),
             ),
             Self::Options => analysis_cache::named_file_report_lookup(
                 sha256,
@@ -961,7 +996,7 @@ impl EngineFor<'_> {
                 options,
                 &shared_resources::settings_for_options(options),
                 label,
-                None,
+                || None,
             ),
         }?;
         report.analysis_timestamp = Some(chrono::Utc::now());
@@ -1005,21 +1040,27 @@ impl EngineFor<'_> {
 }
 
 /// Analyze the file at `path`: a cache lookup on its bytes first, then the
-/// full pipeline under the engine `source` provides.
+/// full pipeline under the engine `source` provides. `read` is the file as
+/// the caller already read it, when it did.
 pub(crate) fn analyze_path_under(
     path: &Path,
     options: &AnalysisOptions,
     source: &EngineFor<'_>,
+    read: Option<file_io::FileRead>,
 ) -> Result<AnalysisReport> {
     // Fast path: check the analysis cache before loading expensive resources.
     // SHA256 of the file is cheap (~1ms); loading CapabilityMapper + YARA is not (~800ms).
     // Keep the pre-read data to pass through on cache miss, avoiding a second read.
-    let (preloaded, precomputed_sha) = if path.is_file() {
-        let file_data = file_io::read_file_smart(path)?;
-        let sha256 = file_data.sha256().map_or_else(
-            || analyzers::utils::calculate_sha256(file_data.as_slice()),
-            str::to_owned,
-        );
+    let read = match read {
+        Some(read) => Some(read),
+        None if path.is_file() => Some(file_io::FileRead::open(path)?),
+        None => None,
+    };
+    let (preloaded, precomputed_sha) = if let Some(read) = read {
+        let file_io::FileRead {
+            data: file_data,
+            sha256,
+        } = read;
         let label = path.display().to_string();
         if let Some(mut report) =
             source.cached(file_data.as_slice(), &sha256, path, &label, options)

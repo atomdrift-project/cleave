@@ -595,6 +595,7 @@ fn eval_condition(
         ),
         Condition::Encoded(EncodedQuery {
             encoding,
+            key: _,
             exact,
             substr,
             regex,

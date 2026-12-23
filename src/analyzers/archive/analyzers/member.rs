@@ -127,7 +127,7 @@ impl ArchiveAnalyzer {
                 options,
                 &member_settings,
                 relative_path,
-                Some(self.engine.rules().as_ref()),
+                || Some(self.engine.rules().as_ref()),
             ) {
                 report.analysis_timestamp = Some(chrono::Utc::now());
                 tracing::debug!(
@@ -144,7 +144,7 @@ impl ArchiveAnalyzer {
                 options,
                 &member_settings,
                 relative_path,
-                Some(self.engine.rules().as_ref()),
+                || Some(self.engine.rules().as_ref()),
             ) {
                 let mut report = crate::report_from_file_analysis(fa, relative_path.to_string());
                 crate::restamp_path_derived_values(&mut report, Path::new(relative_path));
@@ -530,6 +530,15 @@ impl ArchiveAnalyzer {
             );
             return Ok(None);
         }
+        // A caller that readies something per member type hears of this one
+        // now, while the rest of the archive is still to analyze.
+        if let Some(seen) = self
+            .analysis_options
+            .as_deref()
+            .and_then(|options| options.member_types.as_ref())
+        {
+            (seen.0)(&file_type.report_file_type());
+        }
 
         if !file_type.is_archive()
             && let Some(ref yara_engine) = self.yara_engine
@@ -732,9 +741,36 @@ impl ArchiveAnalyzer {
                     });
                 let member_ctx = if let Some(yara) = yara_ahead {
                     let filters = file_type.yara_filetypes();
-                    let (ctx, scan) =
-                        rayon::join(open, || yara.scan_bytes(data, Some(filters.as_slice())));
+                    // The type's string and symbol indexes are built by the
+                    // first evaluation of the type, which is this member's
+                    // once it is parsed: built beside the parse instead, a
+                    // tenth of a second its evaluation does not wait for.
+                    // Its raw-content gate is swept there too: a binary
+                    // this large gets none within its evaluation, where the
+                    // sweep costs what it saves.
+                    let label = file_type.report_file_type();
+                    let (ctx, (scan, gate)) = rayon::join(open, || {
+                        rayon::join(
+                            || yara.scan_bytes(data, Some(filters.as_slice())),
+                            || {
+                                // The rules may still be loading. Only this
+                                // arm waits for them: the parse and the scan
+                                // need none, and an archive's first large
+                                // member otherwise started both late.
+                                let rules = self.engine.rules();
+                                let gate_type = rules.detect_file_type(&label);
+                                let ((), hits) = rayon::join(
+                                    || rules.warm_text_indexes(&label),
+                                    || rules.sweep_raw_gate(data, &gate_type),
+                                );
+                                hits.map(|hits| (gate_type, hits))
+                            },
+                        )
+                    });
                     ctx.hold_yara(filters, scan);
+                    if let Some((gate_type, hits)) = gate {
+                        ctx.hold_raw_gate(gate_type, hits);
+                    }
                     ctx
                 } else {
                     open()

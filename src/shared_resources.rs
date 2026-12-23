@@ -275,6 +275,28 @@ pub(crate) fn engine_for_scan_overlapped(
     start_loading(options, capability_mapper_with_options)
 }
 
+/// Start loading the rules an [`analyze_file`](crate::analyze_file) under
+/// `options` will use, with the indexes every analysis needs, and return at
+/// once.
+///
+/// For a process that analyzes one file and has other startup work first (a
+/// model to load, a cache to ask): the analysis joins this load and waits for
+/// it at its first use of the rules, so reading, unpacking and parsing the
+/// file run beside it. Every rule is loaded, never one file type's alone.
+///
+/// Does nothing once the rules are loaded or loading, or when `options` load
+/// rules of their own, which only the analysis itself can hold. A load that
+/// fails is reported by the analysis that joins it.
+pub fn preload_rules(options: &crate::AnalysisOptions) {
+    if loaded_capability_mapper().is_some() || skip_traits_requested() || !default_load(options) {
+        return;
+    }
+    if let Err(error) = crate::traits_repo::resolve_and_ensure() {
+        tracing::debug!(%error, "rules not ensured before loading; the loaders report it");
+    }
+    drop(CAPABILITY_MAPPER.start_or_join(true, WarmMode::Analysis, CapabilityMapper::try_new));
+}
+
 /// Start or join the process-wide single-flight load of the default mapper so
 /// concurrent analyses share one loader thread, one rayon pool, and one build
 /// instead of racing N copies in parallel.

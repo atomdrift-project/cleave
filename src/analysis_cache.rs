@@ -1427,14 +1427,16 @@ fn memo_key(sha256: &str, opts_hash: &str, traits_revision: i64) -> String {
 ///
 /// `rules` decide whether a hit cached under another path can be adopted for
 /// `path` (see [`cached_report_under`]); pass the rules this caller analyzes
-/// under.
-pub(crate) fn report_cache_lookup(
+/// under. They are asked only about such a hit: a miss must not wait for
+/// rules that are still loading (see [`named_file_report_lookup`]), or an
+/// archive's first members wait for them before they are read at all.
+pub(crate) fn report_cache_lookup<'r>(
     sha256: &str,
     file_type: &str,
     options: &AnalysisOptions,
     settings: &Settings,
     path: &str,
-    rules: Option<&CapabilityMapper>,
+    rules: impl FnOnce() -> Option<&'r CapabilityMapper>,
 ) -> Option<AnalysisReport> {
     cached_report_under(
         stored_report(sha256, file_type, options, settings)?,
@@ -1448,13 +1450,17 @@ pub(crate) fn report_cache_lookup(
 ///
 /// A content match can be reused under a different name only if the rules
 /// read equivalent path inputs. Without rules, accept only the original path.
-pub(crate) fn named_file_report_lookup(
+///
+/// `rules` is asked only about a match stored under another name. A miss,
+/// which is every lookup of a first scan, must not wait for rules that are
+/// still loading: the analysis reads and unpacks the file meanwhile.
+pub(crate) fn named_file_report_lookup<'r>(
     sha256: &str,
     file_type: &str,
     options: &AnalysisOptions,
     settings: &Settings,
     path: &str,
-    rules: Option<&CapabilityMapper>,
+    rules: impl FnOnce() -> Option<&'r CapabilityMapper>,
 ) -> Option<AnalysisReport> {
     cached_report_under(
         stored_report(sha256, file_type, options, settings)?,
@@ -1495,14 +1501,14 @@ fn stored_report(
 /// A content hit is not a verdict hit until every path input agrees. Reuse
 /// the same check as single-flight sharing, including decoded child paths.
 /// Without `rules` there is no way to tell, so only a same-path hit is used.
-fn cached_report_under(
+fn cached_report_under<'r>(
     mut report: AnalysisReport,
     path: &str,
-    rules: Option<&CapabilityMapper>,
+    rules: impl FnOnce() -> Option<&'r CapabilityMapper>,
 ) -> Option<AnalysisReport> {
     if report.target.path.is_empty()
         || !(report.target.path == path
-            || rules.is_some_and(|rules| {
+            || rules().is_some_and(|rules| {
                 crate::shared_resources::adopt_report_under(&mut report, path, rules)
             }))
     {
@@ -1512,16 +1518,16 @@ fn cached_report_under(
     Some(report)
 }
 
-fn cached_file_under(
+fn cached_file_under<'r>(
     mut file: FileAnalysis,
     path: &str,
-    rules: Option<&CapabilityMapper>,
+    rules: impl FnOnce() -> Option<&'r CapabilityMapper>,
 ) -> Option<FileAnalysis> {
     // No findings under one path does not prove independence from that path.
     // In particular, lib.rs cannot donate a negative build.rs-name result.
     if file.path.is_empty()
         || (file.path != path
-            && !rules.is_some_and(|rules| {
+            && !rules().is_some_and(|rules| {
                 rules.paths_equivalent_for_type(&file.path, path, &file.file_type)
             }))
     {
@@ -1714,13 +1720,15 @@ fn report_json(report: &mut AnalysisReport) -> serde_json::Result<Vec<u8>> {
 /// Look up a cached `FileAnalysis` for the given file hash and options.
 ///
 /// Returns `Some(fa)` on cache hit, `None` on miss or if caching is unavailable.
-pub(crate) fn file_analysis_cache_lookup(
+/// `rules` is asked only about a match stored under another path (see
+/// [`named_file_report_lookup`]).
+pub(crate) fn file_analysis_cache_lookup<'r>(
     sha256: &str,
     file_type: &str,
     options: &AnalysisOptions,
     settings: &Settings,
     path: &str,
-    rules: Option<&CapabilityMapper>,
+    rules: impl FnOnce() -> Option<&'r CapabilityMapper>,
 ) -> Option<FileAnalysis> {
     // FileAnalysis has no child inventory. An archive must use a full report
     // cache hit or be analyzed again, never be reconstructed as a leaf.

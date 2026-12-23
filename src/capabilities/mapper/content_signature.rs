@@ -7,7 +7,7 @@ use regex_syntax::hir::{Hir, HirKind};
 
 /// The grams of a text: its bytes, pairs and trigrams, ASCII letters
 /// lowercased, each hashed to a bit.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Signature {
     bits: [u64; 1024],
     /// Whether the text is all ASCII. In other text, Unicode case folding
@@ -249,6 +249,29 @@ impl Signature {
             })
     }
 
+    /// The raw-byte signature alone, as [`Self::raw_and_source`] gives it
+    /// when no source signature is asked for. It reads nothing but `data`,
+    /// so a caller that has the bytes before the report can take it ahead.
+    pub(super) fn raw(data: &[u8]) -> Option<Self> {
+        if data.len() > MAX_RAW_BYTES {
+            return None;
+        }
+        let ascii = data.is_ascii();
+        let mut sig = Self {
+            bits: [0; 1024],
+            ascii,
+            longest_line: 0,
+            total_bytes: 0,
+            total_lines: 0,
+        };
+        sig.add_text(data);
+        if !ascii {
+            // As in `raw_and_source`: the lossy view's replacement character.
+            Self::mark_grams(&mut sig.bits, "\u{FFFD}".as_bytes());
+        }
+        Some(sig)
+    }
+
     /// Build the raw-byte signature (for `Condition::Raw` on any format up to
     /// [`MAX_RAW_BYTES`]) and, when `build_source` is true and `data` is valid
     /// UTF-8 within [`MAX_TEXT_BYTES`], the text+decoded-strings signature in
@@ -258,6 +281,9 @@ impl Signature {
         report: &crate::types::AnalysisReport,
         build_source: bool,
     ) -> (Option<Self>, Option<Self>) {
+        if !build_source {
+            return (Self::raw(data), None);
+        }
         if data.len() > MAX_RAW_BYTES {
             return (None, None);
         }

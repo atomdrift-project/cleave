@@ -234,6 +234,30 @@ fn should_suppress_path_traversal_findings(
     is_system_package(archive_type, contents)
 }
 
+/// Where the passes over a container's own bytes that start beside its
+/// member walk leave what they found.
+#[derive(Default)]
+struct AheadSlots {
+    scan: std::sync::OnceLock<Result<crate::yara_engine::YaraScan>>,
+    sweeps: std::sync::OnceLock<Option<crate::capabilities::ByteSweeps>>,
+}
+
+/// The size from which a container's own passes start beside its member
+/// walk: below it they take less than the thread and pool they would run on.
+const AHEAD_MIN_BYTES: usize = 4 << 20;
+
+/// Threads for those passes. One: they have the whole member walk to finish
+/// in, and a second would take a core from it.
+const AHEAD_THREADS: usize = 1;
+
+/// What was read from a container's own bytes beside its member walk. A
+/// pass that was not run there is run by the container's evaluation.
+#[derive(Default)]
+struct Ahead {
+    scan: Option<Result<crate::yara_engine::YaraScan>>,
+    sweeps: Option<crate::capabilities::ByteSweeps>,
+}
+
 /// Analyzes archive files (zip, tar, 7z, etc.) by extracting and analyzing each member
 #[derive(Debug)]
 pub(crate) struct ArchiveAnalyzer {
@@ -639,6 +663,35 @@ impl ArchiveAnalyzer {
         identified: Option<(filefacts::FileId, &str)>,
         flight: Option<crate::analysis_cache::ReportFlight>,
     ) -> Result<AnalysisReport> {
+        // The container's own YARA scan and trait sweeps read only its
+        // bytes, so they run beside the member walk and the scope ends with
+        // all of it done: run after the walk, a 24 MB archive's were a sixth
+        // of a second that the analysis then waited for with the pool idle.
+        let ahead = AheadSlots::default();
+        let (mut report, file_type) = std::thread::scope(|scope| {
+            self.analyze_archive_members(scope, &ahead, data, archive_path, identified, flight)
+        })?;
+        let ahead = Ahead {
+            scan: ahead.scan.into_inner(),
+            sweeps: ahead.sweeps.into_inner().flatten(),
+        };
+        self.evaluate_container_findings(&mut report, data, file_type, ahead);
+        Ok(report)
+    }
+
+    /// The archive's report before its container findings: its members
+    /// analyzed and folded in, and the type it was identified as. The
+    /// container's YARA scan and trait sweeps are started in `scope`, into
+    /// `ahead`, when this analysis may fan out.
+    fn analyze_archive_members<'scope>(
+        &'scope self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        ahead: &'scope AheadSlots,
+        data: &'scope [u8],
+        archive_path: &Path,
+        identified: Option<(filefacts::FileId, &str)>,
+        flight: Option<crate::analysis_cache::ReportFlight>,
+    ) -> Result<(AnalysisReport, FileType)> {
         if self.current_depth == 0 {
             self.lane_thread.store(
                 rayon::current_thread_index().unwrap_or(usize::MAX),
@@ -670,6 +723,31 @@ impl ArchiveAnalyzer {
         );
         let archive_type_str = file_type.report_file_type();
         self.archive_type.get_or_init(|| file_type);
+        if data.len() >= AHEAD_MIN_BYTES && crate::rayon_nest::inner_work_parallel() {
+            // On a thread and a pool of their own, never the members' pool:
+            // the sweeps build indexes with a fan-out, and a worker of the
+            // members' pool waiting on one takes whatever is queued there. A
+            // 25 MB archive's sweeps waited 0.7 s inside an index build for
+            // a library's YARA scan, and its evaluation waited for them.
+            // Nothing else sets either slot.
+            let passes = move || {
+                if let Some(yara) = self.yara_engine.as_ref().filter(|yara| yara.is_loaded()) {
+                    let filters = file_type.yara_filetypes();
+                    let _ = ahead.scan.set(yara.scan_bytes(data, Some(&filters)));
+                }
+                let rules = self.engine.rules();
+                let label = file_type.report_file_type();
+                let _ = ahead.sweeps.set(rules.sweep_bytes(data, &label));
+            };
+            let spawned = std::thread::Builder::new()
+                .name("archive-ahead".into())
+                .spawn_scoped(scope, move || {
+                    crate::rayon_nest::with_isolated_leaf_pool(AHEAD_THREADS, passes);
+                });
+            if let Err(error) = spawned {
+                tracing::debug!(%error, "no thread for the container's passes; its evaluation runs them");
+            }
+        }
 
         let target = TargetInfo {
             path: archive_path.display().to_string(),
@@ -703,9 +781,8 @@ impl ArchiveAnalyzer {
         {
             report.target = target;
             attach_root(&mut report, ctx);
-            self.evaluate_container_findings(&mut report, data, file_type);
             tracing::debug!(sha256 = %report.target.sha256, "reused archive member walk");
-            return Ok(report);
+            return Ok((report, file_type));
         }
 
         let mut report = AnalysisReport::new(target);
@@ -763,7 +840,6 @@ impl ArchiveAnalyzer {
                 flight.complete(complete.then_some(&*report));
                 attach_root(report, ctx);
             }
-            self.evaluate_container_findings(report, data, file_type);
         };
 
         // Seed the member list from filefacts. For an image this is the only
@@ -819,7 +895,7 @@ impl ArchiveAnalyzer {
             );
             report.prune_archive_directories();
             finish(&mut report);
-            return Ok(report);
+            return Ok((report, file_type));
         }
 
         if matches!(file_type, FileType::Asar | FileType::Phar) {
@@ -860,7 +936,7 @@ impl ArchiveAnalyzer {
             );
             report.prune_archive_directories();
             finish(&mut report);
-            return Ok(report);
+            return Ok((report, file_type));
         }
 
         let archive_fits_memory = data.len() as u64 <= self.max_memory_file_size;
@@ -986,7 +1062,7 @@ impl ArchiveAnalyzer {
             // see member basenames.
             report.prune_archive_directories();
             finish(&mut report);
-            return Ok(report);
+            return Ok((report, file_type));
         }
 
         // Explicit prefix, not tempfile's default. A bare `tempdir()` is named
@@ -1120,7 +1196,7 @@ impl ArchiveAnalyzer {
                     );
                     report.prune_archive_directories();
                     finish(&mut report);
-                    return Ok(report);
+                    return Ok((report, file_type));
                 }
                 return Err(e);
             }
@@ -1187,7 +1263,7 @@ impl ArchiveAnalyzer {
         report.prune_archive_directories();
         finish(&mut report);
 
-        Ok(report)
+        Ok((report, file_type))
     }
 
     /// Run container-level basename traits + composite rules and merge
@@ -1199,6 +1275,7 @@ impl ArchiveAnalyzer {
         report: &mut AnalysisReport,
         archive_data: &[u8],
         archive_type: FileType,
+        ahead: Ahead,
     ) {
         let timing = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         if carries_system_symlinks(archive_type, &report.archive_contents) {
@@ -1254,8 +1331,10 @@ impl ArchiveAnalyzer {
             .as_ref()
             .filter(|engine| engine.is_loaded())
             .and_then(|engine| {
-                let filetypes = archive_type.yara_filetypes();
-                match engine.scan_bytes(archive_data, Some(&filetypes)) {
+                let scan = ahead.scan.unwrap_or_else(|| {
+                    engine.scan_bytes(archive_data, Some(&archive_type.yara_filetypes()))
+                });
+                match scan {
                     Ok(scan) => Some(scan.inline_traits),
                     Err(error) => {
                         tracing::warn!(%error, "archive inline YARA scan failed");
@@ -1267,8 +1346,13 @@ impl ArchiveAnalyzer {
                     }
                 }
             });
-        let mut archive_atomic_findings =
-            mapper.evaluate_traits_with_ast(report, archive_data, None, inline_yara.as_ref());
+        let mut archive_atomic_findings = mapper.evaluate_traits_with_ast(
+            report,
+            archive_data,
+            None,
+            inline_yara.as_ref(),
+            ahead.sweeps,
+        );
         locate_archive_root_findings(&mut archive_atomic_findings);
         report
             .findings

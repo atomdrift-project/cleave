@@ -489,7 +489,7 @@ traits:
         if own_payload {
             assert!(
                 mapper
-                    .evaluate_traits_with_ast(&report, bytes, None, None)
+                    .evaluate_traits_with_ast(&report, bytes, None, None, None)
                     .iter()
                     .any(|f| f.id.as_ref() == "test/member::encoded"),
                 "container-owned raw detection must match the supplied bytes"
@@ -497,7 +497,7 @@ traits:
         }
         ArchiveAnalyzer::new()
             .with_capability_mapper(mapper)
-            .evaluate_container_findings(&mut report, bytes, FileType::Zip);
+            .evaluate_container_findings(&mut report, bytes, FileType::Zip, Ahead::default());
         let aggregate = report
             .findings
             .iter()
@@ -588,7 +588,7 @@ composite_rules:
 
     ArchiveAnalyzer::new()
         .with_capability_mapper(mapper)
-        .evaluate_container_findings(&mut report, b"ROOT", FileType::Zip);
+        .evaluate_container_findings(&mut report, b"ROOT", FileType::Zip, Ahead::default());
 
     assert!(
         report
@@ -1632,6 +1632,46 @@ fn test_nested_archive_max_depth() {
             .contains("Maximum archive depth"),
         "Error should mention depth"
     );
+}
+
+/// A caller that asked hears each member's type once per member, as its
+/// record names it, and a caller that did not ask is analyzed the same.
+#[test]
+fn member_types_are_named_once_per_member() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let zip_path = temp_dir.path().join("mixed.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+    let stored =
+        zip::write::FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, body) in [
+        ("a.py", "import os\nprint(os.getcwd())\n"),
+        ("b.py", "import sys\nprint(sys.argv)\n"),
+        ("run.sh", "#!/bin/sh\necho hello\n"),
+    ] {
+        zip.start_file(name, stored).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let named = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let options = crate::AnalysisOptions {
+        member_types: Some(crate::MemberTypes(Arc::new({
+            let named = Arc::clone(&named);
+            move |file_type| named.lock().unwrap().push(file_type.to_owned())
+        }))),
+        ..Default::default()
+    };
+    let told = ArchiveAnalyzer::new()
+        .with_analysis_options(Arc::new(options))
+        .analyze(&zip_path)
+        .unwrap();
+    let mut named = named.lock().unwrap().clone();
+    named.sort();
+    assert_eq!(named, ["python", "python", "shell"]);
+
+    let untold = ArchiveAnalyzer::new().analyze(&zip_path).unwrap();
+    assert_eq!(told.findings.len(), untold.findings.len());
+    assert_eq!(told.archive_contents.len(), untold.archive_contents.len());
 }
 
 // =========================================================================
@@ -4244,7 +4284,7 @@ fn a_member_analyzed_under_a_rule_subset_is_not_cached() {
             analyzer.options_or_default().as_ref(),
             analyzer.engine.settings(),
             "script/run.pl",
-            None,
+            || None,
         )
         .is_some()
     };

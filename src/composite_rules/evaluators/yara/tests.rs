@@ -219,6 +219,31 @@ fn hex_alternative_partial_atom_in_large_buffer() {
     );
 }
 
+/// The atom search stops where no start in the range can reach, and no
+/// sooner: a match beginning at the range's last byte is found by an atom
+/// that lies wholly past the range, and one beginning at its end is not.
+#[test]
+fn hex_anchor_search_reaches_the_last_start_in_range() {
+    let segments = parse_hex_pattern("?? [0-2] (AA BB|CC DD)").unwrap();
+    let atoms = mandatory_hex_atoms(&segments).unwrap();
+    let mut data = vec![0; 64];
+    // Starts 10, 11 and 12 reach the first atom; 37, 38 and 39 the second.
+    data[13..15].copy_from_slice(&[0xAA, 0xBB]);
+    data[40..42].copy_from_slice(&[0xCC, 0xDD]);
+    for (end, expected) in [
+        (10, vec![]),
+        (11, vec![10]),
+        (12, vec![10, 11]),
+        (38, vec![10, 11, 12, 37]),
+        (64, vec![10, 11, 12, 37, 38, 39]),
+    ] {
+        let actual: Vec<_> = anchored_hex_matches(&data, 0, end, &segments, &atoms, |_| true, 16)
+            .into_iter()
+            .collect();
+        assert_eq!(actual, expected, "range end {end}");
+    }
+}
+
 #[test]
 fn test_parse_invalid_hex() {
     assert!(parse_hex_pattern("ZZ 45").is_err());

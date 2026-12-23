@@ -182,6 +182,7 @@ impl super::CapabilityMapper {
             text_indexes: std::sync::Arc::default(),
             composite_id_index: std::sync::Arc::new(std::sync::OnceLock::new()),
             kv_sibling_basenames: std::sync::Arc::default(),
+            keyed_texts: std::sync::Arc::default(),
             trait_ref_index: std::sync::Arc::default(),
             path_inputs: std::sync::Arc::default(),
             container_ref_index: std::sync::Arc::default(),

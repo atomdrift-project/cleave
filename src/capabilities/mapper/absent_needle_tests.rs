@@ -137,3 +137,39 @@ fn a_needle_no_string_holds_is_not_looked_for() {
     }
     assert!(found.iter().any(|f| f == GATED[3]));
 }
+
+/// A trait read after the others, for its carve-out, asks the strings the
+/// first pass indexed: an `exact:` of either pass is answered from them.
+#[test]
+fn an_exact_needle_is_found_by_a_trait_of_either_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exact.yaml");
+    std::fs::write(
+        &path,
+        r#"
+defaults:
+  for: [elf]
+traits:
+  - id: test/exact::first
+    desc: Read in the first pass
+    crit: notable
+    if: {type: text, exact: "alpha-marker"}
+  - id: test/exact::second
+    desc: Read after it, for its carve-out
+    crit: notable
+    if: {type: text, exact: "beta-marker"}
+    unless:
+      - id: test/exact::first
+"#,
+    )
+    .unwrap();
+    let mapper = CapabilityMapper::from_yaml(&path).unwrap();
+
+    let found = findings(&mapper, &["beta-marker", "an ordinary message"]);
+    assert_eq!(found, ["test/exact::second"]);
+    let found = findings(&mapper, &["alpha-marker", "beta-marker"]);
+    assert_eq!(found, ["test/exact::first"]);
+    // Each needle within a longer string: both traits ask, neither matches.
+    let found = findings(&mapper, &["alpha-marker-2", "a beta-marker within"]);
+    assert_eq!(found, Vec::<String>::new());
+}

@@ -80,6 +80,16 @@ impl CachedEvalBits {
     }
 }
 
+/// What [`CapabilityMapper::sweep_bytes`] read from a file's bytes, and the
+/// file type it read them for.
+#[derive(Debug)]
+pub(crate) struct ByteSweeps {
+    file_type: crate::composite_rules::FileType,
+    raw_regex_hits: crate::capabilities::indexes::RawGateHits,
+    hex_matched_traits: Option<FxHashSet<usize>>,
+    raw_signature: Option<super::content_signature::Signature>,
+}
+
 /// Pre-computed caches passed to trait evaluation to avoid redundant work.
 pub(crate) struct TraitEvalCache<'a> {
     pub raw_regex_matches: Option<&'a FxHashSet<usize>>,
@@ -105,8 +115,17 @@ pub(crate) struct TraitEvalCache<'a> {
     pub hex_matched_traits: Option<&'a FxHashSet<usize>>,
     /// Lazily-built per-file gram signatures shared across Pass 1 and Pass 2+.
     pub file_signatures: &'a OnceLock<FileSignatures>,
+    /// The raw-byte signature, when it was read ahead of the evaluation (see
+    /// [`CapabilityMapper::sweep_bytes`]): a 25 MB archive's took 30 ms of
+    /// its container evaluation on one thread.
+    pub(super) raw_signature: Option<&'a super::content_signature::Signature>,
     /// Lazily-built dense bitsets mirroring the match sets above across passes.
     pub eval_bits: &'a OnceLock<CachedEvalBits>,
+    /// What the conditions build once from the file's strings and bytes,
+    /// shared across Pass 1 and Pass 2+: a 43 MB library's 120,000 strings
+    /// took 15 ms to index for the first `exact:` asked of them, and the one
+    /// dependent trait that asked again had the index built again.
+    pub file_caches: &'a crate::composite_rules::context::FileEvalCaches,
     pub arch_ranges: Option<&'a [(Arch, std::ops::Range<usize>)]>,
     pub ast_node_text: Option<&'a crate::composite_rules::evaluators::NodeTextIndex<'a>>,
     pub ast_kind_cache: Option<&'a AstKindCache>,
@@ -227,6 +246,9 @@ fn gate_stats_enabled() -> bool {
 /// Traits evaluated serially per Rayon job before that job's mutable context
 /// is dropped.
 pub(super) const PARALLEL_TRAIT_CHUNK: usize = 64;
+/// File bytes one Rayon job's traits may each read in full: the job holds
+/// [`PARALLEL_TRAIT_CHUNK`] traits up to a 512 KiB file, and fewer above it.
+pub(super) const SWEEP_BYTES_PER_JOB: usize = PARALLEL_TRAIT_CHUNK * 512 * 1024;
 /// Source size from which AST queries without a batch result are evaluated
 /// one trait per job ahead of the chunked loop. Below it a standalone query
 /// is cheap and the per-job context clone would dominate.
@@ -576,8 +598,13 @@ impl super::CapabilityMapper {
             None
         };
         let tree = cached_ast?;
+        // Off unless asked for. The shared walk answers every query that
+        // passes its literal gate, whether or not a trait goes on to ask for
+        // it. Measured against one walk per query asked, it cost 5-20% more
+        // of a scan's instructions (minified JavaScript most, Python least)
+        // for the same findings.
         static BATCH_ENABLED: OnceLock<bool> = OnceLock::new();
-        if !*BATCH_ENABLED.get_or_init(|| crate::env::bool_var("CLEAVE_AST_BATCH").unwrap_or(true))
+        if !*BATCH_ENABLED.get_or_init(|| crate::env::bool_var("CLEAVE_AST_BATCH").unwrap_or(false))
         {
             return None;
         }
@@ -658,9 +685,40 @@ impl super::CapabilityMapper {
         }
     }
 
+    /// Sweep `bytes` as [`Self::evaluate_traits_with_ast`] will for a file
+    /// of `file_type`: the passes of its evaluation that read nothing but
+    /// the bytes, for a caller that has them before it has the report.
+    /// `None` for a file whose evaluation records where its raw atoms are:
+    /// a small one, or one searched as raw text.
+    #[must_use]
+    pub(crate) fn sweep_bytes(&self, bytes: &[u8], file_type: &str) -> Option<ByteSweeps> {
+        let file_type = self.detect_file_type(file_type);
+        if bytes.len() <= super::evaluate_merged::RAW_GATE_MAX_BYTES
+            || file_type.uses_raw_text_search()
+        {
+            return None;
+        }
+        let text = self.text_indexes(file_type);
+        let raw_regex_hits = self
+            .match_indexes()
+            .raw_content_regex_index
+            .find_matches_detailed(bytes, &file_type, false);
+        let hex_matched_traits =
+            (!text.hex_match_index.is_empty()).then(|| text.hex_match_index.find_matches(bytes));
+        Some(ByteSweeps {
+            file_type,
+            raw_regex_hits,
+            hex_matched_traits,
+            raw_signature: super::content_signature::Signature::raw(bytes),
+        })
+    }
+
     /// Evaluate trait definitions against an analysis report with optional cached AST.
     /// `inline_yara` supplies pre-scanned results from the combined YARA engine, keyed by
     /// namespace (`"inline.{trait_id}"`), enabling fast lookup in `eval_yara_inline`.
+    /// `sweeps` is what [`Self::sweep_bytes`] read from `binary_data` ahead of
+    /// this call; it is used when it was swept as this evaluation would
+    /// sweep, and the bytes are swept here otherwise.
     ///
     /// Platform filtering is controlled by the `platform` field set via `with_platform()`.
     #[must_use]
@@ -670,6 +728,7 @@ impl super::CapabilityMapper {
         binary_data: &[u8],
         cached_ast: Option<&tree_sitter::Tree>,
         inline_yara: Option<&HashMap<String, Vec<Evidence>>>,
+        sweeps: Option<ByteSweeps>,
     ) -> Vec<Finding> {
         // Determine file type from report (platform comes from self.platform)
         let file_type = self.evaluation_file_type(report, binary_data.len());
@@ -738,23 +797,31 @@ impl super::CapabilityMapper {
         }
 
         // Pre-filter using batched regex matching for Content conditions
-        let raw_regex_hits = self
-            .match_indexes()
-            .raw_content_regex_index
-            .find_matches_detailed(
-                binary_data,
-                &file_type,
-                file_type.uses_raw_text_search_in(report)
-                    || binary_data.len() <= super::evaluate_merged::RAW_GATE_MAX_BYTES,
-            );
+        let record_offsets = file_type.uses_raw_text_search_in(report)
+            || binary_data.len() <= super::evaluate_merged::RAW_GATE_MAX_BYTES;
         let literal_candidates = text.literal_match_index.find_candidates(report);
-        let hex_matched_traits = if text.hex_match_index.is_empty() {
-            None
-        } else {
-            Some(text.hex_match_index.find_matches(binary_data))
+        // The indexes over one type's traits and over every trait give a
+        // trait of that type the same answer (see `text_indexes`), so which
+        // of the two the sweep read does not matter.
+        let swept = sweeps.filter(|ahead| !record_offsets && ahead.file_type == file_type);
+        let (raw_regex_hits, hex_matched_traits, raw_signature) = match swept {
+            Some(ahead) => (
+                ahead.raw_regex_hits,
+                ahead.hex_matched_traits,
+                ahead.raw_signature,
+            ),
+            None => (
+                self.match_indexes()
+                    .raw_content_regex_index
+                    .find_matches_detailed(binary_data, &file_type, record_offsets),
+                (!text.hex_match_index.is_empty())
+                    .then(|| text.hex_match_index.find_matches(binary_data)),
+                None,
+            ),
         };
         let file_signatures = OnceLock::new();
         let eval_bits = OnceLock::new();
+        let file_caches = crate::composite_rules::context::FileEvalCaches::default();
 
         let cache = TraitEvalCache {
             raw_regex_matches: Some(&raw_regex_hits.traits),
@@ -770,7 +837,9 @@ impl super::CapabilityMapper {
             literal_candidates: Some(&literal_candidates),
             hex_matched_traits: hex_matched_traits.as_ref(),
             file_signatures: &file_signatures,
+            raw_signature: raw_signature.as_ref(),
             eval_bits: &eval_bits,
+            file_caches: &file_caches,
             arch_ranges: None,
             ast_kind_cache: ast_kind_cache.as_ref(),
             source_text_prefiltered,
@@ -859,7 +928,7 @@ impl super::CapabilityMapper {
         report: &AnalysisReport,
         binary_data: &[u8],
     ) -> Vec<Finding> {
-        self.evaluate_traits_with_ast(report, binary_data, None, None)
+        self.evaluate_traits_with_ast(report, binary_data, None, None, None)
     }
 
     /// Evaluate traits filtered by dependency status.
@@ -939,6 +1008,7 @@ impl super::CapabilityMapper {
         };
         let file_signatures = OnceLock::new();
         let eval_bits = OnceLock::new();
+        let file_caches = crate::composite_rules::context::FileEvalCaches::default();
 
         self.evaluate_traits_filtered_with_cache(
             report,
@@ -966,7 +1036,9 @@ impl super::CapabilityMapper {
                 literal_candidates: Some(&literal_candidates),
                 hex_matched_traits: hex_matched_traits.as_ref(),
                 file_signatures: &file_signatures,
+                raw_signature: None,
                 eval_bits: &eval_bits,
+                file_caches: &file_caches,
                 arch_ranges: None,
                 ast_kind_cache: None,
                 source_text_prefiltered,
@@ -1014,6 +1086,7 @@ impl super::CapabilityMapper {
             cached_ast,
         )
         .with_suppressions(suppressions)
+        .with_file_caches(cache.file_caches)
         .with_section_map(cache.section_map)
         .with_cached_evidence(Some(cache.cached_evidence))
         .with_deadline(deadline)
@@ -1152,14 +1225,14 @@ impl super::CapabilityMapper {
             cache.file_signatures.get_or_init(|| {
                 let build_source = is_raw_text;
                 let build_raw = build_source || binary_data.len() >= 1024;
-                let (raw, source) = if build_raw {
-                    super::content_signature::Signature::raw_and_source(
+                let (raw, source) = match cache.raw_signature {
+                    Some(ahead) if !build_source => (Some(ahead.clone()), None),
+                    _ if build_raw => super::content_signature::Signature::raw_and_source(
                         binary_data,
                         report,
                         build_source,
-                    )
-                } else {
-                    (None, None)
+                    ),
+                    _ => (None, None),
                 };
                 FileSignatures {
                     raw,
@@ -1311,7 +1384,14 @@ impl super::CapabilityMapper {
         }
 
         let base_cached_evidence = ctx.cached_evidence;
-        let trait_chunk = PARALLEL_TRAIT_CHUNK;
+        // A raw-content trait reads the whole file, and traits of one family
+        // sit side by side: on a 41 MB library a job of 64 held several 60 ms
+        // sweeps in a row, and the evaluation waited on that one job with the
+        // pool idle. So a job's traits shrink as the file grows, to one each
+        // from `SWEEP_BYTES_PER_JOB` up, and each chunk is a job of its own
+        // (see `eval_parallel`).
+        let trait_chunk =
+            (SWEEP_BYTES_PER_JOB / binary_data.len().max(1)).clamp(1, PARALLEL_TRAIT_CHUNK);
 
         // Decoded-layer skip map for `eval_text`: indexed `type: text` traits
         // (regex/word `if:`) whose atoms are absent from every decoded
@@ -1570,6 +1650,10 @@ impl super::CapabilityMapper {
         let eval_parallel = |indices: &[usize]| -> Vec<Finding> {
             indices
                 .par_chunks(trait_chunk)
+                // One chunk a job: left to split as it likes, the pool walks
+                // a run of chunks on one thread, and the sweeps side by side
+                // in that run are a queue again.
+                .with_max_len(1)
                 .flat_map_iter(|chunk| {
                     let mut trait_ctx = ctx.clone();
                     eval_chunk(&mut trait_ctx, chunk)
@@ -1601,7 +1685,30 @@ impl super::CapabilityMapper {
             findings
         };
 
-        let mut all_findings = eval_indices(&rest_indices);
+        // From the size at which a job is one trait, the pass ends when its
+        // longest job does, and that is a raw-content sweep of the whole
+        // file: 45 ms on a 43 MB library, begun wherever its place in the
+        // order fell, so the pass waited for it with the pool idle. Each
+        // such trait is cut out as a piece of its own and the pieces start
+        // side by side, the sweeps with the rest. The findings keep the
+        // order of `indices`.
+        let eval_sweeps_first = |indices: &[usize]| -> Vec<Finding> {
+            let sweeps = |idx: &usize| eval_flags[*idx] & super::flags::CONTENT_RAW != 0;
+            if trait_chunk > 1
+                || !indices.iter().any(sweeps)
+                || !crate::rayon_nest::inner_work_parallel()
+            {
+                return eval_indices(indices);
+            }
+            let pieces: Vec<&[usize]> = indices.chunk_by(|a, b| !sweeps(a) && !sweeps(b)).collect();
+            pieces
+                .par_iter()
+                .with_max_len(1)
+                .flat_map_iter(|piece| eval_indices(piece))
+                .collect()
+        };
+
+        let mut all_findings = eval_sweeps_first(&rest_indices);
         let has_notable_plus = all_findings.iter().any(|f| f.crit >= Criticality::Notable)
             || extra_findings.is_some_and(|xs| xs.iter().any(|f| f.crit >= Criticality::Notable))
             || report
@@ -1609,7 +1716,7 @@ impl super::CapabilityMapper {
                 .iter()
                 .any(|f| f.crit >= Criticality::Notable);
         if !doomed_indices.is_empty() && !has_notable_plus {
-            all_findings.extend(eval_indices(&doomed_indices));
+            all_findings.extend(eval_sweeps_first(&doomed_indices));
         }
 
         // Deduplicate findings

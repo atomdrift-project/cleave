@@ -196,7 +196,7 @@ pub(super) fn reference_outcome_findings(
     }
     scratch.files.push(file.clone());
     let no_bytes: &[u8] = &[];
-    let mut found = mapper.evaluate_traits_with_ast(&scratch, no_bytes, None, None);
+    let mut found = mapper.evaluate_traits_with_ast(&scratch, no_bytes, None, None, None);
     if found.is_empty() {
         return None;
     }

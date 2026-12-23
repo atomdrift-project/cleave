@@ -340,7 +340,12 @@ fn system_time_nanos(t: SystemTime) -> Result<u128> {
 /// older engine can never collide with one this engine computes. A mismatch is
 /// already handled — the compiled rules are ignored and rebuilt — so a bump
 /// costs one recompile, while a silent collision would scan with wrong rules.
-const SOURCE_TAG_VERSION: u64 = 3;
+///
+/// Bumped as well when the rules compiled from the same sources change: the
+/// compiled rules are kept under this tag alone, so one written before would
+/// still hold what this engine drops. 4: third-party rules that digest a
+/// section or resource are not compiled (`hashes_laid_out_part`).
+const SOURCE_TAG_VERSION: u64 = 4;
 
 /// The first eight bytes of the SHA-256 of `parts`, each length-prefixed so
 /// adjacent parts cannot run together. Stable across releases and platforms,
@@ -772,20 +777,27 @@ fn source_tag_memo_path(traits_dir: &Path) -> Option<PathBuf> {
 }
 
 /// The stored tag, if it was computed for this traits directory at exactly this
-/// content fingerprint. The file name already names the directory; the stored
-/// directory digest guards against a hash collision in that name.
+/// content fingerprint, as this engine computes it. The file name already
+/// names the directory; the stored directory digest guards against a hash
+/// collision in that name.
+///
+/// The memo names the [`SOURCE_TAG_VERSION`] it was written under. Without
+/// it a bump did nothing while the rules stayed as they were: the tag an
+/// older engine left was read back, and its compiled rules with it.
 fn memoized_source_tag(traits_dir: &Path, revision: RuleFilesRevision) -> Option<u64> {
     let text = fs::read_to_string(source_tag_memo_path(traits_dir)?).ok()?;
     let mut fields = text.split_whitespace();
     let dir = fields.next()?;
     let stat = fields.next()?;
     let tag = fields.next()?;
+    let version = fields.next()?;
     if dir
         != format!(
             "{:016x}",
             digest_bytes(traits_dir.as_os_str().as_encoded_bytes())
         )
         || stat != format!("{:016x}", revision.fingerprint)
+        || version != SOURCE_TAG_VERSION.to_string()
     {
         return None;
     }
@@ -799,7 +811,10 @@ fn store_source_tag(traits_dir: &Path, revision: RuleFilesRevision, tag: u64) {
         return;
     };
     let dir = digest_bytes(traits_dir.as_os_str().as_encoded_bytes());
-    let line = format!("{dir:016x} {:016x} {tag:016x}\n", revision.fingerprint);
+    let line = format!(
+        "{dir:016x} {:016x} {tag:016x} {SOURCE_TAG_VERSION}\n",
+        revision.fingerprint
+    );
     if let Some(parent) = path.parent()
         && fs::create_dir_all(parent).is_err()
     {

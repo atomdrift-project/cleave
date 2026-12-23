@@ -104,14 +104,71 @@ pub(super) struct MemberRead {
     pub(super) sha256: Option<String>,
 }
 
+/// How far a member's inflation may run in front of its hashing.
+const HASH_BEHIND_BYTES: usize = 8 << 20;
+
 impl MemberRead {
     fn of(data: &[u8], entry: &ArchiveEntry, hashed: bool) -> Self {
+        if hashed
+            && entry.compression_method.as_deref() == Some("deflate")
+            && let Some(read) = Self::hashed_beside(data, entry)
+        {
+            return read;
+        }
         let read = super::zip::read_indexed_member_prefix(data, entry, entry.size_bytes);
         let sha256 = match &read {
             Ok((bytes, _)) if hashed => Some(calculate_sha256(bytes)),
             _ => None,
         };
         Self { read, sha256 }
+    }
+
+    /// [`Self::of`] a deflated member, hashed: inflated on a thread of its
+    /// own while this one hashes each piece as it arrives. One after the
+    /// other, the hash of a 40 MB library added 18 ms to the 55 ms its
+    /// inflation takes, and no member of a window is analyzed before all of
+    /// it is read. `None` when that thread cannot be started.
+    fn hashed_beside(data: &[u8], entry: &ArchiveEntry) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let failed = |error: anyhow::Error| Self {
+            read: Err(error),
+            sha256: None,
+        };
+        let compressed = match super::zip::member_extent(data, entry) {
+            Ok(compressed) => compressed,
+            Err(error) => return Some(failed(error)),
+        };
+        let cap = usize::try_from(entry.size_bytes).unwrap_or(usize::MAX);
+        // One byte past the declared size says the member runs past it.
+        let inflated =
+            flate2::read::DeflateDecoder::new(compressed).take(entry.size_bytes.saturating_add(1));
+        std::thread::scope(|scope| {
+            let pieces = ReadAhead::spawn(scope, inflated, HASH_BEHIND_BYTES).ok()?;
+            // The declared size is only a claim: no more is set aside for it
+            // than for the largest member read ahead.
+            let mut bytes = Vec::with_capacity(cap.min(MIN_ZIP_BOMB_UNCOMPRESSED_SIZE as usize));
+            let mut hasher = Sha256::new();
+            for piece in &pieces.chunks {
+                match piece {
+                    Ok(piece) => {
+                        hasher.update(&piece);
+                        bytes.extend_from_slice(&piece);
+                    }
+                    Err(error) => return Some(failed(error.into())),
+                }
+            }
+            let overran = bytes.len() > cap;
+            bytes.truncate(cap);
+            let sha256 = if overran {
+                calculate_sha256(&bytes)
+            } else {
+                hex::encode(hasher.finalize())
+            };
+            Some(Self {
+                read: Ok((bytes, overran)),
+                sha256: Some(sha256),
+            })
+        })
     }
 }
 
@@ -283,6 +340,56 @@ mod tests {
             })
             .collect();
         (bytes, flate2::Compression::none())
+    }
+
+    /// Hashed beside its inflation, a member reads as it does when it is
+    /// hashed after it: whether its size is as declared, it runs past the
+    /// declared size or ends short of it, or its stream or extent is damaged.
+    #[test]
+    fn a_member_hashed_beside_its_inflation_reads_as_one_hashed_after() {
+        let (mut data, mut entries) = deflated(&[
+            noise(3 * CHUNK as u64 + 17, 1),
+            noise(3 * CHUNK as u64 + 17, 2),
+            noise(CHUNK as u64, 3),
+            noise(CHUNK as u64, 4),
+            (vec![b'a'; 5 * CHUNK], flate2::Compression::best()),
+            (Vec::new(), flate2::Compression::none()),
+        ]);
+        entries[1].size_bytes = CHUNK as u64; // runs past its declared size
+        entries[2].size_bytes += 9; // ends short of it
+        let cut = entries[3].data_offset.unwrap() as usize + CHUNK / 2;
+        // A damaged stream: longer than a stored block, so a block header is hit.
+        data[cut..cut + 70_000].fill(0xFF);
+        entries.push(ArchiveEntry {
+            data_offset: Some(data.len() as u64),
+            ..entries[0].clone()
+        }); // an extent past the archive
+        let (mut overran, mut failed) = (Vec::new(), Vec::new());
+        // A read as its digest and whether it overran, or its error.
+        let outcome = |read: &anyhow::Result<(Vec<u8>, bool)>| match read {
+            Ok((bytes, overran)) => Ok((calculate_sha256(bytes), *overran)),
+            Err(error) => Err(error.to_string()),
+        };
+        for (at, entry) in entries.iter().enumerate() {
+            let beside = MemberRead::hashed_beside(&data, entry).unwrap();
+            let after =
+                super::super::zip::read_indexed_member_prefix(&data, entry, entry.size_bytes);
+            let expected = outcome(&after);
+            assert_eq!(outcome(&beside.read), expected, "member {at}");
+            match expected {
+                Ok((sha256, ran_over)) => {
+                    assert_eq!(beside.sha256, Some(sha256), "member {at}");
+                    if ran_over {
+                        overran.push(at);
+                    }
+                }
+                Err(_) => {
+                    assert_eq!(beside.sha256, None, "member {at}");
+                    failed.push(at);
+                }
+            }
+        }
+        assert_eq!((overran, failed), (vec![1], vec![3, 6]));
     }
 
     /// Which of `asked`, read in that order, came back hashed by a helper.

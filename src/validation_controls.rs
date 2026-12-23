@@ -1205,6 +1205,17 @@ pub(crate) const VALIDATOR_SPECS: &[ValidatorSpec] = &[
         fix: "Narrow the suppressor to the specific evidence that justifies it.",
     },
     ValidatorSpec {
+        id: "certain-one-kind",
+        category: ValidatorCategory::Policy,
+        display_id: "certain",
+        description: "A hostile rule states `conf: 1.0`, that a false positive is impossible, but can \
+                      match on one kind of evidence. Text, raw, hex and YARA searches are one kind \
+                      together unless they read different encodings; paths are none. Two different \
+                      tree-sitter matches are enough.",
+        fix: "Require a second kind (syntax, symbol, literal, manifest value, metric, encoding) \
+              or a second syntax match, or state 0.99.",
+    },
+    ValidatorSpec {
         id: "excessive-suppression",
         category: ValidatorCategory::Policy,
         display_id: "suppress",

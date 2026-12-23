@@ -95,8 +95,16 @@ fn line_number_in(content: &str, search_str: &str) -> Option<usize> {
             .is_some_and(|v| v.trim().trim_matches(['"', '\'']) == local_id)
     };
     let lines = || content.lines().enumerate();
+    // A rule has keys below its id, indented past the dash. A leg naming the
+    // rule, which may come first in the file, has none.
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let has_keys = |at: usize, line: &str| {
+        let next = content.lines().skip(at + 1).find(|l| !l.trim().is_empty());
+        next.is_some_and(|next| indent(next) > indent(line))
+    };
     lines()
-        .find(|(_, line)| declares_id(line))
+        .find(|(at, line)| declares_id(line) && has_keys(*at, line))
+        .or_else(|| lines().find(|(_, line)| declares_id(line)))
         .or_else(|| lines().find(|(_, line)| line.contains(search_str)))
         .map(|(i, _)| i + 1)
 }
@@ -112,5 +120,12 @@ mod tests {
         assert_eq!(line_number_in(yaml, "micro-behaviors/x::net"), Some(4));
         assert_eq!(line_number_in(yaml, "network"), Some(3));
         assert_eq!(line_number_in(yaml, "traits:"), Some(2));
+    }
+
+    #[test]
+    fn a_leg_naming_a_rule_is_not_its_declaration() {
+        let yaml = "rules:\n- id: both\n  all:\n  - id: net\n  - id: dns\n  needs: 1\n- id: net\n  desc: Net\n- id: dns\n\n  desc: DNS\n";
+        assert_eq!(line_number_in(yaml, "net"), Some(7));
+        assert_eq!(line_number_in(yaml, "dns"), Some(9));
     }
 }

@@ -134,10 +134,14 @@ pub(super) struct TextIndexSlots {
 }
 
 /// Most file types a mapper indexes one by one; a type met after them reads
-/// the index over every trait. A one-file run meets one or two types and
-/// saves most of the build; a scan meeting many would hold the patterns rules
-/// share across types once per type (rules average ~5 types each).
-const MAX_TYPE_TEXT_INDEXES: usize = 4;
+/// the index over every trait. A type's index holds about a fifth of every
+/// trait's patterns (rules average ~5 types each), so it costs a fifth as much
+/// to build and is cheaper to read. A package holds five to eight types
+/// (code, manifests, text, scripts, the archive itself): at four, its fifth
+/// type built the index over every trait, 0.2 CPU-seconds of a 9.8 s scan,
+/// for one nested archive's handful of strings. A scan meeting more types
+/// than this builds that index once and stops adding to what it holds.
+const MAX_TYPE_TEXT_INDEXES: usize = 8;
 
 impl MatchIndexes {
     /// Build all four indexes for `traits` filtered to `platforms`. `[Platform::All]`

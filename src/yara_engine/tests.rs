@@ -1733,12 +1733,18 @@ rule KeepHeaderHash {
     condition:
         hash.sha256(0, 512) == "076a27c79e5ace2a3d47f9dd2e83e4ff6ea8872b3c2218f66c92b89b55f36560"
 }
+
+rule EverySectionMd5 {
+    condition:
+        uint32(0) == 0x464c457f and for any i in ( 0 .. elf.number_of_sections -1 ) : ( hash.md5 ( elf.sections [ i ] . offset , elf.sections [ i ] . size ) == "91476dafa5ef669483350538fa6ec4cb" )
+}
 "#;
 
     let (filtered, count) =
         YaraEngine::filter_unusable_rules(source, rule_start_re().expect("valid test regex"));
 
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
+    assert!(!filtered.contains("rule EverySectionMd5"));
     assert!(filtered.contains("rule KeepStrings"));
     assert!(!filtered.contains("rule WholeFileSha1"));
     assert!(!filtered.contains("rule WholeFileMd5Spaced"));
@@ -1815,6 +1821,31 @@ fn a_hash_of_part_of_a_file_is_not_a_whole_file_hash() {
         "$a and hash.sha256(\n  0,\n  filesize\n) == \"x\"",
     ] {
         assert!(sources::hashes_whole_file(dropped), "{dropped}");
+    }
+}
+
+#[test]
+fn a_hash_of_a_section_or_resource_is_told_from_one_of_stated_bytes() {
+    for kept in [
+        "hash.md5(0, 1024) == \"x\"",
+        "hash.md5(pe.rich_signature.clear_data) == \"x\"",
+        "hash.md5(@a[i] + 9, !a[i] - 20) == hash.md5(@b[i], !b[i])",
+        "hash.sha256(0, filesize) == \"x\"",
+        "pe.sections[0].raw_data_size > 4 and hash.md5(0, 16) == \"x\"",
+        "$a\n}\n//rule off {\n//  condition:\n//    hash.md5(pe.resources[i].offset, pe.resources[i].length) == \"x\"\n//}",
+    ] {
+        assert!(!sources::hashes_laid_out_part(kept), "{kept}");
+    }
+    let commented = "$a\n}\n// hash.sha1(0, filesize) == \"x\"";
+    assert!(!sources::hashes_whole_file(commented), "{commented}");
+    for dropped in [
+        "for any i in (0..pe.number_of_sections-1): (hash.md5(pe.sections[i].raw_data_offset, pe.sections[i].raw_data_size) == \"x\")",
+        "for any i in ( 0 .. elf.number_of_sections -1 ) : ( hash.md5 ( elf.sections [ i ] . offset , elf.sections [ i ] . size ) == \"x\" )",
+        "for any i in (0..pe.number_of_resources-1): (hash.sha256(pe.resources[i].offset, pe.resources[i].length) == \"x\")",
+        "for any resource in pe.resources: (hash.sha256(resource.offset, resource.length) == \"x\")",
+        "hash.md5(pe.overlay.offset,\n  pe.overlay.size) == \"x\"",
+    ] {
+        assert!(sources::hashes_laid_out_part(dropped), "{dropped}");
     }
 }
 

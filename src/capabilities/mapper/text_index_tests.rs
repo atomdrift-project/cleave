@@ -173,6 +173,10 @@ fn file_types_past_the_limit_share_the_index_over_every_trait() {
         RuleFileType::Python,
         RuleFileType::Shell,
         RuleFileType::JavaScript,
+        RuleFileType::Java,
+        RuleFileType::Ruby,
+        RuleFileType::Php,
+        RuleFileType::Perl,
     ];
     for file_type in &types[..MAX_TYPE_TEXT_INDEXES] {
         mapper.text_indexes(*file_type);

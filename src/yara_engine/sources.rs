@@ -817,7 +817,8 @@ impl YaraEngine {
 
     /// Strip the rules this scanner has no use for: those that reference the
     /// VirusTotal module (`vt.`), which has no data here, and those that
-    /// digest the whole file (see [`hashes_whole_file`]).
+    /// digest the whole file (see [`hashes_whole_file`]) or a section or
+    /// resource of it (see [`hashes_laid_out_part`]).
     ///
     /// Returns the filtered source and the count of removed rules; every other
     /// rule is kept as it is.
@@ -847,7 +848,10 @@ impl YaraEngine {
 
         for (start, end) in &rule_ranges {
             let rule_text = &source[*start..*end];
-            if rule_text.contains("vt.") || hashes_whole_file(rule_text) {
+            if rule_text.contains("vt.")
+                || hashes_whole_file(rule_text)
+                || hashes_laid_out_part(rule_text)
+            {
                 // Skip this rule, keep content before it
                 if *start > last_end {
                     result.push_str(&source[last_end..*start]);
@@ -877,17 +881,52 @@ impl YaraEngine {
 /// by its SHA-256 (`file.sha256` in a trait, and the known-bad lists), so
 /// these rules are dropped instead of run.
 pub(crate) fn hashes_whole_file(rule: &str) -> bool {
-    rule.match_indices("hash.").any(|(at, _)| {
-        let Some((_, rest)) = rule[at..].split_once('(') else {
-            return false;
-        };
-        let Some((arguments, _)) = rest.split_once(')') else {
-            return false;
-        };
+    hash_calls(rule).any(|arguments| {
         let mut arguments = arguments.split(',').map(str::trim);
         arguments.next() == Some("0")
             && arguments.next() == Some("filesize")
             && arguments.next().is_none()
+    })
+}
+
+/// Whether a rule digests a part of the file that the file's own layout
+/// sizes: a section, a resource, an overlay, as
+/// `hash.md5(pe.sections[i].raw_data_offset, pe.sections[i].raw_data_size)`
+/// does, in a loop over every one of them.
+///
+/// Such a rule names one sample by the MD5 or SHA-256 of a section, and to
+/// ask it YARA reads every section of every file of that format: two rules
+/// were 0.12 s of the scan of two 42 MB libraries, and 45 more ask the same
+/// of every PE's sections and resources. Nothing matched by them is caught
+/// another way yet, and they are dropped all the same: a digest finds only
+/// the bytes it was taken from.
+///
+/// A digest of a stated number of bytes (`hash.md5(0, 1024)`) reads that
+/// many, and one of a value (`hash.md5(pe.rich_signature.clear_data)`) reads
+/// none of the file; both are kept.
+pub(crate) fn hashes_laid_out_part(rule: &str) -> bool {
+    hash_calls(rule).any(|arguments| {
+        let Some((_, size)) = arguments.split_once(',') else {
+            return false;
+        };
+        let size: String = size.chars().filter(|c| !c.is_whitespace()).collect();
+        [".size", ".raw_data_size", ".length"]
+            .iter()
+            .any(|member| size.ends_with(member))
+    })
+}
+
+/// The arguments of each `hash.` call in `rule`, as written. A call on a
+/// `//` line is not one: a rule's text runs to the start of the next, and a
+/// rule commented out below it would have it dropped for what it never asks.
+fn hash_calls(rule: &str) -> impl Iterator<Item = &str> {
+    rule.match_indices("hash.").filter_map(|(at, _)| {
+        let line = &rule[rule[..at].rfind('\n').map_or(0, |end| end + 1)..at];
+        if line.trim_start().starts_with("//") {
+            return None;
+        }
+        let (_, rest) = rule[at..].split_once('(')?;
+        Some(rest.split_once(')')?.0)
     })
 }
 

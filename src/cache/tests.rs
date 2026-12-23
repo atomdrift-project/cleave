@@ -153,6 +153,32 @@ fn test_source_tag_tracks_inline_yara_yaml() {
 
 /// The tag travels with a bundle, so it must depend on the tree's contents
 /// and layout — never on where that tree happens to sit.
+/// A memo an engine with another tag definition wrote is not read back: the
+/// rules would otherwise keep that engine's tag, and its compiled rules,
+/// for as long as they stayed unchanged.
+#[test]
+fn a_source_tag_memo_answers_only_the_engine_version_that_wrote_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let revision = RuleFilesRevision {
+        newest_mtime: SystemTime::UNIX_EPOCH,
+        fingerprint: 0x51,
+    };
+    store_source_tag(tmp.path(), revision, 7);
+    assert_eq!(memoized_source_tag(tmp.path(), revision), Some(7));
+
+    let path = source_tag_memo_path(tmp.path()).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    let (unversioned, version) = written.trim_end().rsplit_once(' ').unwrap();
+    assert_eq!(version, SOURCE_TAG_VERSION.to_string());
+    for older in [
+        unversioned.to_string(),
+        format!("{unversioned} {}", SOURCE_TAG_VERSION - 1),
+    ] {
+        fs::write(&path, format!("{older}\n")).unwrap();
+        assert_eq!(memoized_source_tag(tmp.path(), revision), None, "{older}");
+    }
+}
+
 #[test]
 fn test_source_tag_is_independent_of_traits_dir_location() {
     let one = tempfile::tempdir().unwrap();

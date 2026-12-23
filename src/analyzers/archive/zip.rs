@@ -196,12 +196,8 @@ pub(crate) fn read_indexed_member_salvage(
     Ok((!bytes.is_empty()).then_some((bytes, overran)))
 }
 
-fn read_indexed(
-    data: &[u8],
-    entry: &ArchiveEntry,
-    cap: u64,
-    salvage: bool,
-) -> Result<(Vec<u8>, bool)> {
+/// The compressed bytes of the member `entry` lists in `data`.
+pub(super) fn member_extent<'a>(data: &'a [u8], entry: &ArchiveEntry) -> Result<&'a [u8]> {
     let data_offset = entry
         .data_offset
         .ok_or_else(|| anyhow::anyhow!("missing member data offset"))?;
@@ -215,12 +211,18 @@ fn read_indexed(
     let end = start
         .checked_add(compressed_len)
         .ok_or_else(|| anyhow::anyhow!("member range overflow"))?;
-    if end > data.len() {
-        anyhow::bail!("member range exceeds archive size");
-    }
+    data.get(start..end)
+        .ok_or_else(|| anyhow::anyhow!("member range exceeds archive size"))
+}
 
+fn read_indexed(
+    data: &[u8],
+    entry: &ArchiveEntry,
+    cap: u64,
+    salvage: bool,
+) -> Result<(Vec<u8>, bool)> {
+    let compressed = member_extent(data, entry)?;
     let cap_len = usize::try_from(cap).unwrap_or(usize::MAX);
-    let compressed = &data[start..end];
     let inflate = |decoder: &mut dyn Read| -> Result<(Vec<u8>, bool)> {
         let mut out = Vec::with_capacity(entry.size_bytes.min(16 * 1024 * 1024) as usize);
         if let Err(error) = decoder.take(cap.saturating_add(1)).read_to_end(&mut out)

@@ -55,6 +55,7 @@ fn hygiene_validators_are_soft() {
         "wellknown-size-filter",
         "broad-filetype-cap",
         "for-all",
+        "certain-one-kind",
         "unknown-subdirectory",
         "malware-subcategory",
         "wellknown-composite-only",

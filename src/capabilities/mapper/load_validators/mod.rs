@@ -7,6 +7,7 @@
 //! of them; the reports then run one at a time in table order, so stderr and
 //! the issue list read the same on every run.
 
+mod certainty;
 mod clauses;
 mod composites;
 mod exclusion_width;
@@ -325,6 +326,7 @@ const VALIDATORS: &[(&str, Check)] = &[
     ("container-name-convictions", composites::container_name_convictions),
     ("subsumed-required-legs", composites::subsumed_required_legs),
     ("one-fact-convictions", composites::one_fact_convictions),
+    ("certainty-from-one-kind", certainty::certainty_from_one_kind),
     ("convictions-without-content", composites::convictions_without_content),
     ("dangling-directory-refs", composites::dangling_directory_refs),
     ("short-patterns", composites::short_patterns),

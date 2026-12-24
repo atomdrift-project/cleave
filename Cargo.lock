@@ -1805,7 +1805,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.6.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#5ba6184808c92998022d4629f7738beec5d28654"
+source = "git+https://github.com/atomdrift-project/filefacts.git#27e1f2d28ea7b9c64c513dd24851a0e87caf199a"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -3668,9 +3668,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.283"
+version = "2.1.284"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2340eed5346825622847452b39d0ed75c708776208659031cae68884585eabff"
+checksum = "c1efa97a61df3b3d545f834703de3e5557f9f3669f7795e66c7bbac012a89afe"
 dependencies = [
  "psl-types",
 ]
@@ -5210,10 +5210,10 @@ dependencies = [
 [[package]]
 name = "tree-sitter"
 version = "0.28.0"
-source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
+source = "git+https://github.com/tstromberg/tree-sitter#6a58f77d08ce7aa2f560230586cb4521ba850d02"
 dependencies = [
  "cc",
- "regex",
+ "regex-automata",
  "streaming-iterator",
  "tree-sitter-language",
 ]
@@ -5260,7 +5260,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#5ba6184808c92998022d4629f7738beec5d28654"
+source = "git+https://github.com/atomdrift-project/filefacts.git#27e1f2d28ea7b9c64c513dd24851a0e87caf199a"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5339,7 +5339,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-language"
 version = "0.1.8"
-source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
+source = "git+https://github.com/tstromberg/tree-sitter#6a58f77d08ce7aa2f560230586cb4521ba850d02"
 
 [[package]]
 name = "tree-sitter-lua"

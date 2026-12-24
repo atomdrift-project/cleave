@@ -142,7 +142,9 @@ fn decompress_if_compressed(data: &[u8]) -> Option<(Vec<u8>, String)> {
             }
             _ => None,
         }
-    } else if filefacts::FileId::from_bytes(data).file_type() == filefacts::FileType::Deflate {
+    } else if filefacts::may_be_raw_deflate(data)
+        && filefacts::FileId::from_bytes(data).file_type() == filefacts::FileType::Deflate
+    {
         let decoder = DeflateDecoder::new(data);
         let mut decompressed = Vec::with_capacity(data.len() * 4);
 

@@ -64,6 +64,7 @@ impl ArchiveAnalyzer {
         data: &[u8],
         file_type: &FileType,
         sha256: &str,
+        fileid: Option<filefacts::FileId>,
     ) -> Result<Option<AnalysisReport>> {
         // Archive members do not pass through `analyze_file`, so the
         // toplevel SHA cache cannot deduplicate them. Reuse the cross-context
@@ -186,6 +187,7 @@ impl ArchiveAnalyzer {
                         data,
                         file_type,
                         sha256,
+                        fileid,
                     )
                 });
             }
@@ -210,6 +212,7 @@ impl ArchiveAnalyzer {
                         data,
                         file_type,
                         sha256,
+                        fileid,
                     )
                 });
             }
@@ -251,6 +254,7 @@ impl ArchiveAnalyzer {
                                 data,
                                 file_type,
                                 sha256,
+                                fileid,
                             )
                         });
                     }
@@ -281,6 +285,7 @@ impl ArchiveAnalyzer {
                             data,
                             file_type,
                             sha256,
+                            fileid,
                         )
                     });
                 }
@@ -299,6 +304,7 @@ impl ArchiveAnalyzer {
                                 data,
                                 file_type,
                                 sha256,
+                                fileid,
                             )
                         });
                     }
@@ -315,6 +321,7 @@ impl ArchiveAnalyzer {
                                 data,
                                 file_type,
                                 sha256,
+                                fileid,
                             )
                         });
                     }
@@ -353,6 +360,7 @@ impl ArchiveAnalyzer {
                             data,
                             file_type,
                             sha256,
+                            fileid,
                         )
                     });
                 }
@@ -366,7 +374,14 @@ impl ArchiveAnalyzer {
             // The owner failed before publishing a report. Retry once through
             // the normal path so a waiter is not turned into a false success.
             return flight.run_independently(|| {
-                self.analyze_extracted_member(file_path, relative_path, data, file_type, sha256)
+                self.analyze_extracted_member(
+                    file_path,
+                    relative_path,
+                    data,
+                    file_type,
+                    sha256,
+                    fileid,
+                )
             });
         }
 
@@ -376,6 +391,7 @@ impl ArchiveAnalyzer {
             data,
             file_type,
             sha256,
+            fileid,
             Some(&flight),
         );
         match &mut result {
@@ -443,6 +459,7 @@ impl ArchiveAnalyzer {
         data: &[u8],
         file_type: &FileType,
         sha256: &str,
+        fileid: Option<filefacts::FileId>,
     ) -> Result<Option<AnalysisReport>> {
         self.analyze_extracted_member_with_flight(
             file_path,
@@ -450,6 +467,7 @@ impl ArchiveAnalyzer {
             data,
             file_type,
             sha256,
+            fileid,
             None,
         )
     }
@@ -461,6 +479,7 @@ impl ArchiveAnalyzer {
         data: &[u8],
         file_type: &FileType,
         sha256: &str,
+        fileid: Option<filefacts::FileId>,
         flight: Option<&crate::analysis_cache::ReportFlight>,
     ) -> Result<Option<AnalysisReport>> {
         let work = || {
@@ -476,6 +495,7 @@ impl ArchiveAnalyzer {
                 data,
                 file_type,
                 sha256,
+                fileid,
             )
         };
         if file_type.is_source_code()
@@ -494,6 +514,7 @@ impl ArchiveAnalyzer {
         data: &[u8],
         file_type: &FileType,
         sha256: &str,
+        fileid: Option<filefacts::FileId>,
     ) -> Result<Option<AnalysisReport>> {
         if self.is_cancelled() {
             anyhow::bail!("Analysis cancelled");
@@ -572,7 +593,7 @@ impl ArchiveAnalyzer {
                 // archive index. Reuse that digest for the nested target.
                 let analyze = || {
                     let id = filefacts::FileId::from_path_and_bytes(file_path, data);
-                    nested.analyze_archive_bytes(data, file_path, Some((id, sha256)), None)
+                    nested.analyze_archive_bytes(data, file_path, Some((id, sha256)), None, None)
                 };
                 let nested_depth = self.current_depth + 1;
 
@@ -641,6 +662,7 @@ impl ArchiveAnalyzer {
                                 data,
                                 &fallback_type,
                                 sha256,
+                                fileid,
                             )
                             .map(|report| {
                                 if let Some(mut report) = report {
@@ -709,8 +731,19 @@ impl ArchiveAnalyzer {
             let _nested_parallel;
             let (mut report, payloads) = {
                 let open = || {
+                    let options = crate::engine::filefacts_options(self.engine.settings());
+                    // The reader identified the member's own bytes, which
+                    // these still are unless their encoding was normalized.
+                    let options = match fileid {
+                        Some(fileid)
+                            if matches!(normalized_member, std::borrow::Cow::Borrowed(_)) =>
+                        {
+                            options.fileid(fileid)
+                        }
+                        _ => options,
+                    };
                     let ctx = crate::analysis_context::AnalysisContext::open_with(
-                        crate::engine::filefacts_options(self.engine.settings()),
+                        options,
                         logical_path,
                         data,
                     );

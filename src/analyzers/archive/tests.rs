@@ -813,13 +813,13 @@ fn identical_archives_share_members_but_keep_their_own_root() {
     assert!(owner.is_owner());
     assert!(!follower.is_owner());
     let first = analyzer
-        .analyze_archive_bytes(&bytes, Path::new("first.zip"), None, Some(owner))
+        .analyze_archive_bytes(&bytes, Path::new("first.zip"), None, Some(owner), None)
         .unwrap();
     let shared = observer.wait().expect("complete walk published");
     assert!(shared.filefacts.is_none());
     assert!(shared.files.iter().any(|file| file.path == "hello.sh"));
     let second = analyzer
-        .analyze_archive_bytes(&bytes, Path::new("second.zip"), None, Some(follower))
+        .analyze_archive_bytes(&bytes, Path::new("second.zip"), None, Some(follower), None)
         .unwrap();
     assert_eq!(first.target.sha256, second.target.sha256);
     for (report, name) in [(&first, "first.zip"), (&second, "second.zip")] {

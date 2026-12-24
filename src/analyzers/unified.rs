@@ -18,6 +18,7 @@ use crate::analyzers::{AnalysisInput, Analyzer, FileType, FileTypeExt};
 use crate::capabilities::record_ast_kind_node;
 use crate::types::{AnalysisReport, Function, StringInfo, TargetInfo};
 use anyhow::Result;
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::hash::Hasher;
 use std::path::Path;
@@ -637,50 +638,62 @@ impl UnifiedSourceAnalyzer {
             source_ctx.map_or(&[], crate::analysis_context::AnalysisContext::text_rows)
         };
 
-        // Convert stng decoded strings to StringInfo and add to report
-        for es in stng_strings {
-            // Only add decoded strings (base64, xor, etc.) - skip raw literals already in AST
-            if matches!(
-                es.method,
-                stng::StringMethod::Base64Decode
-                    | stng::StringMethod::Base64ObfuscatedDecode
-                    | stng::StringMethod::Base32Decode
-                    | stng::StringMethod::Base85Decode
-                    | stng::StringMethod::XorDecode
-                    | stng::StringMethod::HexDecode
-                    | stng::StringMethod::UrlDecode
-                    | stng::StringMethod::UnicodeEscapeDecode
-                    | stng::StringMethod::ScriptDecode
-                    | stng::StringMethod::Base64KeystreamDecode
-            ) {
-                let string_type = es.kind;
-
-                let chain: Vec<String> = super::generic::stng_method_encoding(es.method)
-                    .iter()
-                    .map(|link| (*link).to_string())
-                    .collect();
-                // A decoder's output can itself be encoded. Peel the rest so
-                // the string is the innermost content and the chain records how
-                // it was reached (`base64+base64`) — see the same call in the
-                // generic analyzer.
-                let (value, encoding_chain) =
-                    super::generic::peel_nested_encoding(&es.value, chain);
-
-                let decoded = crate::types::StringInfo {
-                    value: value.into(),
-                    offset: Some(es.data_offset),
-                    string_type,
-                    encoding: "utf-8".to_string(),
-                    section: Some("decoded".to_string()),
-                    encoding_chain,
-                    fragments: None,
-                };
-                // Source literals are decoded separately below because stng's
-                // byte scan can see a whole minified line rather than each
-                // quoted value. Avoid double-counting when both paths recover
-                // the same encoded literal at the same source offset.
-                push_unique_string(&mut report, &mut seen_strings, decoded);
-            }
+        // Convert stng decoded strings to StringInfo and add to report.
+        // Only decoded strings (base64, xor, etc.): raw literals are already
+        // in the AST.
+        let decoded: Vec<&stng::ExtractedString> = stng_strings
+            .iter()
+            .filter(|es| {
+                matches!(
+                    es.method,
+                    stng::StringMethod::Base64Decode
+                        | stng::StringMethod::Base64ObfuscatedDecode
+                        | stng::StringMethod::Base32Decode
+                        | stng::StringMethod::Base85Decode
+                        | stng::StringMethod::XorDecode
+                        | stng::StringMethod::HexDecode
+                        | stng::StringMethod::UrlDecode
+                        | stng::StringMethod::UnicodeEscapeDecode
+                        | stng::StringMethod::ScriptDecode
+                        | stng::StringMethod::Base64KeystreamDecode
+                )
+            })
+            .collect();
+        // A decoder's output can itself be encoded. Peel the rest so the
+        // string is the innermost content and the chain records how it was
+        // reached (`base64+base64`) — see the same call in the generic
+        // analyzer. Each string is peeled on its own, so a bundle's thousands
+        // are peeled side by side, and added in their order below.
+        let peel = |es: &&stng::ExtractedString| {
+            let chain: Vec<String> = super::generic::stng_method_encoding(es.method)
+                .iter()
+                .map(|link| (*link).to_string())
+                .collect();
+            super::generic::peel_nested_encoding(&es.value, chain)
+        };
+        let peeled: Vec<(String, Vec<String>)> = if decoded.len()
+            >= crate::extractors::encoded_payload::PARALLEL_MIN_STRINGS
+            && crate::rayon_nest::inner_work_parallel()
+        {
+            decoded.par_iter().map(peel).collect()
+        } else {
+            decoded.iter().map(peel).collect()
+        };
+        for (es, (value, encoding_chain)) in decoded.into_iter().zip(peeled) {
+            let decoded = crate::types::StringInfo {
+                value: value.into(),
+                offset: Some(es.data_offset),
+                string_type: es.kind,
+                encoding: "utf-8".to_string(),
+                section: Some("decoded".to_string()),
+                encoding_chain,
+                fragments: None,
+            };
+            // Source literals are decoded separately below because stng's
+            // byte scan can see a whole minified line rather than each
+            // quoted value. Avoid double-counting when both paths recover
+            // the same encoded literal at the same source offset.
+            push_unique_string(&mut report, &mut seen_strings, decoded);
         }
 
         // A reconstructed string is evidence of embedded content, not proof

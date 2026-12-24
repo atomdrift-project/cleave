@@ -139,6 +139,22 @@ impl super::CapabilityMapper {
         order.sort_by_key(|&idx| report.files[idx].depth);
         let mut path_order: Vec<usize> = (0..report.files.len()).collect();
         path_order.sort_unstable_by(|&a, &b| report.files[a].path.cmp(&report.files[b].path));
+        // Where the findings attributed to another record (`src`) are, by
+        // that record's id: the only copies a leaf's withdrawn finding has
+        // outside the leaf. Findings are only ever removed below, so these
+        // stay a superset of what a rescan would find. Rescanning every
+        // finding of every file for each leaf was quadratic: 4 s of one core
+        // on a 100 MiB package with thousands of leaves.
+        let root_sources: FxHashSet<u32> = report.findings.iter().filter_map(|f| f.src).collect();
+        let mut holders: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for (holder, file) in report.files.iter().enumerate() {
+            for source in file.findings.iter().filter_map(|f| f.src) {
+                let files = holders.entry(source).or_default();
+                if files.last() != Some(&holder) {
+                    files.push(holder);
+                }
+            }
+        }
         for idx in order {
             let child_path = &report.files[idx].path;
             if !is_anonymous_leaf(child_path) {
@@ -183,14 +199,17 @@ impl super::CapabilityMapper {
                 .findings
                 .retain(|f| !removed.contains(&f.id));
             // Remove only copies explicitly attributed to this leaf.
-            report
-                .findings
-                .retain(|f| f.src != Some(child_id) || !removed.contains(&f.id));
-            for file in &mut report.files {
-                file.findings
+            if root_sources.contains(&child_id) {
+                report
+                    .findings
                     .retain(|f| f.src != Some(child_id) || !removed.contains(&f.id));
             }
-            self.strike_withdrawn_leaf_legs(report, &parent_path, &removed);
+            for &holder in holders.get(&child_id).into_iter().flatten() {
+                report.files[holder]
+                    .findings
+                    .retain(|f| f.src != Some(child_id) || !removed.contains(&f.id));
+            }
+            self.strike_withdrawn_leaf_legs(report, &path_order, &parent_path, &removed);
         }
     }
 
@@ -202,27 +221,36 @@ impl super::CapabilityMapper {
     fn strike_withdrawn_leaf_legs(
         &self,
         report: &mut AnalysisReport,
+        path_order: &[usize],
         parent_path: &str,
         withdrawn: &FxHashSet<crate::types::Istr>,
     ) {
+        // `path_order` lists the files by path, so those below the parent
+        // are next to each other and the parent is found by search.
         let below = format!("{parent_path}{ENCODING_DELIMITER}");
-        let legs: Vec<String> = report
-            .files
+        let from = path_order.partition_point(|&i| report.files[i].path.as_str() < below.as_str());
+        let legs: Vec<String> = path_order[from..]
             .iter()
-            .filter(|f| {
-                f.path
-                    .strip_prefix(below.as_str())
-                    .is_some_and(|rest| !rest.contains(ARCHIVE_DELIMITER))
-            })
+            .map(|&i| &report.files[i])
+            .take_while(|f| f.path.starts_with(below.as_str()))
+            .filter(|f| !f.path[below.len()..].contains(ARCHIVE_DELIMITER))
             .flat_map(|f| f.findings.iter().map(|finding| finding.id.to_string()))
             .collect();
         let legs: FxHashSet<&str> = legs.iter().map(String::as_str).collect();
         let parent = if parent_path == report.target.path {
             &mut report.findings
-        } else if let Some(file) = report.files.iter_mut().find(|f| f.path == parent_path) {
-            &mut file.findings
         } else {
-            return;
+            // The first file of that path, as a walk of the files finds it.
+            let from = path_order.partition_point(|&i| report.files[i].path.as_str() < parent_path);
+            let first = path_order[from..]
+                .iter()
+                .copied()
+                .take_while(|&i| report.files[i].path == parent_path)
+                .min();
+            let Some(first) = first else {
+                return;
+            };
+            &mut report.files[first].findings
         };
         let own: FxHashSet<&str> = parent.iter().map(|f| f.id.as_str()).collect();
         let struck: FxHashSet<crate::types::Istr> = withdrawn

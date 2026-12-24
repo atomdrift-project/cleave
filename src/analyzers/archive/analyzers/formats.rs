@@ -1,8 +1,31 @@
 //! In-memory member walks for zip, tar, JAR, CHM, ASAR and PHAR archives.
 
 // Split out of the parent module for size; it shares the parent's namespace.
+use super::super::member_data::MemberData;
 #[allow(clippy::wildcard_imports)]
 use super::*;
+
+/// Most members a stream reader holds back to type and hash together.
+const IDENTIFY_BATCH_MEMBERS: usize = 256;
+/// Most bytes of them: a batch is not yet counted in the member window.
+const IDENTIFY_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Members read from an archive and not yet typed or hashed, in read order.
+#[derive(Default)]
+struct Unidentified {
+    /// Path, bytes, and the digest when the archive's reader already has it.
+    members: Vec<(String, MemberData, Option<String>)>,
+    bytes: usize,
+}
+
+impl Unidentified {
+    /// Hold a member back. True once the batch is worth identifying.
+    fn push(&mut self, relative_path: String, data: MemberData, sha256: Option<String>) -> bool {
+        self.bytes += data.len();
+        self.members.push((relative_path, data, sha256));
+        self.members.len() >= IDENTIFY_BATCH_MEMBERS || self.bytes >= IDENTIFY_BATCH_BYTES
+    }
+}
 
 impl ArchiveAnalyzer {
     pub(super) fn analyze_zip_archive_from_filefacts_index(
@@ -62,230 +85,244 @@ impl ArchiveAnalyzer {
         // JAR main-class detection needs the full member list, so JARs keep the
         // all-resident path; everything else streams through a byte-windowed
         // accumulator that never holds more than one window of members resident.
-        // The scope hosts the window's pipelined consumer; every exit path
-        // (including the mid-loop `return Ok(false)` fallbacks) drops the
-        // window and its channel before the scope joins, so it cannot hang.
-        std::thread::scope(|scope| -> Result<bool> {
-            let mut window = MemberWindow::new_in(scope, self, "filefacts ZIP index");
-            let mut jar_members: Vec<MemoryArchiveMember> = Vec::new();
-            let mut pyarmor = pyarmor_members::Collector::default();
-            let mut rc4 = (report.target.file_type == FileType::ApkAndroid.report_file_type())
-                .then(rc4_members::Collector::default);
-            let mut ahead = super::super::read_ahead::MembersAhead::new(
-                scope,
-                data,
-                indexed_entries,
-                crate::rayon_nest::inner_work_parallel(),
-            );
+        // The pool scope hosts the windows that roll, and waits for those of
+        // a producer that leaves early (the mid-loop `return Ok(false)`
+        // fallbacks); the thread scope hosts the read-ahead.
+        std::thread::scope(|threads| {
+            rayon::in_place_scope(|scope| -> Result<bool> {
+                let mut window = MemberWindow::new_in(scope, self, "filefacts ZIP index");
+                let mut jar_members: Vec<MemoryArchiveMember> = Vec::new();
+                let mut pyarmor = pyarmor_members::Collector::default();
+                let mut unidentified = Unidentified::default();
+                let mut rc4 = (report.target.file_type == FileType::ApkAndroid.report_file_type())
+                    .then(rc4_members::Collector::default);
+                let mut ahead = super::super::read_ahead::MembersAhead::new(
+                    threads,
+                    data,
+                    indexed_entries,
+                    crate::rayon_nest::inner_work_parallel(),
+                );
 
-            for (index, entry) in indexed_entries.iter().enumerate() {
-                if self.is_cancelled() {
-                    anyhow::bail!("Analysis cancelled during ZIP member read");
-                }
-                // Stop at the member cap rather than failing: the members read
-                // so far are analyzed by the `finalize` below, and
-                // `check_file_count` has already recorded the hostile reason
-                // that makes the truncation visible as a finding.
-                if !guard.check_file_count() {
-                    guard.add_extraction_note(format!(
-                        "stopped after the {} member cap",
-                        super::super::guards::MAX_FILE_COUNT
-                    ));
-                    break;
-                }
+                for (index, entry) in indexed_entries.iter().enumerate() {
+                    if self.is_cancelled() {
+                        anyhow::bail!("Analysis cancelled during ZIP member read");
+                    }
+                    // Stop at the member cap rather than failing: the members read
+                    // so far are analyzed by the `finalize` below, and
+                    // `check_file_count` has already recorded the hostile reason
+                    // that makes the truncation visible as a finding.
+                    if !guard.check_file_count() {
+                        guard.add_extraction_note(format!(
+                            "stopped after the {} member cap",
+                            super::super::guards::MAX_FILE_COUNT
+                        ));
+                        break;
+                    }
 
-                let entry_name = entry.path.clone();
-                if entry.data_offset.is_none() {
-                    guard.add_extraction_note(format!(
-                        "{entry_name}: listed but not located in the archive, skipped"
-                    ));
-                    continue;
-                }
-                if entry_name.len() > MAX_PATH_COMPONENT_LEN {
-                    guard.add_hostile_reason(HostileArchiveReason::ExcessiveEntryName {
-                        len: entry_name.len(),
-                        preview: entry_name.chars().take(80).collect(),
-                    });
-                }
-
-                let Some(outpath) = sanitize_entry_path(&entry_name, fake_root) else {
-                    guard.add_hostile_reason(HostileArchiveReason::PathTraversal(entry_name));
-                    continue;
-                };
-                let relative_path = outpath
-                    .strip_prefix(fake_root)
-                    .unwrap_or(&outpath)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let entry_type_label = entry.entry_type.as_deref().unwrap_or("regular");
-
-                if entry_type_label == "directory" {
-                    if entry.size_bytes == 0 {
+                    let entry_name = entry.path.clone();
+                    if entry.data_offset.is_none() {
+                        guard.add_extraction_note(format!(
+                            "{entry_name}: listed but not located in the archive, skipped"
+                        ));
                         continue;
                     }
-                    // A "directory" entry that carries data is a file to the
-                    // JVM: ZipFile.getEntry("a/B.class") falls back to
-                    // "a/B.class/", and class-hiding obfuscators (Caesium)
-                    // store every class that way so extractors skip it.
-                    guard.add_extraction_note(format!(
-                        "{entry_name}: directory entry carries {} bytes; analyzed as a file",
-                        entry.size_bytes
-                    ));
-                }
+                    if entry_name.len() > MAX_PATH_COMPONENT_LEN {
+                        guard.add_hostile_reason(HostileArchiveReason::ExcessiveEntryName {
+                            len: entry_name.len(),
+                            preview: entry_name.chars().take(80).collect(),
+                        });
+                    }
 
-                // One encrypted member does not make the rest unreadable.
-                if entry.encrypted
-                    && super::super::zip::read_verified_plaintext_member(data, entry, MAX_FILE_SIZE)
+                    let Some(outpath) = sanitize_entry_path(&entry_name, fake_root) else {
+                        guard.add_hostile_reason(HostileArchiveReason::PathTraversal(entry_name));
+                        continue;
+                    };
+                    let relative_path = outpath
+                        .strip_prefix(fake_root)
+                        .unwrap_or(&outpath)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let entry_type_label = entry.entry_type.as_deref().unwrap_or("regular");
+
+                    if entry_type_label == "directory" {
+                        if entry.size_bytes == 0 {
+                            continue;
+                        }
+                        // A "directory" entry that carries data is a file to the
+                        // JVM: ZipFile.getEntry("a/B.class") falls back to
+                        // "a/B.class/", and class-hiding obfuscators (Caesium)
+                        // store every class that way so extractors skip it.
+                        guard.add_extraction_note(format!(
+                            "{entry_name}: directory entry carries {} bytes; analyzed as a file",
+                            entry.size_bytes
+                        ));
+                    }
+
+                    // One encrypted member does not make the rest unreadable.
+                    if entry.encrypted
+                        && super::super::zip::read_verified_plaintext_member(
+                            data,
+                            entry,
+                            MAX_FILE_SIZE,
+                        )
                         .is_err()
-                {
-                    guard.add_extraction_note(format!("{entry_name}: encrypted, skipped"));
-                    continue;
-                }
+                    {
+                        guard.add_extraction_note(format!("{entry_name}: encrypted, skipped"));
+                        continue;
+                    }
 
-                // A symlink-mode entry records its target, but no link is
-                // made: the JVM, Android and pip ignore unix modes and load it
-                // as an ordinary file, so its bytes are analyzed below too.
-                if entry_type_label == "symlink"
-                    && let Some(target) = super::super::zip::read_indexed_member(data, entry, 4096)
-                        .ok()
-                        .and_then(|bytes| String::from_utf8(bytes).ok())
-                    && symlink_escapes(&outpath, &target, fake_root)
-                {
-                    guard.add_hostile_reason(HostileArchiveReason::SymlinkEscape(format!(
-                        "{entry_name} -> {target}"
-                    )));
-                }
-                guard.record_member_metadata(super::super::guards::ExtractedMemberMetadata {
-                    archive_path: relative_path.clone(),
-                    entry_type: Some(entry_type_label.to_string()),
-                });
-
-                let compressed = entry.compressed_size.unwrap_or(0);
-                let uncompressed = entry.size_bytes;
-                if !guard.check_compression_ratio(compressed, uncompressed) {
-                    continue;
-                }
-                if uncompressed > MAX_FILE_SIZE {
-                    guard.add_hostile_reason(HostileArchiveReason::ExcessiveFileSize {
-                        file: entry_name,
-                        size: uncompressed,
+                    // A symlink-mode entry records its target, but no link is
+                    // made: the JVM, Android and pip ignore unix modes and load it
+                    // as an ordinary file, so its bytes are analyzed below too.
+                    if entry_type_label == "symlink"
+                        && let Some(target) =
+                            super::super::zip::read_indexed_member(data, entry, 4096)
+                                .ok()
+                                .and_then(|bytes| String::from_utf8(bytes).ok())
+                        && symlink_escapes(&outpath, &target, fake_root)
+                    {
+                        guard.add_hostile_reason(HostileArchiveReason::SymlinkEscape(format!(
+                            "{entry_name} -> {target}"
+                        )));
+                    }
+                    guard.record_member_metadata(super::super::guards::ExtractedMemberMetadata {
+                        archive_path: relative_path.clone(),
+                        entry_type: Some(entry_type_label.to_string()),
                     });
-                    continue;
-                }
 
-                // Read no further than the declared size, which the ratio
-                // check trusted: a few KB of deflate can otherwise inflate to
-                // gigabytes in memory. A member that inflates past it keeps
-                // its declared bytes, as readers that trust the header do.
-                let super::super::read_ahead::MemberRead { read, sha256 } = ahead.read(index);
-                let (file_data, overran) = match read {
-                    Ok(read) => read,
-                    // A damaged stream (a hole a partial download left) costs
-                    // the bytes past the damage, not the member or the archive.
-                    Err(error) => match super::super::zip::read_indexed_member_salvage(
-                        data,
-                        entry,
-                        uncompressed,
-                    ) {
-                        Ok(Some(read)) => {
-                            guard.add_extraction_note(format!(
+                    let compressed = entry.compressed_size.unwrap_or(0);
+                    let uncompressed = entry.size_bytes;
+                    if !guard.check_compression_ratio(compressed, uncompressed) {
+                        continue;
+                    }
+                    if uncompressed > MAX_FILE_SIZE {
+                        guard.add_hostile_reason(HostileArchiveReason::ExcessiveFileSize {
+                            file: entry_name,
+                            size: uncompressed,
+                        });
+                        continue;
+                    }
+
+                    // Read no further than the declared size, which the ratio
+                    // check trusted: a few KB of deflate can otherwise inflate to
+                    // gigabytes in memory. A member that inflates past it keeps
+                    // its declared bytes, as readers that trust the header do.
+                    let super::super::read_ahead::MemberRead { read, sha256 } = ahead.read(index);
+                    let (file_data, overran) = match read {
+                        Ok(read) => read,
+                        // A damaged stream (a hole a partial download left) costs
+                        // the bytes past the damage, not the member or the archive.
+                        Err(error) => match super::super::zip::read_indexed_member_salvage(
+                            data,
+                            entry,
+                            uncompressed,
+                        ) {
+                            Ok(Some(read)) => {
+                                guard.add_extraction_note(format!(
                                 "{relative_path}: member stream failed after {} bytes ({error:#}); kept them",
                                 read.0.len()
                             ));
-                            read
-                        }
-                        Ok(None) => {
-                            guard.add_extraction_note(format!(
-                                "{relative_path}: unreadable ({error:#}), skipped"
-                            ));
-                            continue;
-                        }
-                        Err(_) => return Ok(false),
-                    },
-                };
-                if overran {
-                    guard.add_extraction_note(format!(
+                                read
+                            }
+                            Ok(None) => {
+                                guard.add_extraction_note(format!(
+                                    "{relative_path}: unreadable ({error:#}), skipped"
+                                ));
+                                continue;
+                            }
+                            Err(_) => return Ok(false),
+                        },
+                    };
+                    if overran {
+                        guard.add_extraction_note(format!(
                         "{relative_path}: inflates past its declared {uncompressed} bytes; kept those"
                     ));
-                }
-                let written = file_data.len() as u64;
-                // Same as the member cap: stop, keep, and let the recorded
-                // hostile reason speak for the archive.
-                if !guard.check_bytes(written, &relative_path) {
-                    guard.add_extraction_note(
-                        "stopped at the total extraction size cap".to_string(),
-                    );
-                    break;
-                }
-
-                let logical_path = Path::new(&relative_path);
-                let file_type =
-                    crate::analyzers::detect_file_type_from_data(logical_path, &file_data);
-                let sha256 = sha256.unwrap_or_else(|| calculate_sha256(&file_data));
-                let member = MemoryArchiveMember {
-                    relative_path,
-                    data: file_data.into(),
-                    file_type,
-                    sha256,
-                    container_kind: None,
-                };
-                pyarmor.observe(&member);
-                if let Some(rc4) = rc4.as_mut() {
-                    rc4.observe(&member, &|| self.is_cancelled());
-                }
-                if is_jar {
-                    jar_members.push(member);
-                } else {
-                    window.push(member);
-                }
-            }
-
-            if let Some(rc4) = rc4 {
-                for recovered in rc4.recover(
-                    |message| {
-                        report.metadata.errors.push(message);
-                        report
-                            .analysis_gaps
-                            .record(crate::types::AnalysisGap::EmbeddedSourceIncomplete);
-                    },
-                    self.cancelled.as_deref(),
-                ) {
-                    if !guard.check_file_count()
-                        || !guard.check_bytes(recovered.data.len() as u64, &recovered.relative_path)
-                    {
+                    }
+                    let written = file_data.len() as u64;
+                    // Same as the member cap: stop, keep, and let the recorded
+                    // hostile reason speak for the archive.
+                    if !guard.check_bytes(written, &relative_path) {
                         guard.add_extraction_note(
-                            "RC4 code-asset recovery exceeded the archive extraction budget".into(),
+                            "stopped at the total extraction size cap".to_string(),
                         );
                         break;
                     }
-                    window.push(recovered);
-                }
-            }
 
-            for member in pyarmor.recover(
-                |message| guard.add_extraction_note(message),
-                || self.is_cancelled(),
-            ) {
-                if is_jar {
-                    jar_members.push(member);
-                } else {
-                    window.push(member);
+                    if unidentified.push(relative_path, file_data.into(), sha256) {
+                        for member in self.identify_members(&mut unidentified) {
+                            pyarmor.observe(&member);
+                            if let Some(rc4) = rc4.as_mut() {
+                                rc4.observe(&member, &|| self.is_cancelled());
+                            }
+                            if is_jar {
+                                jar_members.push(member);
+                            } else {
+                                window.push(member);
+                            }
+                        }
+                    }
                 }
-            }
-            if is_jar {
-                self.analyze_jar_members_in_memory(&jar_members, archive_path, report, start);
-            } else {
-                window.finalize(
-                    report,
-                    start,
-                    "ZIP archive",
-                    vec![
-                        "archive_analyzer".to_string(),
-                        "filefacts_zip_index".to_string(),
-                    ],
-                );
-            }
-            Ok(true)
+                for member in self.identify_members(&mut unidentified) {
+                    pyarmor.observe(&member);
+                    if let Some(rc4) = rc4.as_mut() {
+                        rc4.observe(&member, &|| self.is_cancelled());
+                    }
+                    if is_jar {
+                        jar_members.push(member);
+                    } else {
+                        window.push(member);
+                    }
+                }
+
+                if let Some(rc4) = rc4 {
+                    for recovered in rc4.recover(
+                        |message| {
+                            report.metadata.errors.push(message);
+                            report
+                                .analysis_gaps
+                                .record(crate::types::AnalysisGap::EmbeddedSourceIncomplete);
+                        },
+                        self.cancelled.as_deref(),
+                    ) {
+                        if !guard.check_file_count()
+                            || !guard
+                                .check_bytes(recovered.data.len() as u64, &recovered.relative_path)
+                        {
+                            guard.add_extraction_note(
+                                "RC4 code-asset recovery exceeded the archive extraction budget"
+                                    .into(),
+                            );
+                            break;
+                        }
+                        window.push(recovered);
+                    }
+                }
+
+                for member in pyarmor.recover(
+                    |message| guard.add_extraction_note(message),
+                    || self.is_cancelled(),
+                ) {
+                    if is_jar {
+                        jar_members.push(member);
+                    } else {
+                        window.push(member);
+                    }
+                }
+                if is_jar {
+                    self.analyze_jar_members_in_memory(&jar_members, archive_path, report, start);
+                } else {
+                    window.finalize(
+                        report,
+                        start,
+                        "ZIP archive",
+                        vec![
+                            "archive_analyzer".to_string(),
+                            "filefacts_zip_index".to_string(),
+                        ],
+                    );
+                }
+                Ok(true)
+            })
         })
     }
 
@@ -333,10 +370,11 @@ impl ArchiveAnalyzer {
         // all-resident path.
         // Scope for the window's pipelined consumer; all exit paths drop the
         // window (and its sender) before the join.
-        std::thread::scope(|scope| -> Result<()> {
+        rayon::in_place_scope(|scope| -> Result<()> {
             let mut window = MemberWindow::new_in(scope, self, "memory ZIP");
             let mut jar_members: Vec<MemoryArchiveMember> = Vec::new();
             let mut pyarmor = pyarmor_members::Collector::default();
+            let mut unidentified = Unidentified::default();
             let mut rc4 = (report.target.file_type == FileType::ApkAndroid.report_file_type())
                 .then(rc4_members::Collector::default);
 
@@ -500,17 +538,21 @@ impl ArchiveAnalyzer {
                     break;
                 }
 
-                let logical_path = Path::new(&relative_path);
-                let file_type =
-                    crate::analyzers::detect_file_type_from_data(logical_path, &file_data);
-                let sha256 = calculate_sha256(&file_data);
-                let member = MemoryArchiveMember {
-                    relative_path,
-                    data: file_data.into(),
-                    file_type,
-                    sha256,
-                    container_kind: None,
-                };
+                if unidentified.push(relative_path, file_data.into(), None) {
+                    for member in self.identify_members(&mut unidentified) {
+                        pyarmor.observe(&member);
+                        if let Some(rc4) = rc4.as_mut() {
+                            rc4.observe(&member, &|| self.is_cancelled());
+                        }
+                        if is_jar {
+                            jar_members.push(member);
+                        } else {
+                            window.push(member);
+                        }
+                    }
+                }
+            }
+            for member in self.identify_members(&mut unidentified) {
                 pyarmor.observe(&member);
                 if let Some(rc4) = rc4.as_mut() {
                     rc4.observe(&member, &|| self.is_cancelled());
@@ -589,6 +631,44 @@ impl ArchiveAnalyzer {
         })
     }
 
+    /// Type and hash the members held back, together, and hand them over.
+    ///
+    /// One at a time on the reading thread, this was most of what that
+    /// thread did, and the pool waited on it: an npm tarball of small files
+    /// kept 1 to 5 of 16 cores busy for 12 s, 60% of the reader's time spent
+    /// identifying. Order is the read order.
+    fn identify_members(&self, unidentified: &mut Unidentified) -> Vec<MemoryArchiveMember> {
+        use rayon::prelude::*;
+        let members = std::mem::take(&mut unidentified.members);
+        unidentified.bytes = 0;
+        let identify = |(relative_path, data, sha256): (String, MemberData, Option<String>)| {
+            // One identification serves both the member's type and the
+            // analysis that opens it: it tries XOR recovery on anything
+            // opaque, which made the second one a tenth of a tarball's CPU.
+            let path = Path::new(&relative_path);
+            let fileid = filefacts::FileId::from_path_and_bytes(path, &data);
+            let file_type = crate::analyzers::detect_file_type_from_detected(
+                path,
+                &data,
+                Some(fileid.file_type()),
+            );
+            let sha256 = sha256.unwrap_or_else(|| calculate_sha256(&data));
+            MemoryArchiveMember {
+                relative_path,
+                data,
+                file_type,
+                sha256,
+                container_kind: None,
+                fileid: Some(fileid),
+            }
+        };
+        if members.len() > 1 && self.members_run_parallel(members.len()) {
+            members.into_par_iter().map(identify).collect()
+        } else {
+            members.into_iter().map(identify).collect()
+        }
+    }
+
     /// Tar-family twin of [`Self::analyze_zip_archive_in_memory`]: stream the
     /// entries straight from the (decompressing) reader into the member
     /// window instead of extracting to a temp tree and walking it back.
@@ -622,11 +702,12 @@ impl ArchiveAnalyzer {
         // truncated or hostile stream stops the walk, and the members read
         // before the cut are still analyzed (with an extraction note) as long
         // as there is at least one; with none, the error surfaces.
-        std::thread::scope(|scope| -> Result<()> {
+        rayon::in_place_scope(|scope| -> Result<()> {
             let mut window = MemberWindow::new_in(scope, self, "memory TAR");
             let mut pyarmor = pyarmor_members::Collector::default();
             let mut pushed = 0usize;
             let mut stop_reason: Option<anyhow::Error> = None;
+            let mut unidentified = Unidentified::default();
             let mut entries = archive.entries()?;
             loop {
                 if self.is_cancelled() {
@@ -790,23 +871,20 @@ impl ArchiveAnalyzer {
                     continue;
                 }
 
-                let logical_path = Path::new(&rel_path);
-                let file_type =
-                    crate::analyzers::detect_file_type_from_data(logical_path, &file_data);
-                let sha256 = calculate_sha256(&file_data);
-                let member = MemoryArchiveMember {
-                    relative_path: rel_path,
-                    data: file_data,
-                    file_type,
-                    sha256,
-                    container_kind: None,
-                };
-                pyarmor.observe(&member);
-                window.push(member);
                 pushed += 1;
+                if unidentified.push(rel_path, file_data, None) {
+                    for member in self.identify_members(&mut unidentified) {
+                        pyarmor.observe(&member);
+                        window.push(member);
+                    }
+                }
                 if stop_reason.is_some() {
                     break;
                 }
+            }
+            for member in self.identify_members(&mut unidentified) {
+                pyarmor.observe(&member);
+                window.push(member);
             }
             repairs.report(guard);
             if let Some(e) = stop_reason {
@@ -925,6 +1003,7 @@ impl ArchiveAnalyzer {
                     data: data.into(),
                     file_type: FileType::JavaClass,
                     container_kind: Some("jphp-compiled-class".to_string()),
+                    fileid: None,
                 });
             }
         }
@@ -1103,6 +1182,7 @@ impl ArchiveAnalyzer {
                 file_type,
                 sha256,
                 container_kind: None,
+                fileid: None,
             });
         }
 
@@ -1153,7 +1233,7 @@ impl ArchiveAnalyzer {
         let fake_root = Path::new("/__cleave_archive__");
         // Scope for the window's pipelined consumer; all exit paths drop the
         // window (and its sender) before the join.
-        std::thread::scope(|scope| -> Result<()> {
+        rayon::in_place_scope(|scope| -> Result<()> {
             let mut window = MemberWindow::new_in(scope, self, "memory ASAR");
 
             for (entry_path, data_offset, entry_size) in entries {
@@ -1233,6 +1313,7 @@ impl ArchiveAnalyzer {
                     file_type,
                     sha256,
                     container_kind: None,
+                    fileid: None,
                 };
                 window.push(member);
             }
@@ -1264,7 +1345,7 @@ impl ArchiveAnalyzer {
         let fake_root = Path::new("/__cleave_archive__");
         // Scope for the window's pipelined consumer; all exit paths drop the
         // window (and its sender) before the join.
-        std::thread::scope(|scope| -> Result<()> {
+        rayon::in_place_scope(|scope| -> Result<()> {
             let mut window = MemberWindow::new_in(scope, self, "memory phar");
 
             for entry in entries {
@@ -1354,6 +1435,7 @@ impl ArchiveAnalyzer {
                     file_type,
                     sha256,
                     container_kind: None,
+                    fileid: None,
                 });
             }
 
@@ -1394,7 +1476,7 @@ impl ArchiveAnalyzer {
             self.members_run_parallel(total_files),
             member_priority,
             |member| self.analyze_one_member(member, slow_log_label),
-            |result| acc.fold(result, &self.engine),
+            |result| acc.fold(result),
         );
         acc.finalize(report, start, archive_label, tools_used, total_files);
     }
@@ -1423,7 +1505,7 @@ impl ArchiveAnalyzer {
             self.members_run_parallel(members.len()),
             |member| member_priority(member),
             |member| self.analyze_one_member(member, slow_log_label),
-            |result| acc.fold(result, &self.engine),
+            |result| acc.fold(result),
         );
         acc.finalize(report, start, archive_label, tools_used, total_files);
     }
@@ -1467,6 +1549,7 @@ impl ArchiveAnalyzer {
                 &member.data,
                 &member.file_type,
                 &member.sha256,
+                member.fileid,
             )
         })) {
             Ok(Ok(Some(mut r))) => {
@@ -1508,8 +1591,8 @@ impl ArchiveAnalyzer {
             );
         }
 
-        Some(MemberAnalysisResult {
-            go_source: (member.file_type == FileType::Go).then(|| {
+        Some(MemberAnalysisResult::new(
+            (member.file_type == FileType::Go).then(|| {
                 if member.data.len() <= 2 * 1024 * 1024 {
                     String::from_utf8_lossy(&member.data).into_owned()
                 } else {
@@ -1517,9 +1600,10 @@ impl ArchiveAnalyzer {
                 }
             }),
             entry_path,
-            archive_location,
+            &archive_location,
             entry_metadata,
-            report: member_report,
-        })
+            member_report,
+            &self.engine,
+        ))
     }
 }

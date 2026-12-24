@@ -753,14 +753,14 @@ pub(crate) fn shared(root: &Path) -> Result<Arc<RuleSources>> {
     Ok(snapshot)
 }
 
-/// Release the source text once validation has built its mapper and YARA engine.
-#[cfg(feature = "lint")]
-pub(crate) fn release_unused(root: &Path) {
-    if let Ok(root) = fs::canonicalize(root) {
-        SOURCES
-            .write()
-            .retain(|s| s.root != root || Arc::strong_count(s) > 1);
-    }
+/// Release the rule text no load is reading.
+///
+/// A snapshot is kept so that the loads of one startup share a single read
+/// of the tree. Once the mapper and the YARA engine are built nothing reads
+/// it, and a process that lives on holds the text of every rule file for
+/// nothing: 150 MiB for 61k files. A later load reads the tree again.
+pub fn release_idle() {
+    SOURCES.write().retain(|s| Arc::strong_count(s) > 1);
 }
 
 pub(crate) fn invalidate() {

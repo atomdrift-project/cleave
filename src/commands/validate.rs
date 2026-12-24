@@ -347,7 +347,7 @@ pub fn run_with_options(
     }
     let plan_ms = plan_started.elapsed().as_millis();
 
-    crate::rule_sources::release_unused(&traits_dir);
+    crate::rule_sources::release_idle();
     let selected: Vec<usize> = (0..targets.len()).filter(|&i| plan.run[i]).collect();
     if !warm_buckets && selected.len() >= 1024 {
         cleave::prewarm_yara_buckets_background(options.third_party_yara);

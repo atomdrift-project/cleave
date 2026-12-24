@@ -328,6 +328,11 @@ pub const VARIABLES: &[Variable] = &[
         Tuning,
         "Threads in the source leaf pool.",
     ),
+    var(
+        "CLEAVE_SOURCE_WORKING_SET_MB",
+        Tuning,
+        "Memory the scripts analysed at once may be expected to hold.",
+    ),
     var("CLEAVE_SKIP_TRAITS", Testing, "Run without any rules."),
     var("CLEAVE_SKIP_YARA", Testing, "Run without YARA rules."),
     var(

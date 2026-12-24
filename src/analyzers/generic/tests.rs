@@ -171,10 +171,9 @@ traits:
     }
     bytes.push(b'\n');
     assert!(std::str::from_utf8(&bytes).is_err());
-    let lossy = String::from_utf8_lossy(&bytes);
     let report = analyzer.analyze_source_internal(
         &PathBuf::from("remapped.bat"),
-        &lossy,
+        &LossyText::of_bytes(&bytes),
         None,
         Some(&bytes),
         None,

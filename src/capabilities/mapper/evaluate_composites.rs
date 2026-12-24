@@ -577,6 +577,28 @@ impl super::CapabilityMapper {
                 updates.insert(idx, edits);
             }
         }
+        // Where the copies of each downgraded finding are: `None` for the
+        // root's own list, else the file. A downgrade lowers only copies of
+        // its own id, so they are located once: walking every finding of every
+        // file per downgrade was quadratic (4 s of a core on a 100 MiB package).
+        let mut copies: rustc_hash::FxHashMap<String, Vec<(Option<usize>, usize)>> = updates
+            .iter()
+            .flat_map(|(&idx, edits)| {
+                let findings = &report.files[idx].findings;
+                edits
+                    .iter()
+                    .map(move |edit| (findings[edit.index].id.to_string(), Vec::new()))
+            })
+            .collect();
+        let files = report.files.iter().enumerate();
+        let lists = files.map(|(idx, file)| (Some(idx), &file.findings));
+        for (file, findings) in std::iter::once((None, &report.findings)).chain(lists) {
+            for (at, finding) in findings.iter().enumerate() {
+                if let Some(found) = copies.get_mut(finding.id.as_str()) {
+                    found.push((file, at));
+                }
+            }
+        }
         let mut touched: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
         for (idx, edits) in updates {
             let child_id = report.files[idx].id;
@@ -620,10 +642,11 @@ impl super::CapabilityMapper {
                         copy.downgraded = edit.downgraded;
                     }
                 };
-                report.findings.iter_mut().for_each(lower);
-                for (other, file) in report.files.iter_mut().enumerate() {
-                    if other != idx {
-                        file.findings.iter_mut().for_each(lower);
+                for &(file, at) in copies.get(finding_id.as_str()).into_iter().flatten() {
+                    match file {
+                        None => lower(&mut report.findings[at]),
+                        Some(other) if other != idx => lower(&mut report.files[other].findings[at]),
+                        Some(_) => {}
                     }
                 }
             }

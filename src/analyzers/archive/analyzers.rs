@@ -42,12 +42,22 @@ use crate::types::{
 };
 use crate::yara_engine::YaraScan;
 use anyhow::{Context, Result};
-use rayon::prelude::*;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
+
+mod dispatch;
+use dispatch::{
+    FLIGHT_WAIT_MIN_BYTES, MEMBER_ANALYSIS_DEPTH, NextBatch, disk_member_priority,
+    for_each_priority_member, member_priority, par_filter_fold_members,
+    par_filter_fold_owned_members, par_filter_map_members, roll_batches, source_leaf_min_bytes,
+    source_leaf_threads, source_working_set, with_nested_archive_stack,
+};
+#[cfg(test)]
+use dispatch::{MemberDispatch, MemberPriority, for_each_group_with_isolated_members};
 
 mod member;
 
@@ -221,476 +231,174 @@ fn read_member_tolerant<R: Read>(
     }
 }
 
-// Member analyses currently on this thread's stack (see
-// `ArchiveAnalyzer::member_may_wait`).
-
-/// Members at or above the single-flight wait floor stay on their lane
-/// thread in a parallel member window (see `par_filter_fold_members`).
-/// How many heavy members one archive analyzes at a time
-/// (`CLEAVE_HEAVY_MEMBER_PARALLEL`, default 32; 1 restores the serial walk).
-/// Wider is faster on archives of many large bundles, at a modest cost in
-/// peak RSS.
-fn heavy_member_parallelism() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        crate::env::parse::<usize>("CLEAVE_HEAVY_MEMBER_PARALLEL")
-            .filter(|&n| n > 0)
-            .unwrap_or(32)
-    })
-}
-
-/// Whether an archive's heavy members start largest-first, native ones ahead
-/// of the rest (`CLEAVE_PRIORITY_HEAVY_MEMBERS=0` restores archive order). In
-/// archive order a large member near the end of the central directory starts
-/// last and runs on alone after the pool has drained: a wheel whose 42 MB
-/// extension module is its final member spent its last 5 s on one thread.
-fn prioritized_heavy_members() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| crate::env::bool_var("CLEAVE_PRIORITY_HEAVY_MEMBERS").unwrap_or(true))
-}
-
-/// Native analysis includes a long external disassembly pass. Start those
-/// members before source bundles, then prefer larger members in each class.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MemberDispatch {
-    WholeMember(usize),
-    // Claim or wait for the member flight off-pool, then enter the source
-    // pool inside analyze_extracted_member_with_flight. Entering it earlier
-    // would disable safe duplicate waits and repeat identical large bundles.
-    SourceAnalysis,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct MemberPriority {
-    native: bool,
-    bytes: usize,
-    dispatch: Option<MemberDispatch>,
-}
-
-fn member_priority(member: &MemoryArchiveMember) -> Option<MemberPriority> {
-    if member.data.len() < FLIGHT_WAIT_MIN_BYTES {
-        return None;
-    }
-    let native = matches!(member.file_type, FileType::Elf | FileType::Pe);
-    let dispatch = if native && member.data.len() >= 16 * 1024 * 1024 {
-        native_member_threads().map(MemberDispatch::WholeMember)
-    } else if member.file_type.is_source_code() && member.data.len() >= source_leaf_min_bytes() {
-        static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *EARLY.get_or_init(|| crate::env::flag("CLEAVE_SOURCE_EARLY_DISPATCH")) {
-            source_leaf_threads().map(|_| MemberDispatch::SourceAnalysis)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Some(MemberPriority {
-        native,
-        bytes: member.data.len(),
-        dispatch,
-    })
-}
-
-/// Pull from the ranked queue when a worker becomes available. Parallel
-/// iterator splitting alone can admit a low-priority half before the second
-/// expensive member. Each invocation still belongs to its original index,
-/// so callers can deliver results in archive order.
-fn for_each_priority_member(indices: &[usize], f: impl Fn(usize) + Sync + Send) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let next = AtomicUsize::new(0);
-    let workers = indices.len().min(rayon::current_num_threads());
-    (0..workers).into_par_iter().for_each(|_| {
-        while let Some(&index) = indices.get(next.fetch_add(1, Ordering::Relaxed)) {
-            f(index);
-        }
-    });
-}
-
-fn native_member_threads() -> Option<usize> {
-    static THREADS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *THREADS.get_or_init(|| {
-        crate::env::parse::<usize>("CLEAVE_NATIVE_MEMBER_THREADS").filter(|&n| n > 0)
-    })
-}
-
-fn source_leaf_threads() -> Option<usize> {
-    static THREADS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *THREADS
-        .get_or_init(|| crate::env::parse::<usize>("CLEAVE_SOURCE_LEAF_THREADS").filter(|&n| n > 0))
-}
-
-/// Minimum source member size for the optional private leaf pool. Medium
-/// bundles can also spend most of their wall time waiting on unrelated work
-/// stolen by nested joins; allow measuring that boundary independently of
-/// the number of workers in the private pool.
-fn source_leaf_min_bytes() -> usize {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        crate::env::parse::<usize>("CLEAVE_SOURCE_LEAF_MIN_KB")
-            .filter(|&kb| kb > 0)
-            .unwrap_or(4096)
-            .saturating_mul(1024)
-    })
-}
-
-/// Start isolated leaf members without waiting for a free scan worker. A
-/// source pool created only inside its member task cannot help when that task
-/// sits behind unrelated nested joins. The caller supplies one bounded heavy
-/// group; results still use original indices and ordinary work stays on Rayon.
-fn for_each_group_with_isolated_members(
-    indices: &[usize],
-    dispatch: impl Fn(usize) -> Option<MemberDispatch>,
-    f: impl Fn(usize) + Sync + Send,
-) {
-    std::thread::scope(|scope| {
-        let mut ordinary = Vec::new();
-        for &index in indices {
-            if let Some(dispatch) = dispatch(index) {
-                let f = &f;
-                scope.spawn(move || match dispatch {
-                    MemberDispatch::WholeMember(threads) => {
-                        crate::rayon_nest::with_isolated_leaf_pool(threads, || f(index))
-                    }
-                    MemberDispatch::SourceAnalysis => f(index),
-                });
-            } else {
-                ordinary.push(index);
-            }
-        }
-        for_each_priority_member(&ordinary, &f);
-    });
-}
-
-/// Smallest member a busy single-flight is worth waiting for; smaller
-/// duplicates are analyzed independently.
-const FLIGHT_WAIT_MIN_BYTES: usize = 256 << 10;
-
-/// How many heavy members a serial walk analyses ahead of archive order. Each
-/// one's report is held until the walk reaches its place.
-const SERIAL_HEAVY_FIRST: usize = 8;
-
-/// The priority of a member on disk, known only by its size.
-fn disk_member_priority(bytes: u64) -> Option<MemberPriority> {
-    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-    (bytes >= FLIGHT_WAIT_MIN_BYTES).then_some(MemberPriority {
-        native: false,
-        bytes,
-        dispatch: None,
-    })
-}
-thread_local! {
-    static MEMBER_ANALYSIS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Retain the caller's bounded Rayon ownership while providing stack headroom.
-/// A joined std::thread lost that thread-local context, leaving nested archives
-/// serial while multiple top-level reports remained resident. Stack growth
-/// stays on the same thread and cannot create an extra parallel owner.
-fn with_nested_archive_stack<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
-    const RED_ZONE: usize = 8 * 1024 * 1024;
-    const STACK_SIZE: usize = 16 * 1024 * 1024;
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        stacker::maybe_grow(RED_ZONE, STACK_SIZE, work)
-    }))
-    .map_err(|error| {
-        let message = error
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| error.downcast_ref::<&str>().copied())
-            .unwrap_or("unknown panic payload");
-        anyhow::anyhow!("Nested archive analysis panicked: {message}")
-    })?
-}
-
-/// Filter-map `items` in parallel for the top archive, sequentially for nested
-/// archives.
-///
-/// `parallel` is [`ArchiveAnalyzer::members_run_parallel`]. The top archive fans its
-/// members across the rayon pool so an idle worker can steal member work via
-/// rayon's work-stealing — that is "parallel when slots are free, serial when
-/// they're not", and it fills the long tail of a directory scan when only one
-/// big archive remains (the other scan threads would otherwise sit idle). It
-/// does *not* depend on being the outermost rayon context: under `cleave scan`'s
-/// `par_bridge` walk (or an embedding host's slot pool) the top archive is already inside a
-/// rayon thread, yet still benefits from fanning members out to drain the tail.
-///
-/// Nested archives (`depth >= 1`) stay serial: their members already run inside
-/// a parallel member task, so a second fan-out level only deepens rayon nesting
-/// — extra deadlock pressure on small pools (an embedding host runs 4-thread slots sized
-/// precisely for the recursion chain) — without exposing usable parallelism.
-fn par_filter_map_members<T, U, F>(items: &[T], parallel: bool, f: F) -> Vec<U>
-where
-    T: Sync,
-    U: Send,
-    F: Fn(&T) -> Option<U> + Sync + Send,
-{
-    // Stack-overflow guard: a rayon worker blocked in a nested join (e.g. a
-    // member's scan_bytes par_iter) steals whatever task is pending — on a
-    // shared pool that includes *other* in-flight analyses' member tasks — and
-    // runs it on top of its current stack. Each stolen task can block and
-    // steal again, so frames from independent deep analyses compound without
-    // bound; no fixed thread stack survives that (an embedding host overflowed 64 MB
-    // with 4 large archives in flight). maybe_grow moves the member task onto
-    // a fresh heap-allocated stack segment whenever headroom is low, making
-    // the compounding harmless. The red zone must cover one member's full
-    // sequential chain (including in-place nested-archive recursion, capped at
-    // depth 3) since the next check only happens at the next member boundary.
-    // When headroom is fine the call is a thread-local read and a compare.
-    const MEMBER_RED_ZONE: usize = 64 * 1024 * 1024;
-    const MEMBER_GROWN_STACK: usize = 128 * 1024 * 1024;
-    let f = |item: &T| stacker::maybe_grow(MEMBER_RED_ZONE, MEMBER_GROWN_STACK, || f(item));
-    if !parallel {
-        return items.iter().filter_map(f).collect();
-    }
-    // One window at a time. A rayon worker drains its own deque before it
-    // looks at the shared injector, so one unbounded `par_iter` over tens of
-    // thousands of members keeps every worker until it finishes, and every
-    // other analysis's join waits behind it — h2o.jar's 70k classes held the
-    // whole pool for 34 minutes. Windows the size the fold path already uses
-    // bound that wait to one window.
-    items
-        .chunks(member_window_count().max(1))
-        .flat_map(|window| window.par_iter().filter_map(&f).collect::<Vec<_>>())
-        .collect()
-}
-
-/// Streaming sibling of [`par_filter_map_members`]: fold each produced value
-/// into the accumulator the moment its producer finishes, instead of
-/// collecting the whole batch first. On member-heavy windows the collect held
-/// every member's full pre-fold report co-resident until the serial fold loop
-/// drained it — several hundred MB to ~1 GB of pure peak on a big window
-/// (memprofile: 1.9 GB net-live in the analyze phase). With streaming, at
-/// at most one bounded scheduling window of reports in flight. The fold is
-/// orders of magnitude cheaper than the analysis that feeds it, so lock
-/// contention is noise.
-// The state lock intentionally remains held while folding the contiguous
-// prefix: releasing it would let another producer advance and fold a later
-// item concurrently, breaking the input-order guarantee.
-#[allow(clippy::significant_drop_tightening)]
-///
-/// `priority` classifies heavy members and ranks them when prioritized
-/// admission is enabled. Heavy members run in bounded groups; light members
-/// can run concurrently with that group. Folding always follows input order.
-///
-/// An analysis that may not fan out (`parallel` false) walks its members on
-/// this thread, the [`SERIAL_HEAVY_FIRST`] heaviest ahead of the rest, and
-/// asks again before each one: once it may fan out, the members left do.
-fn par_filter_fold_members<T, U, F>(
-    items: &[T],
-    parallel: bool,
-    priority: impl Fn(&T) -> Option<MemberPriority> + Sync,
-    f: F,
-    fold: impl FnMut(U) + Send,
-) where
-    T: Sync,
-    U: Send,
-    F: Fn(&T) -> Option<U> + Sync + Send,
-{
-    const MEMBER_RED_ZONE: usize = 64 * 1024 * 1024;
-    const MEMBER_GROWN_STACK: usize = 128 * 1024 * 1024;
-    let f = |item: &T| stacker::maybe_grow(MEMBER_RED_ZONE, MEMBER_GROWN_STACK, || f(item));
-    let mut parallel = parallel;
-    let mut walked = 0;
-    // Ordered streaming fold: results are folded in ITEM order (identical to
-    // the old collect-then-fold — member record order, rollup tie-breaks and
-    // YARA dedup order are all arrival-order-sensitive), but each result is
-    // folded as soon as the order allows instead of after the whole batch.
-    // Out-of-order completions buffer until their predecessors fold, so the
-    // co-resident set is bounded by completion skew (typically ~#threads)
-    // rather than the window size.
-    struct Ordered<U> {
-        next: usize,
-        pending: std::collections::BTreeMap<usize, Option<U>>,
-    }
-    let fold = std::sync::Mutex::new(fold);
-    // A single early straggler can otherwise let every later completion pile
-    // into `pending`; on the generic disk-walk path that means up to 100,000
-    // full member reports despite the function being described as streaming.
-    // Sequential bounded chunks preserve exact item order while retaining the
-    // measured 2,048-member scheduling window.
-    // Under live host-memory pressure (see `mem_pressure`) a chunk runs
-    // serially on this thread instead of fanning out — no new member working
-    // set stacks onto a host with no room for it — and the walk resumes
-    // parallel on the next chunk once memory frees. Pressured chunks are
-    // short so that re-check comes quickly. Deliberately not a lock: a member
-    // that is itself an archive waits on its own nested walk, and a
-    // process-wide mutex held across that wait would deadlock the pool.
-    const PRESSURED_CHUNK: usize = 16;
-    let mut start = 0;
-    while start < items.len() {
-        let pressured = crate::mem_pressure::under_pressure();
-        let len = if pressured {
-            PRESSURED_CHUNK
-        } else {
-            member_window_count().max(1)
-        };
-        let end = start.saturating_add(len).min(items.len());
-        let chunk = &items[start..end];
-        start = end;
-        if pressured {
-            for u in chunk.iter().filter_map(f) {
-                let mut g = fold
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                g(u);
-            }
-            continue;
-        }
-        let state = std::sync::Mutex::new(Ordered {
-            next: 0,
-            pending: std::collections::BTreeMap::new(),
-        });
-        let deliver = |i: usize, u: Option<U>| {
-            let mut st = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.pending.insert(i, u);
-            // Drain the contiguous prefix. Holding `state` while folding
-            // keeps drains single-threaded; producers only block here when
-            // they have nothing left to analyze anyway.
-            loop {
-                let next = st.next;
-                match st.pending.first_entry() {
-                    Some(entry) if *entry.key() == next => {
-                        let (_, u) = entry.remove_entry();
-                        st.next += 1;
-                        if let Some(u) = u {
-                            let mut g = fold
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            g(u);
-                        }
-                    }
-                    _ => break,
-                }
-            }
-        };
-        let (mut heavy_items, mut light_items): (Vec<usize>, Vec<usize>) =
-            (0..chunk.len()).partition(|&i| priority(&chunk[i]).is_some());
-        let prioritized = prioritized_heavy_members();
-        if prioritized {
-            heavy_items.sort_by_key(|&i| std::cmp::Reverse(priority(&chunk[i])));
-        }
-        if !parallel {
-            // Serial walk, re-checked per member: the scan may enter its drain
-            // phase (see `rayon_nest::toplevel_draining`) while a whale is
-            // still walking, at which point the remaining members fan out
-            // instead of finishing one by one on an otherwise idle pool. The
-            // heaviest go first: a member analysed for seconds on one thread
-            // cannot fan out, and met last in archive order it ran on alone
-            // after everything else had finished.
-            let ahead = if prioritized {
-                &heavy_items[..heavy_items.len().min(SERIAL_HEAVY_FIRST)]
-            } else {
-                &[]
-            };
-            let in_order = (0..chunk.len()).filter(|i| !ahead.contains(i));
-            let mut left = vec![true; chunk.len()];
-            for i in ahead.iter().copied().chain(in_order) {
-                if walked > 0
-                    && items.len() - walked > 1
-                    && crate::rayon_nest::inner_work_parallel()
-                {
-                    parallel = true;
-                    break;
-                }
-                deliver(i, f(&chunk[i]));
-                left[i] = false;
-                walked += 1;
-            }
-            if !parallel {
-                continue;
-            }
-            heavy_items.retain(|&i| left[i]);
-            light_items.retain(|&i| left[i]);
-        }
-        // `join`'s left side runs here; the right side is the only stealable
-        // job. Heavy members run a bounded number at a time rather than one
-        // after another: an archive of dozens of multi-MB minified bundles
-        // otherwise spends most of its wall on one thread while the pool
-        // idles. The bound keeps the concurrent working set of big
-        // members — each holds its strings, parse tree and regex scratch —
-        // from multiplying across every archive in flight.
-        rayon::join(
-            || {
-                for group in heavy_items.chunks(heavy_member_parallelism()) {
-                    if group
-                        .iter()
-                        .any(|&i| priority(&chunk[i]).is_some_and(|p| p.dispatch.is_some()))
-                    {
-                        for_each_group_with_isolated_members(
-                            group,
-                            |i| priority(&chunk[i]).and_then(|p| p.dispatch),
-                            |i| deliver(i, f(&chunk[i])),
-                        );
-                    } else if prioritized {
-                        for_each_priority_member(group, |i| deliver(i, f(&chunk[i])));
-                    } else {
-                        group
-                            .par_iter()
-                            .with_max_len(1)
-                            .for_each(|&i| deliver(i, f(&chunk[i])));
-                    }
-                }
-            },
-            // One member to a job. Rayon otherwise cuts the list into a few
-            // runs per thread and a run is walked by the thread that took it:
-            // members are far from equal, and a run of large ones (a
-            // toolchain's compiler binaries sit side by side in a tarball)
-            // kept one thread busy for 20 s while the rest had nothing left
-            // to steal.
-            || {
-                light_items
-                    .par_iter()
-                    .with_max_len(1)
-                    .for_each(|&i| deliver(i, f(&chunk[i])));
-            },
-        );
-    }
-    // Filtered items (f returned None) still advance `next` via the None
-    // entries above, so every Some folds exactly once, in order.
-}
-
-/// Consume member buffers as each analysis finishes, before ordered result
-/// delivery can wait for a slower predecessor. Scheduling and fold order are
-/// shared with the borrowed path; only the input lifetime differs.
-fn par_filter_fold_owned_members<T, U>(
-    items: impl IntoIterator<Item = T>,
-    parallel: bool,
-    priority: impl Fn(&T) -> Option<MemberPriority>,
-    analyze: impl Fn(&T) -> Option<U> + Sync + Send,
-    fold: impl FnMut(U) + Send,
-) where
-    T: Send,
-    U: Send,
-{
-    // The scheduler borrows its input slice. Each slot transfers ownership to
-    // its one analysis invocation; the lock is released before analysis (and
-    // any recursive archive work), and is never contended.
-    let slots: Vec<_> = items
-        .into_iter()
-        .map(|item| (priority(&item), parking_lot::Mutex::new(Some(item))))
-        .collect();
-    par_filter_fold_members(
-        &slots,
-        parallel,
-        |slot| slot.0,
-        |slot| {
-            let item = slot.1.lock().take()?;
-            analyze(&item)
-        },
-        fold,
-    );
-}
-
 /// Result of analyzing a single archive member, collected lock-free during par_iter
 /// and aggregated single-threaded afterwards.
 struct MemberAnalysisResult {
     go_source: Option<String>,
     entry_path: String,
-    archive_location: String,
     entry_metadata: ArchiveEntry,
-    report: Option<AnalysisReport>,
+    report: Option<FoldedReport>,
+}
+
+/// A member's report reduced to what the archive keeps of it.
+///
+/// Built by the worker that analyzed the member, so the conversion, the slim
+/// rebuild and the release of the analysis graph run in parallel, and a
+/// result waiting its turn in the ordered fold is already slim. The fold
+/// itself only merges.
+struct FoldedReport {
+    /// The member's YARA matches, first of each rule, at most as many as the
+    /// aggregate keeps.
+    yara_matches: Vec<YaraMatch>,
+    /// The member's findings with their evidence located under the member:
+    /// candidates for the archive's per-id rollup.
+    rollup: Vec<Finding>,
+    file: FileAnalysis,
+    nested: Vec<FileAnalysis>,
+    archive_contents: Vec<ArchiveEntry>,
+}
+
+/// Most distinct YARA rules an archive reports across its members.
+const MAX_ARCHIVE_YARA_RULES: usize = 1_000;
+
+impl MemberAnalysisResult {
+    fn new(
+        go_source: Option<String>,
+        entry_path: String,
+        archive_location: &str,
+        entry_metadata: ArchiveEntry,
+        report: Option<AnalysisReport>,
+        engine: &crate::Engine,
+    ) -> Self {
+        let report =
+            report.map(|report| FoldedReport::new(report, &entry_path, archive_location, engine));
+        Self {
+            go_source,
+            entry_path,
+            entry_metadata,
+            report,
+        }
+    }
+}
+
+impl FoldedReport {
+    fn new(
+        report: AnalysisReport,
+        entry_path: &str,
+        archive_location: &str,
+        engine: &crate::Engine,
+    ) -> Self {
+        let _aggregate = crate::mem_profile::phase(crate::mem_profile::Phase::Aggregate);
+        // Read from the report *before* conversion: `into_file_analysis` does
+        // not carry `yara_matches` onto the FileAnalysis, so reading it
+        // post-conversion would silently see none.
+        let mut yara_matches: Vec<YaraMatch> = Vec::new();
+        for yara_match in &report.yara_matches {
+            if yara_matches.len() >= MAX_ARCHIVE_YARA_RULES {
+                break;
+            }
+            if !yara_matches.iter().any(|m| m.rule == yara_match.rule) {
+                yara_matches.push(yara_match.clone());
+            }
+        }
+
+        let (mut file, nested_files, archive_contents) = report.into_file_analysis(0, engine);
+        file.path = entry_path.to_string();
+        file.depth = 1;
+        file.compute_summary();
+
+        let rollup = file
+            .findings
+            .iter()
+            .map(|finding| {
+                let mut located = finding.clone();
+                for evidence in &mut located.evidence {
+                    match &evidence.location {
+                        None => evidence.location = Some(archive_location.to_string()),
+                        Some(loc) if !loc.starts_with("archive:") => {
+                            evidence.location = Some(format!("{archive_location}:{loc}"));
+                        }
+                        _ => {}
+                    }
+                }
+                located
+            })
+            .collect();
+
+        // Member strings (URLs/IPs/base64) are deliberately NOT hoisted onto the
+        // parent. Matching has already materialized every useful result as a
+        // finding, so clear_unserialized_member_fields dropped the extracted
+        // strings before this fold. Pulling them up made the parent's `type:
+        // text` evaluation re-match member content with no way to attribute it
+        // back, producing findings on the archive itself (e.g. a
+        // `jsonkeeper.com` URL decoded from a member) with member-relative
+        // offsets meaningless in the archive's byte space. Only traits roll up
+        // to the parent — carrying their member `from`.
+        // Compact-retained members are REBUILT into fresh allocations
+        // (`rebuild_slim_member`) and the original analysis graph dropped
+        // whole — in-place field releases were measured a no-op for peak RSS
+        // because a member's eval-time allocations interleave on shared
+        // allocator pages. Runs AFTER the rollup above (the rollup
+        // candidates clone member evidence and keep the full form).
+        // Wrapper nodes — members that contain the nested files below — stay
+        // full: finalize's aggregate attribution rewrites `archive:`-located
+        // evidence on wrappers after the fold, and slimming them froze
+        // pre-rewrite spans (measured: 223 findings lost spans on the
+        // 54k-member manifest). Wrappers are rare, so keeping them costs
+        // little.
+        if engine.compact_members() && nested_files.is_empty() {
+            file = rebuild_slim_member(file, engine);
+        }
+        let archive_contents = archive_contents
+            .into_iter()
+            .map(|mut entry| {
+                entry.path = rebase_nested_archive_entry_path(entry_path, &entry.path);
+                entry
+            })
+            .collect();
+        let mut nested: Vec<FileAnalysis> = Vec::with_capacity(nested_files.len());
+        for mut nested_file in nested_files {
+            nested_file.path = rebase_nested_file_path(entry_path, &nested_file.path);
+            nested_file.depth += 1;
+            nested.push(nested_file);
+        }
+        if engine.compact_members() {
+            // A record stays full when finalize still re-reads its evidence:
+            // - wrappers (another path extends this one at a `!` or `##`
+            //   boundary): aggregate attribution rewrites their evidence, and
+            //   inheritance stamps the findings they receive by it.
+            // - decoded-layer records themselves (`##` in the path): their
+            //   findings, evidence included, are what inheritance copies into
+            //   the parent file.
+            let exempt: Vec<bool> = (0..nested.len())
+                .map(|i| {
+                    let path = &nested[i].path;
+                    if path.contains(crate::types::file_analysis::ENCODING_DELIMITER) {
+                        return true;
+                    }
+                    nested.iter().any(|f| {
+                        f.path.len() > path.len()
+                            && f.path.starts_with(path.as_str())
+                            && (f.path.as_bytes().get(path.len()) == Some(&b'!')
+                                || f.path.as_bytes()[path.len()..].starts_with(b"##"))
+                    })
+                })
+                .collect();
+            for (i, is_exempt) in exempt.into_iter().enumerate() {
+                if !is_exempt {
+                    let f = std::mem::take(&mut nested[i]);
+                    nested[i] = rebuild_slim_member(f, engine);
+                }
+            }
+        }
+        Self {
+            yara_matches,
+            rollup,
+            file,
+            nested,
+            archive_contents,
+        }
+    }
 }
 
 struct MemoryArchiveMember {
@@ -699,6 +407,10 @@ struct MemoryArchiveMember {
     file_type: FileType,
     sha256: String,
     container_kind: Option<String>,
+    /// How the archive's reader identified `data` under `relative_path`,
+    /// when it did: the member's analysis opens it with this and does not
+    /// identify it a second time.
+    fileid: Option<filefacts::FileId>,
 }
 
 fn archive_entry_metadata(
@@ -802,10 +514,10 @@ struct MemberAccumulator {
 }
 
 impl MemberAccumulator {
-    /// Fold one member's result into the aggregate, consuming and dropping it.
+    /// Fold one member's result into the aggregate, consuming it.
     /// Member order is preserved because callers fold windows sequentially and
     /// each window's `par_iter` collect is index-ordered.
-    fn fold(&mut self, result: MemberAnalysisResult, engine: &crate::Engine) {
+    fn fold(&mut self, result: MemberAnalysisResult) {
         if let Some(source) = result.go_source {
             if source.is_empty() {
                 self.go_incomplete = true;
@@ -813,23 +525,20 @@ impl MemberAccumulator {
             if self.go_source_bytes + source.len() <= 8 * 1024 * 1024 && self.go_sources.len() < 512
             {
                 self.go_source_bytes += source.len();
-                self.go_sources.push((result.entry_path.clone(), source));
+                self.go_sources.push((result.entry_path, source));
             } else {
                 self.go_incomplete = true;
             }
         }
         let _aggregate = crate::mem_profile::phase(crate::mem_profile::Phase::Aggregate);
         self.collected_archive_entries.push(result.entry_metadata);
-        let Some(file_report) = result.report else {
+        let Some(report) = result.report else {
             return;
         };
         self.files_analyzed += 1;
 
-        // Aggregate member YARA matches from the report *before* conversion:
-        // `into_file_analysis` does not carry `yara_matches` onto the
-        // FileAnalysis, so reading it post-conversion would silently see none.
-        for yara_match in &file_report.yara_matches {
-            if self.collected_yara.len() >= 1_000 {
+        for yara_match in report.yara_matches {
+            if self.collected_yara.len() >= MAX_ARCHIVE_YARA_RULES {
                 break;
             }
             if !self
@@ -837,106 +546,32 @@ impl MemberAccumulator {
                 .iter()
                 .any(|m| m.rule == yara_match.rule)
             {
-                self.collected_yara.push(yara_match.clone());
+                self.collected_yara.push(yara_match);
             }
         }
 
-        let (mut file_entry, nested_files, archive_contents) =
-            file_report.into_file_analysis(0, engine);
-        file_entry.path = result.entry_path.clone();
-        file_entry.depth = 1;
-        file_entry.compute_summary();
-
-        for f in &file_entry.findings {
-            self.distinct_finding_ids.insert(f.id.clone().to_string());
-            let mut new_finding = f.clone();
-            for evidence in &mut new_finding.evidence {
-                match &evidence.location {
-                    None => evidence.location = Some(result.archive_location.clone()),
-                    Some(loc) if !loc.starts_with("archive:") => {
-                        evidence.location = Some(format!("{}:{}", result.archive_location, loc));
-                    }
-                    _ => {}
-                }
-            }
-            self.collected_traits
-                .entry(new_finding.id.clone().to_string())
-                .and_modify(|existing| {
-                    if (new_finding.crit, new_finding.conf.total_cmp(&existing.conf))
+        for finding in report.rollup {
+            let id = finding.id.clone().to_string();
+            self.distinct_finding_ids.insert(id.clone());
+            match self.collected_traits.entry(id) {
+                Entry::Occupied(mut entry) => {
+                    let existing = entry.get_mut();
+                    if (finding.crit, finding.conf.total_cmp(&existing.conf))
                         > (existing.crit, std::cmp::Ordering::Equal)
                     {
-                        *existing = new_finding.clone();
+                        *existing = finding;
                     }
-                })
-                .or_insert(new_finding);
-        }
-
-        // Member strings (URLs/IPs/base64) are deliberately NOT hoisted onto the
-        // parent. Matching has already materialized every useful result as a
-        // finding, so clear_unserialized_member_fields dropped the extracted
-        // strings before this fold. Pulling them up made the parent's `type:
-        // text` evaluation re-match member content with no way to attribute it
-        // back, producing findings on the archive itself (e.g. a
-        // `jsonkeeper.com` URL decoded from a member) with member-relative
-        // offsets meaningless in the archive's byte space. Only traits roll up
-        // to the parent — carrying their member `from`.
-        // Compact-retained members are REBUILT into fresh allocations
-        // (`rebuild_slim_member`) and the original analysis graph dropped
-        // whole — in-place field releases were measured a no-op for peak RSS
-        // because a member's eval-time allocations interleave on shared
-        // allocator pages. Runs AFTER the rollup loop above (the rollup
-        // representatives clone member evidence and keep the full form).
-        // Wrapper nodes — members that contain the nested files below — stay
-        // full: finalize's aggregate attribution rewrites `archive:`-located
-        // evidence on wrappers after the fold, and slimming them froze
-        // pre-rewrite spans (measured: 223 findings lost spans on the
-        // 54k-member manifest). Wrappers are rare, so keeping them costs
-        // little.
-        if engine.compact_members() && nested_files.is_empty() {
-            file_entry = rebuild_slim_member(file_entry, engine);
-        }
-        self.collected_files.push(file_entry);
-        self.collected_archive_entries
-            .extend(archive_contents.into_iter().map(|mut entry| {
-                entry.path = rebase_nested_archive_entry_path(&result.entry_path, &entry.path);
-                entry
-            }));
-        let mut nested: Vec<FileAnalysis> = Vec::with_capacity(nested_files.len());
-        for mut nested_file in nested_files {
-            nested_file.path = rebase_nested_file_path(&result.entry_path, &nested_file.path);
-            nested_file.depth += 1;
-            nested.push(nested_file);
-        }
-        if engine.compact_members() {
-            // A record stays full when finalize still re-reads its evidence:
-            // - wrappers (another path extends this one at a `!` or `##`
-            //   boundary): aggregate attribution rewrites their evidence, and
-            //   inheritance stamps the findings they receive by it.
-            // - decoded-layer records themselves (`##` in the path): their
-            //   findings, evidence included, are what inheritance copies into
-            //   the parent file.
-            let exempt: Vec<bool> = (0..nested.len())
-                .map(|i| {
-                    let path = &nested[i].path;
-                    if path.contains(crate::types::file_analysis::ENCODING_DELIMITER) {
-                        return true;
-                    }
-                    nested.iter().any(|f| {
-                        f.path.len() > path.len()
-                            && f.path.starts_with(path.as_str())
-                            && (f.path.as_bytes().get(path.len()) == Some(&b'!')
-                                || f.path.as_bytes()[path.len()..].starts_with(b"##"))
-                    })
-                })
-                .collect();
-            for (i, is_exempt) in exempt.into_iter().enumerate() {
-                if !is_exempt {
-                    let f = std::mem::take(&mut nested[i]);
-                    nested[i] = rebuild_slim_member(f, engine);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(finding);
                 }
             }
         }
-        self.collected_files.extend(nested);
+
+        self.collected_files.push(report.file);
+        self.collected_archive_entries
+            .extend(report.archive_contents);
+        self.collected_files.extend(report.nested);
     }
 
     /// Merge another accumulator's state after this one's — the pipelined
@@ -954,7 +589,6 @@ impl MemberAccumulator {
                 self.go_incomplete = true;
             }
         }
-        use std::collections::hash_map::Entry;
         self.distinct_finding_ids.extend(other.distinct_finding_ids);
         for ym in other.collected_yara {
             if self.collected_yara.len() >= 1_000 {
@@ -1303,40 +937,85 @@ fn member_window_count() -> usize {
         .unwrap_or(DEFAULT)
 }
 
-/// Whether window flushes hand off to a pipelined consumer thread. Requires at
-/// least two rayon workers: the producer is usually itself a pool worker, and
-/// while it is parked in a channel send it cannot steal work — on a 1-thread
-/// pool the consumer's par_iter would then never be executed and both sides
-/// would wait forever. Kill switch: `CLEAVE_PIPELINE_MEMBER_WINDOWS=0` (also
-/// how a single binary A/Bs the pipeline in benchmarks).
-///
-/// Never from a pool worker, whatever the setting. The consumer analyzes its
-/// windows on the pool, so a worker that waits for it waits on a thread that
-/// is waiting for a worker: with a tarball in flight on every worker (twelve
-/// nested in one archive, or twelve files of a directory scan) each waited on
-/// the other for good. A slow decoder is overlapped with analysis by
-/// [`super::read_ahead::ReadAhead`] instead, whose helper needs no pool.
-fn pipeline_member_windows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        // Opt-in (=1), not opt-out: measured on the typed corpus,
-        // handing windows to the consumer thread was a wash at 63k members and
-        // 24% SLOWER at 16k — the consumer is an external thread rayon won't
-        // run pool work on, and the producer parked in a channel send is a
-        // worker the pool loses outright. The window-size defaults above are
-        // what actually recover the barrier idle; revisit this gate only with
-        // fresh numbers showing a win.
-        crate::env::flag("CLEAVE_PIPELINE_MEMBER_WINDOWS") && rayon::current_num_threads() >= 2
-    }) && rayon::current_thread_index().is_none()
+/// What the windows of one archive have in flight on the pool, and the folds
+/// of the windows that ended.
+#[derive(Default)]
+struct RollingWindows {
+    state: parking_lot::Mutex<RollingState>,
+    changed: parking_lot::Condvar,
 }
 
-/// The pipelined half of a [`MemberWindow`]: a consumer thread (scoped, so it
-/// may borrow the analyzer) that analyzes each window it receives and folds
-/// the results in arrival order — which is send order, so member order is
-/// preserved exactly as in the inline path.
-struct WindowPipeline<'scope> {
-    tx: std::sync::mpsc::SyncSender<Vec<MemoryArchiveMember>>,
-    handle: std::thread::ScopedJoinHandle<'scope, MemberAccumulator>,
+#[derive(Default)]
+struct RollingState {
+    /// Members handed to the pool and not yet analyzed, and their bytes.
+    members: usize,
+    bytes: usize,
+    /// Windows handed to the pool and not yet folded.
+    windows: usize,
+    /// Each fold with its place in the archive: a window's number, then
+    /// whether it ran on the pool. See [`MemberWindow::acc`].
+    folded: Vec<((usize, bool), MemberAccumulator)>,
+}
+
+impl RollingWindows {
+    /// Wait until `ready`, running this thread's own pool jobs meanwhile: a
+    /// window nobody has stolen is analyzed here, as it was before windows
+    /// rolled. A pool worker must not sleep on work that only a pool worker
+    /// can do: with an archive in flight on every worker, each would wait on
+    /// the others for good.
+    fn wait(&self, ready: impl Fn(&RollingState) -> bool) {
+        loop {
+            if ready(&self.state.lock()) {
+                return;
+            }
+            if rayon::yield_local() != Some(rayon::Yield::Executed) {
+                let mut state = self.state.lock();
+                if ready(&state) {
+                    return;
+                }
+                self.changed
+                    .wait_for(&mut state, std::time::Duration::from_millis(2));
+            }
+        }
+    }
+}
+
+/// One window on the pool. Whatever of it is still counted in flight when
+/// it ends, by a panic too, is released, so the producer never waits on it.
+struct RolledWindow {
+    rolling: std::sync::Arc<RollingWindows>,
+    members: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl RolledWindow {
+    /// One member of `bytes` has been analyzed.
+    fn finished(&self, bytes: usize) {
+        use std::sync::atomic::Ordering;
+        self.members.fetch_sub(1, Ordering::Relaxed);
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        let mut state = self.rolling.state.lock();
+        state.members = state.members.saturating_sub(1);
+        state.bytes = state.bytes.saturating_sub(bytes);
+        drop(state);
+        self.rolling.changed.notify_all();
+    }
+}
+
+impl Drop for RolledWindow {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        let mut state = self.rolling.state.lock();
+        state.members = state
+            .members
+            .saturating_sub(self.members.load(Ordering::Relaxed));
+        state.bytes = state
+            .bytes
+            .saturating_sub(self.bytes.load(Ordering::Relaxed));
+        state.windows = state.windows.saturating_sub(1);
+        drop(state);
+        self.rolling.changed.notify_all();
+    }
 }
 
 /// Byte-windowed member analysis driver.
@@ -1348,72 +1027,63 @@ struct WindowPipeline<'scope> {
 /// depth-0 path (which held every member's data and report at once) and the
 /// fully-serial depth>=1 path with one memory-bounded, parallel path.
 ///
-/// With a scope (see [`MemberWindow::new_in`]) the flush is pipelined: a
-/// consumer thread analyzes and folds window N while the producer inflates
-/// window N+1. Decompression is inherently serial per archive, and the
-/// blocking flush made it strictly alternate with analysis — the pool sat
-/// idle while the producer inflated and vice versa, which on a 63k-member
-/// archive left ~30% of even an 8-core box unused (typed
-/// benchmark). The bounded channel keeps at most one window in flight, so
-/// resident bytes stay within one window budget of the inline path.
-struct MemberWindow<'a, 'scope> {
+/// With a scope (see [`MemberWindow::new_in`]) the windows roll: a full
+/// window is handed to the pool, and the producer goes back to reading the
+/// archive once the pool is down to the last members of the windows before
+/// it. A window analyzed to its end before the next is read ends by waiting
+/// on its slowest member with the pool idle, and the archive is not read
+/// meanwhile: a 41,000-file source tarball kept 5 of 16 cores busy over its
+/// 72 s, 24 s of them behind one file. What is in flight and what is being
+/// read stay within the byte budget between them.
+struct MemberWindow<'a, 's, 'scope> {
     analyzer: &'a ArchiveAnalyzer,
+    /// The fold of the windows analyzed here since the last one handed to
+    /// the pool, which begins at window `acc_from`. An archive of one window,
+    /// or one that never fans out, folds every member into it in turn.
     acc: MemberAccumulator,
+    acc_from: usize,
     window: Vec<MemoryArchiveMember>,
     window_bytes: usize,
     budget_bytes: usize,
     max_count: usize,
     total: usize,
+    /// Windows flushed so far.
+    flushed: usize,
     slow_log_label: &'static str,
-    pipeline: Option<WindowPipeline<'scope>>,
+    scope: Option<&'s rayon::Scope<'scope>>,
+    rolling: std::sync::Arc<RollingWindows>,
 }
 
-impl<'a: 'scope, 'scope> MemberWindow<'a, 'scope> {
+impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
     fn new(analyzer: &'a ArchiveAnalyzer, slow_log_label: &'static str) -> Self {
         Self {
             analyzer,
             acc: MemberAccumulator::default(),
+            acc_from: 0,
             window: Vec::new(),
             window_bytes: 0,
             budget_bytes: member_window_bytes(),
             max_count: member_window_count(),
             total: 0,
+            flushed: 0,
             slow_log_label,
-            pipeline: None,
+            scope: None,
+            rolling: std::sync::Arc::default(),
         }
     }
 
-    /// Like [`MemberWindow::new`], but flushes hand windows to a consumer
-    /// thread spawned on `scope` (when pipelining is enabled), overlapping the
-    /// producer's decompression with member analysis. The caller's producer
-    /// loop simply runs inside `std::thread::scope(|s| ...)`; every early exit
-    /// drops this struct and with it the channel sender, so the consumer
-    /// always terminates and the scope never hangs on join.
+    /// Like [`MemberWindow::new`], but its windows roll on `scope`. The
+    /// caller's producer loop runs inside `rayon::in_place_scope(|s| ...)`,
+    /// which waits for the windows of a producer that leaves early.
     fn new_in(
-        scope: &'scope std::thread::Scope<'scope, '_>,
+        scope: &'s rayon::Scope<'scope>,
         analyzer: &'a ArchiveAnalyzer,
         slow_log_label: &'static str,
     ) -> Self {
         let mut this = Self::new(analyzer, slow_log_label);
-        if !pipeline_member_windows() {
-            return this;
-        }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<MemoryArchiveMember>>(1);
-        let handle = scope.spawn(move || {
-            let mut acc = MemberAccumulator::default();
-            while let Ok(batch) = rx.recv() {
-                let parallel = analyzer.members_run_parallel(batch.len());
-                par_filter_fold_owned_members(
-                    batch,
-                    parallel,
-                    member_priority,
-                    |member| analyzer.analyze_one_member(member, slow_log_label),
-                    |result| acc.fold(result, &analyzer.engine),
-                );
-            }
-            acc
-        });
-        this.pipeline = Some(WindowPipeline { tx, handle });
+        this.scope = Some(scope);
+        // Half for the windows in flight and half for the one being read.
+        this.budget_bytes /= 2;
         this
     }
 
@@ -1423,44 +1093,80 @@ impl<'a: 'scope, 'scope> MemberWindow<'a, 'scope> {
         self.window_bytes += member.data.len();
         self.window.push(member);
         if self.window_bytes >= self.budget_bytes || self.window.len() >= self.max_count {
-            self.flush();
+            self.flush(false);
         }
     }
 
-    /// Analyze the current window in parallel, fold results, drop the buffers.
-    /// Pipelined: hand the window to the consumer (blocking while one window
-    /// is already in flight — that backpressure is the memory bound). Inline:
-    /// analyze and fold here, exactly the pre-pipeline behavior.
-    fn flush(&mut self) {
+    /// Analyze the current window in parallel, fold results, drop the
+    /// buffers: on the pool when the windows roll and the analysis may fan
+    /// out, here otherwise, as the `last` window is — nothing is left to
+    /// read beside it.
+    fn flush(&mut self, last: bool) {
         if self.window.is_empty() {
             return;
         }
-        if let Some(pipeline) = &self.pipeline {
-            let batch = std::mem::take(&mut self.window);
-            self.window_bytes = 0;
-            if let Err(send_err) = pipeline.tx.send(batch) {
-                // Consumer died (panicked). Fold this window inline so the
-                // scan still completes; the join in finalize propagates the
-                // panic for visibility.
-                self.window = send_err.0;
-                self.pipeline = None;
-            } else {
-                return;
-            }
-        }
         let analyzer = self.analyzer;
         let label = self.slow_log_label;
-        let parallel = analyzer.members_run_parallel(self.window.len());
-        let acc = &mut self.acc;
-        par_filter_fold_owned_members(
-            self.window.drain(..),
-            parallel,
-            member_priority,
-            |member| analyzer.analyze_one_member(member, label),
-            |result| acc.fold(result, &analyzer.engine),
-        );
-        self.window.clear();
-        self.window_bytes = 0;
+        let batch = std::mem::take(&mut self.window);
+        let bytes = std::mem::take(&mut self.window_bytes);
+        let number = self.flushed;
+        self.flushed += 1;
+        let parallel = analyzer.members_run_parallel(batch.len());
+        let scope = self
+            .scope
+            .filter(|_| parallel && !last && !crate::mem_pressure::under_pressure());
+        let Some(scope) = scope else {
+            let acc = &mut self.acc;
+            par_filter_fold_owned_members(
+                batch,
+                parallel,
+                member_priority,
+                |member| analyzer.analyze_one_member(member, label),
+                |result| acc.fold(result),
+            );
+            return;
+        };
+        // Begin beside the last members of the windows before: fewer than
+        // the pool has threads, so some of them are already idle.
+        let low = (rayon::current_num_threads() / 2).max(1);
+        let budget = self.budget_bytes;
+        self.rolling.wait(|state| {
+            state.members <= low && (state.members == 0 || state.bytes + bytes <= budget)
+        });
+        let window = RolledWindow {
+            rolling: std::sync::Arc::clone(&self.rolling),
+            members: std::sync::atomic::AtomicUsize::new(batch.len()),
+            bytes: std::sync::atomic::AtomicUsize::new(bytes),
+        };
+        let mut state = self.rolling.state.lock();
+        state.members += batch.len();
+        state.bytes += bytes;
+        state.windows += 1;
+        // What was folded here comes before this window.
+        let before = std::mem::take(&mut self.acc);
+        state.folded.push(((self.acc_from, false), before));
+        drop(state);
+        self.acc_from = number + 1;
+        scope.spawn(move |_| {
+            let mut acc = MemberAccumulator::default();
+            par_filter_fold_owned_members(
+                batch,
+                true,
+                member_priority,
+                |member| {
+                    let result = analyzer.analyze_one_member(member, label);
+                    window.finished(member.data.len());
+                    result
+                },
+                |result| acc.fold(result),
+            );
+            window
+                .rolling
+                .state
+                .lock()
+                .folded
+                .push(((number, true), acc));
+        });
     }
 
     /// Flush any remainder and merge the aggregate into the parent report.
@@ -1471,21 +1177,18 @@ impl<'a: 'scope, 'scope> MemberWindow<'a, 'scope> {
         archive_label: &'static str,
         tools_used: Vec<String>,
     ) {
-        self.flush();
-        let mut acc = match self.pipeline.take() {
-            Some(WindowPipeline { tx, handle }) => {
-                drop(tx); // consumer's recv loop ends
-                match handle.join() {
-                    Ok(acc) => acc,
-                    Err(panic) => std::panic::resume_unwind(panic),
-                }
-            }
-            None => MemberAccumulator::default(),
-        };
-        // Inline-path folds (non-pipelined runs, or a fallback after consumer
-        // death) merge after the pipelined ones; in normal operation exactly
-        // one of the two accumulators is non-empty.
-        acc.absorb(self.acc);
+        self.flush(true);
+        self.rolling.wait(|state| state.windows == 0);
+        let mut folded = std::mem::take(&mut self.rolling.state.lock().folded);
+        folded.push(((self.acc_from, false), self.acc));
+        // In archive order: what was folded here before a window on the
+        // pool, then that window.
+        folded.sort_unstable_by_key(|&(place, _)| place);
+        let mut folded = folded.into_iter().map(|(_, acc)| acc);
+        let mut acc = folded.next().unwrap_or_default();
+        for window in folded {
+            acc.absorb(window);
+        }
         acc.finalize(report, start, archive_label, tools_used, self.total);
     }
 }
@@ -1665,6 +1368,7 @@ impl ArchiveAnalyzer {
                 file_type,
                 sha256,
                 container_kind: None,
+                fileid: None,
             });
         }
         window.finalize(report, start, ".NET single-file bundle", saved_tools);

@@ -387,17 +387,40 @@ pub(crate) fn extract_dmg_from_data(
         return Ok(());
     }
 
-    // Stage 1: 7-Zip reads from a path, not a stream; materialize the image.
-    let temp = tempfile::Builder::new()
-        .prefix("cleave-dmg-")
-        .suffix(".dmg")
-        .tempfile()
-        .context("Failed to create temp file for DMG extraction")?;
-    fs::write(temp.path(), data).context("Failed to write DMG to temp file")?;
+    let new_image = || {
+        tempfile::Builder::new()
+            .prefix("cleave-dmg-")
+            .suffix(".dmg")
+            .tempfile()
+            .context("Failed to create temp file for DMG extraction")
+    };
+    let cancelled = guard.cancellation();
     if crate::analyzers::sfx_detector::sevenzip_cmd().is_none() {
         guard.note_tool_missing("7-Zip");
+    } else {
+        // 7-Zip decompresses an image on one thread, which is most of its
+        // time on one. Give it the image with its blocks already decoded,
+        // across the pool, when `udif` can rewrite it; any doubt, or nothing
+        // real extracted from the rewrite, and it reads the image as it came.
+        let raw = new_image()?;
+        let stored = super::udif::store_blocks_raw(
+            data,
+            &mut BufWriter::new(raw.as_file()),
+            MAX_TOTAL_SIZE,
+            crate::rayon_nest::inner_work_parallel(),
+        );
+        if stored.is_some() {
+            crate::analyzers::sfx_detector::run_7z(raw.path(), dest_dir, cancelled.as_deref());
+            if dir_has_real_content(dest_dir) {
+                return Ok(());
+            }
+            clear_dir(dest_dir);
+        }
     }
-    let cancelled = guard.cancellation();
+
+    // Stage 1: 7-Zip reads from a path, not a stream; materialize the image.
+    let temp = new_image()?;
+    fs::write(temp.path(), data).context("Failed to write DMG to temp file")?;
     crate::analyzers::sfx_detector::run_7z(temp.path(), dest_dir, cancelled.as_deref());
     if dir_has_real_content(dest_dir) {
         return Ok(()); // HFS+ file tree or APFS Mach-O carve

@@ -40,6 +40,9 @@ const SMALL_TEXT_WHOLE_BYTES: u64 = 2048;
 /// from its matched lines alone.
 const LEADING_COMMENT_MAX_BYTES: usize = 2048;
 
+/// A file at least this large has its orphan symbols located in parallel.
+const PARALLEL_ANCHOR_MIN_BYTES: usize = 4 * 1024 * 1024;
+
 /// A leading comment with less text than this says nothing worth a window
 /// (a license tag, a lone `// @ts-check`).
 const LEADING_COMMENT_MIN_TEXT: usize = 120;
@@ -383,31 +386,43 @@ fn report_unanchored(finding: &Finding, by_id: &FxHashMap<&str, &Finding>, file_
 /// A name genuinely absent from the file stays unanchored and is still surfaced
 /// by [`report_unanchored`] — that is the matcher bug the guard exists to catch.
 fn anchor_orphan_symbol_matches(findings: &mut [Finding], data: &[u8]) {
-    for finding in findings {
-        for e in &mut finding.evidence {
-            if !matches!(e.method.as_str(), "symbol" | "symbols") || e.byte_offset().is_some() {
-                continue;
-            }
-            // An `archive:` location indexes an embedded member's bytes, not
-            // this file's — its own member anchors it.
-            if e.location
-                .as_deref()
-                .is_some_and(|l| l.starts_with("archive:"))
-            {
-                continue;
-            }
-            // Mach-O import facts normalize the leading underscore and may
-            // strip an ABI suffix such as `$INODE64` from the on-disk name.
-            let off = if e.location.as_deref() == Some("import") {
-                locate_macho_import(data, &e.value)
-                    .or_else(|| locate_nul_terminated(data, &e.value))
-            } else {
-                locate_nul_terminated(data, &e.value)
-            };
-            if let Some(off) = off {
-                e.offsets.push(off);
-            }
+    let mut orphans: Vec<&mut crate::types::Evidence> = findings
+        .iter_mut()
+        .flat_map(|finding| &mut finding.evidence)
+        .filter(|e| {
+            matches!(e.method.as_str(), "symbol" | "symbols")
+                && e.byte_offset().is_none()
+                // An `archive:` location indexes an embedded member's bytes,
+                // not this file's — its own member anchors it.
+                && !e
+                    .location
+                    .as_deref()
+                    .is_some_and(|l| l.starts_with("archive:"))
+        })
+        .collect();
+    let anchor = |e: &mut &mut crate::types::Evidence| {
+        // Mach-O import facts normalize the leading underscore and may
+        // strip an ABI suffix such as `$INODE64` from the on-disk name.
+        let off = if e.location.as_deref() == Some("import") {
+            locate_macho_import(data, &e.value).or_else(|| locate_nul_terminated(data, &e.value))
+        } else {
+            locate_nul_terminated(data, &e.value)
+        };
+        if let Some(off) = off {
+            e.offsets.push(off);
         }
+    };
+    // Each orphan is one search of the whole file, and a name the file does
+    // not hold reads all of it: a 150 MiB Mach-O spent 1.8 s of one core here
+    // with the pool idle.
+    if orphans.len() > 1
+        && data.len() >= PARALLEL_ANCHOR_MIN_BYTES
+        && crate::rayon_nest::heavy_tail_parallel()
+    {
+        use rayon::prelude::*;
+        orphans.par_iter_mut().for_each(anchor);
+    } else {
+        orphans.iter_mut().for_each(anchor);
     }
 }
 

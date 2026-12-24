@@ -164,7 +164,8 @@ impl Atoms {
         let slots = self.exact.len().div_ceil(64);
         // An atom whose traits take no more offsets is passed over.
         let (mut found, mut full) = (vec![0_u64; slots], vec![0_u64; slots]);
-        let mut passes: [OffsetRecorder; KINDS] = std::array::from_fn(|_| OffsetRecorder::new());
+        let mut passes: [OffsetRecorder; KINDS] =
+            std::array::from_fn(|_| OffsetRecorder::with_cap(rec.cap()));
         for mat in self.automaton.find_overlapping_iter(content) {
             let pattern = mat.pattern().as_usize();
             let (slot, bit) = (pattern >> 6, 1_u64 << (pattern & 63));
@@ -385,7 +386,10 @@ mod tests {
         let pattern_to_traits = pattern_to_traits();
         let (mut dropped, mut kept) = (0, 0);
         for content in contents() {
-            let (mut got, mut want) = (OffsetRecorder::new(), OffsetRecorder::new());
+            let (mut got, mut want) = (
+                OffsetRecorder::with_cap(MAX_ATOM_OFFSETS),
+                OffsetRecorder::with_cap(MAX_ATOM_OFFSETS),
+            );
             // Twice into the same recorder, as a second set of the same file
             // records after the first.
             for _ in 0..2 {

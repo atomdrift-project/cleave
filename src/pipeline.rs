@@ -1259,6 +1259,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
                         input.path,
                         Some((fileid, &sha256_hex)),
                         archive_walk,
+                        None,
                     )
                 }
             }

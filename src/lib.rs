@@ -186,6 +186,7 @@ pub use capabilities::{CapabilityMapper, LoadOptions};
 pub use composite_rules::Platform;
 pub use engine::Engine;
 pub use rayon_nest::{mark_thread_background, set_parallel_owner_caps};
+pub use rule_sources::release_idle as release_rule_sources;
 pub use types::FileAnalysis;
 pub use types::binary::StringInfo;
 pub use types::code_structure::{BinaryProperties, SourceCodeMetrics};

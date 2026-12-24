@@ -146,6 +146,7 @@ impl Collector {
                     data: decoded.data.into(),
                     file_type,
                     container_kind: Some("rc4-decoded-asset".into()),
+                    fileid: None,
                 });
                 break;
             }
@@ -165,6 +166,7 @@ mod tests {
             file_type,
             sha256: calculate_sha256(bytes),
             container_kind: None,
+            fileid: None,
         }
     }
 

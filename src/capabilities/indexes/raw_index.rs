@@ -53,27 +53,49 @@ pub(crate) struct RawGateHits {
     pub decoded_only_traits: Option<FxHashSet<usize>>,
 }
 
-/// First-N atom starts per trait during a gate scan. Hitting the cap drops
-/// the trait (common atoms are cheaper as one full `eval_raw` than as
-/// hundreds of windows).
-/// 512, up from 64: on overflow the recorder DROPS the trait's offsets, which
+/// Atom starts a trait may record during a gate scan of a small haystack.
+/// Hitting the cap drops the trait (common atoms are cheaper as one full
+/// `eval_raw` than as hundreds of windows).
+/// 2048, up from 64: on overflow the recorder DROPS the trait's offsets, which
 /// forces `eval_raw` back to a full-content scan — and a common atom ("curl",
 /// "http") overflows precisely in the large members where the full scan is
 /// most expensive. Windows are merged after sorting, so a dense atom degrades toward one big
 /// window — i.e. toward today's full scan — never past it.
 pub(super) const MAX_ATOM_OFFSETS: usize = 2048;
 
+/// Haystack bytes per atom start a trait may record, above
+/// [`MAX_ATOM_OFFSETS`]. What a full scan costs grows with the haystack, so
+/// the density at which windows stop paying does not depend on its size, and
+/// a fixed count is a density that falls as the file grows: on a 22.8 MB
+/// bundle 2048 starts is one per 11 KB, 1,344 traits passed it, and their
+/// full scans were 12 of the file's 36 CPU-seconds.
+const BYTES_PER_ATOM_OFFSET: usize = 1024;
+
 pub(super) struct OffsetRecorder {
     pub(super) map: FxHashMap<usize, Vec<u32>>,
     pub(super) overflowed: FxHashSet<usize>,
+    /// Offsets a trait may hold before it is dropped.
+    cap: usize,
 }
 
 impl OffsetRecorder {
-    pub(super) fn new() -> Self {
+    /// A recorder for a haystack of `len` bytes.
+    pub(super) fn for_len(len: usize) -> Self {
+        Self::with_cap(MAX_ATOM_OFFSETS.max(len / BYTES_PER_ATOM_OFFSET))
+    }
+
+    /// A recorder of at most `cap` offsets a trait.
+    pub(super) fn with_cap(cap: usize) -> Self {
         Self {
             map: FxHashMap::default(),
             overflowed: FxHashSet::default(),
+            cap,
         }
+    }
+
+    /// The most offsets a trait may hold here.
+    pub(super) fn cap(&self) -> usize {
+        self.cap
     }
 
     pub(super) fn hit_traits(&mut self, traits: &[usize], offset: u32) -> bool {
@@ -96,7 +118,7 @@ impl OffsetRecorder {
         if entry.last() == Some(&offset) {
             return false;
         }
-        if entry.len() >= MAX_ATOM_OFFSETS {
+        if entry.len() >= self.cap {
             self.map.remove(&trait_idx);
             self.overflowed.insert(trait_idx);
             return true;
@@ -278,7 +300,7 @@ impl FileTypeRegexSet {
     }
 
     /// Same presence semantics as [`Self::find_matches`], but records every
-    /// atom start (up to [`MAX_ATOM_OFFSETS`] per trait) for windowed
+    /// atom start (up to the cap of `rec` per trait) for windowed
     /// `eval_raw`. Serial only — the gate's 3 MiB cap never hits the 4 MiB
     /// parallel join, and chunked AC would need offset rebasing.
     pub(super) fn find_matches_recording(
@@ -1055,7 +1077,7 @@ impl RawContentRegexIndex {
                     .filter_map(|ft| self.set(ft)),
             )
             .collect();
-        let mut rec = OffsetRecorder::new();
+        let mut rec = OffsetRecorder::for_len(binary_data.len());
         let mut traits = FxHashSet::default();
         for set in sets {
             let (t, _) = set.find_matches_recording(binary_data, &mut rec);

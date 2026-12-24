@@ -25,6 +25,39 @@ pub(crate) struct GenericAnalyzer {
     lineage: Option<crate::analyzers::Lineage>,
 }
 
+/// A file's text as the analysis reads it: text it was given, or the
+/// UTF-8-lossy view of its bytes, made when first read.
+///
+/// A type with no syntax tree whose strings and bytes were passed in never
+/// reads it, and the view of a binary is a copy at least the binary's size
+/// (U+FFFD is three bytes): a 248 MB static library paid for one of those,
+/// and nothing looked at it.
+struct LossyText<'a> {
+    bytes: &'a [u8],
+    text: std::sync::OnceLock<std::borrow::Cow<'a, str>>,
+}
+
+impl<'a> LossyText<'a> {
+    fn of_text(text: &'a str) -> Self {
+        Self {
+            bytes: text.as_bytes(),
+            text: std::sync::OnceLock::from(std::borrow::Cow::Borrowed(text)),
+        }
+    }
+
+    fn of_bytes(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            text: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn get(&self) -> &str {
+        self.text
+            .get_or_init(|| String::from_utf8_lossy(self.bytes))
+    }
+}
+
 impl GenericAnalyzer {
     /// Create a new generic analyzer for the given file type
     #[must_use]
@@ -82,7 +115,7 @@ impl GenericAnalyzer {
         ));
         self.analyze_source_internal(
             file_path,
-            content,
+            &LossyText::of_text(content),
             None,
             None,
             None,
@@ -132,7 +165,7 @@ impl GenericAnalyzer {
             ));
             let report = self.analyze_source_internal(
                 file_path,
-                content,
+                &LossyText::of_text(content),
                 None,
                 None,
                 None,
@@ -155,7 +188,7 @@ impl GenericAnalyzer {
         ));
         self.analyze_source_internal(
             file_path,
-            content,
+            &LossyText::of_text(content),
             None,
             None,
             None,
@@ -170,7 +203,7 @@ impl GenericAnalyzer {
     fn analyze_source_internal(
         &self,
         file_path: &Path,
-        content: &str,
+        content: &LossyText<'_>,
         stng_strings: Option<&[stng::ExtractedString]>,
         original_bytes: Option<&[u8]>,
         analysis_bytes: Option<&[u8]>,
@@ -195,9 +228,9 @@ impl GenericAnalyzer {
             )
         } else {
             (
-                content.len() as u64,
+                content.get().len() as u64,
                 precomputed_sha256.unwrap_or_else(|| {
-                    crate::analyzers::utils::calculate_sha256(content.as_bytes())
+                    crate::analyzers::utils::calculate_sha256(content.get().as_bytes())
                 }),
             )
         };
@@ -217,7 +250,7 @@ impl GenericAnalyzer {
         crate::analyzers::Lineage::mark(self.lineage.as_ref(), &mut report);
         let eval_bytes = analysis_bytes
             .or(original_bytes)
-            .unwrap_or(content.as_bytes());
+            .unwrap_or_else(|| content.get().as_bytes());
         // `source_ctx` is resolved by the caller — either the context lib.rs
         // opened once and threaded in, or one the caller opened on `eval_bytes`.
         let source_ast = source_ctx.and_then(crate::analysis_context::AnalysisContext::source_ast);
@@ -307,7 +340,7 @@ impl GenericAnalyzer {
             && Path::new(&file_path)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("com"))
-            && content.len() <= 4096;
+            && content.get().len() <= 4096;
 
         if self.file_type == FileType::Unknown && !allow_unknown_binary_strings {
             tracing::debug!(
@@ -318,7 +351,7 @@ impl GenericAnalyzer {
             let t_strings = std::time::Instant::now();
             if tree.is_some() {
                 // Tree-sitter available: use AST-based extraction (more accurate)
-                self.extract_strings(content, tree, &mut report);
+                self.extract_strings(content.get(), tree, &mut report);
                 if let Some(stng_results) = stng_strings {
                     for es in stng_results {
                         if is_decoded_stng_method(es.method) {
@@ -342,7 +375,7 @@ impl GenericAnalyzer {
                 );
             } else {
                 // No tree-sitter and no stng: fallback to regex (inefficient, shouldn't happen)
-                self.extract_strings(content, tree, &mut report);
+                self.extract_strings(content.get(), tree, &mut report);
                 tracing::warn!(
                     "GenericAnalyzer: Fallback regex string extraction in {:?} (stng strings should be passed)",
                     t_strings.elapsed()
@@ -371,7 +404,7 @@ impl GenericAnalyzer {
                         None,
                         false,
                         matches!(self.file_type, FileType::Batch | FileType::Text)
-                            .then_some(content),
+                            .then(|| content.get()),
                     );
                 report.files.extend(layers);
                 // HTML script islands can carry a complete literal-table program;
@@ -381,7 +414,7 @@ impl GenericAnalyzer {
                     crate::analyzers::embedded_code_detector::analyze_script_deobfuscation_layers(
                         &file_path.display().to_string(),
                         self.file_type,
-                        content,
+                        content.get(),
                         &self.engine,
                         0,
                         cancellation.map(AsRef::as_ref),
@@ -422,7 +455,7 @@ impl GenericAnalyzer {
         // Recover a bounded self-read/certutil hex envelope as data. PE analysis
         // supplies behavioral findings; the carrier records encoding provenance.
         if self.file_type == FileType::Batch
-            && let Some(payload) = unpack::batch_self_hex::recover(content.as_bytes())
+            && let Some(payload) = unpack::batch_self_hex::recover(content.get().as_bytes())
         {
             let member = format!("certutil-hex/payload-{}.exe", payload.offset);
             let virtual_path = format!("{}!{}", file_path.display(), member);
@@ -674,7 +707,7 @@ impl GenericAnalyzer {
 
     fn compute_metrics(
         &self,
-        content: &str,
+        content: &LossyText<'_>,
         original_bytes: Option<&[u8]>,
         ctx: Option<&crate::analysis_context::AnalysisContext<'_>>,
         report: &mut AnalysisReport,
@@ -685,7 +718,7 @@ impl GenericAnalyzer {
         match ctx {
             Some(ctx) => Self::pull_text_metrics(&ctx.parsed, report),
             None => {
-                let bytes = original_bytes.unwrap_or(content.as_bytes());
+                let bytes = original_bytes.unwrap_or_else(|| content.get().as_bytes());
                 {
                     let parsed = filefacts::open(bytes);
                     Self::pull_text_metrics(&parsed, report);
@@ -819,7 +852,6 @@ impl Analyzer for GenericAnalyzer {
         if this.file_type == FileType::Cfml
             && let Some(decoded) = unpack::cfml::decrypt_template(input.data)
         {
-            let content = String::from_utf8_lossy(&decoded);
             let source_ctx = crate::analysis_context::AnalysisContext::open_with(
                 filefacts::OpenOptions::new().file_type(filefacts::FileType::Cfml),
                 input.path,
@@ -827,7 +859,7 @@ impl Analyzer for GenericAnalyzer {
             );
             let report = this.analyze_source_internal(
                 input.path,
-                &content,
+                &LossyText::of_bytes(&decoded),
                 Some(source_ctx.text_rows()),
                 Some(input.data),
                 Some(&decoded),
@@ -851,10 +883,9 @@ impl Analyzer for GenericAnalyzer {
                 input.data,
             )
         });
-        let content = String::from_utf8_lossy(header.unwrap_or(input.data));
         let mut report = this.analyze_source_internal(
             input.path,
-            &content,
+            &LossyText::of_bytes(header.unwrap_or(input.data)),
             Some(input.strings),
             Some(input.data),
             header,
@@ -886,10 +917,9 @@ impl Analyzer for GenericAnalyzer {
             let child = GenericAnalyzer::new(FileType::DosCom)
                 .with_engine(this.engine.clone())
                 .without_embedded_detection();
-            let text = String::from_utf8_lossy(&decoded);
             let child_report = child.analyze_source_internal(
                 path,
-                &text,
+                &LossyText::of_bytes(&decoded),
                 Some(child_ctx.text_rows()),
                 Some(&decoded),
                 Some(&decoded),

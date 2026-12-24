@@ -9,12 +9,17 @@
 
 use crate::analyzers::FileType;
 use crate::types::ExtractedPayload;
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 /// Maximum recursion depth for nested encoding
 const MAX_RECURSION_DEPTH: usize = 3;
 /// Minimum decoded payload length to consider (24 bytes)
 const MIN_PAYLOAD_LENGTH: usize = 24;
+
+/// From this many decoded strings, a file's are put through the nesting
+/// pipeline side by side. Fewer are done sooner in turn than handed out.
+pub(crate) const PARALLEL_MIN_STRINGS: usize = 256;
 
 /// Encoding methods from stng that represent decoded content
 const DECODED_METHODS: &[stng::StringMethod] = &[
@@ -294,8 +299,6 @@ pub(crate) fn decompress_and_nest(
 pub(crate) fn extract_encoded_payloads(
     stng_strings: &[stng::ExtractedString],
 ) -> Vec<ExtractedPayload> {
-    let mut payloads = Vec::new();
-
     // Filter for decoded strings from ANY encoding method. stng can decode one
     // blob twice (its obfuscation pass at the enclosing line, its plain pass
     // at the literal); that is one payload, located at the literal.
@@ -332,10 +335,23 @@ pub(crate) fn extract_encoded_payloads(
         decoded_strings.len()
     );
 
-    // Process each decoded string through compression/nesting pipeline
-    for decoded_str in decoded_strings {
-        process_decoded_string(decoded_str, &mut payloads);
-    }
+    // Each decoded string goes through the compression/nesting pipeline on
+    // its own, so a file with many of them runs them side by side: a 22 MiB
+    // bundle's 3,300 took a second of its analysis one after another. The
+    // payloads keep the order of their strings.
+    let payloads = if decoded_strings.len() >= PARALLEL_MIN_STRINGS
+        && crate::rayon_nest::inner_work_parallel()
+    {
+        decoded_strings
+            .par_iter()
+            .filter_map(|decoded_str| process_decoded_string(decoded_str))
+            .collect()
+    } else {
+        decoded_strings
+            .into_iter()
+            .filter_map(process_decoded_string)
+            .collect()
+    };
 
     // NOTE: We used to manually scan RawScan strings for base64 patterns here,
     // but stng now handles all base64 detection and decoding automatically,
@@ -1821,10 +1837,7 @@ pub(crate) fn xor_embedded_native_binaries(
 }
 
 /// Process a decoded string from stng and add to payloads
-fn process_decoded_string(
-    decoded_str: &stng::ExtractedString,
-    payloads: &mut Vec<ExtractedPayload>,
-) {
+fn process_decoded_string(decoded_str: &stng::ExtractedString) -> Option<ExtractedPayload> {
     let decoded_bytes = decoded_str.value.as_bytes();
     // Solid runs also arise inside structured binary data, such as a JPEG
     // quantization table. They don't carry independently decodable content.
@@ -1832,7 +1845,7 @@ fn process_decoded_string(
         && let Some((first, rest)) = decoded_bytes.split_first()
         && rest.iter().all(|byte| byte == first)
     {
-        return;
+        return None;
     }
 
     // Start encoding chain with stng's detection
@@ -1843,13 +1856,13 @@ fn process_decoded_string(
     let preview = generate_preview(&final_bytes);
     let detected_type = detect_structured_payload_type(&final_bytes);
 
-    payloads.push(ExtractedPayload {
+    Some(ExtractedPayload {
         data: final_bytes,
         encoding_chain: final_chain,
         preview,
         detected_type,
         original_offset: decoded_str.data_offset as usize,
-    });
+    })
 }
 
 #[cfg(test)]

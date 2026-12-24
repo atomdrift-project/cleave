@@ -114,6 +114,7 @@ impl Collector {
                         data: pyc.data.into(),
                         file_type: FileType::PythonBytecode,
                         container_kind: Some("pyarmor-analysis-snapshot".into()),
+                        fileid: None,
                     });
                     recovered = true;
                     break;
@@ -153,6 +154,7 @@ mod tests {
                     data: data.into(),
                     file_type,
                     container_kind: None,
+                    fileid: None,
                 }
             })
             .collect()

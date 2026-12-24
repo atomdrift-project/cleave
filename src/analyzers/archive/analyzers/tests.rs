@@ -28,7 +28,7 @@ fn priority_members_preserve_queue_order_and_visit_once() {
         .unwrap();
     let visited = std::sync::Mutex::new(Vec::new());
     pool.install(|| {
-        super::for_each_priority_member(&indices, |i| {
+        super::for_each_priority_member(&indices, indices.len(), &|_| 0, |i| {
             visited.lock().unwrap().push(i);
         })
     });
@@ -40,13 +40,41 @@ fn priority_members_preserve_queue_order_and_visit_once() {
         .unwrap();
     let counts: Vec<_> = (0..indices.len()).map(|_| AtomicUsize::new(0)).collect();
     pool.install(|| {
-        super::for_each_priority_member(&indices, |i| {
+        super::for_each_priority_member(&indices, indices.len(), &|_| 0, |i| {
             counts[i].fetch_add(1, Ordering::Relaxed);
             std::thread::yield_now();
         })
     });
     assert!(counts.iter().all(|n| n.load(Ordering::Relaxed) == 1));
-    pool.install(|| super::for_each_priority_member(&[], |_| panic!("empty queue")));
+    pool.install(|| super::for_each_priority_member(&[], 0, &|_| 0, |_| panic!("empty queue")));
+}
+
+/// Members whose working set is over the budget run one at a time, the rest
+/// of the queue beside them, and every member runs once.
+#[test]
+fn priority_members_over_the_working_set_budget_take_turns() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let indices: Vec<usize> = (0..40).collect();
+    let over_budget = |i: usize| i.is_multiple_of(4);
+    let weight = |i: usize| if over_budget(i) { u64::MAX / 2 } else { 0 };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let counts: Vec<_> = indices.iter().map(|_| AtomicUsize::new(0)).collect();
+    let (held, most_held) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    pool.install(|| {
+        super::for_each_priority_member(&indices, indices.len(), &weight, |i| {
+            counts[i].fetch_add(1, Ordering::Relaxed);
+            if over_budget(i) {
+                most_held.fetch_max(held.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                held.fetch_sub(1, Ordering::SeqCst);
+            }
+        })
+    });
+    assert!(counts.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+    assert_eq!(most_held.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -80,6 +108,7 @@ fn isolated_group_starts_while_the_only_scan_worker_is_busy() {
                 1 => Some(super::MemberDispatch::SourceAnalysis),
                 _ => None,
             },
+            &|_| 0,
             |i| {
                 visits[i].fetch_add(1, Ordering::Relaxed);
                 if i < 2 {
@@ -135,6 +164,7 @@ fn isolated_group_starts_while_the_only_scan_worker_is_busy() {
         super::for_each_group_with_isolated_members(
             &[],
             |_| Some(super::MemberDispatch::WholeMember(2)),
+            &|_| 0,
             |_| panic!("empty group"),
         )
     });
@@ -172,6 +202,7 @@ fn owned_members_release_inputs_before_ordered_fold() {
                     native: false,
                     bytes: input.index,
                     dispatch: None,
+                    working_set: 0,
                 })
             },
             |input| {
@@ -505,6 +536,7 @@ fn unknown_archive_member_with_embedded_pe_is_analyzed_by_default() {
             &data,
             &FileType::Unknown,
             &hash,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -520,6 +552,7 @@ fn unknown_archive_member_with_embedded_pe_is_analyzed_by_default() {
                 &data,
                 &FileType::Unknown,
                 &hash,
+                None,
             )
             .unwrap()
             .is_none()

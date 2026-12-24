@@ -16,6 +16,7 @@ mod squashfs;
 mod system_packages;
 mod tar;
 pub(crate) mod tar_repair;
+mod udif;
 pub(crate) mod utils;
 pub(crate) mod zip;
 
@@ -232,6 +233,25 @@ fn should_suppress_path_traversal_findings(
         return false;
     }
     is_system_package(archive_type, contents)
+}
+
+/// An archive's own parse: opened for its analysis, or lent by a caller that
+/// had already opened the same bytes the same way.
+enum RootContext<'lent, 'theirs, 'ours> {
+    Opened(Box<crate::analysis_context::AnalysisContext<'ours>>),
+    Lent(&'lent crate::analysis_context::AnalysisContext<'theirs>),
+}
+
+impl RootContext<'_, '_, '_> {
+    /// What `read` makes of the parse. A context is tied to the lifetime of
+    /// the bytes it was opened over, so the two kinds share no type to hand
+    /// out.
+    fn read<R>(&self, read: impl FnOnce(&crate::analysis_context::AnalysisContext<'_>) -> R) -> R {
+        match self {
+            Self::Opened(ctx) => read(ctx),
+            Self::Lent(ctx) => read(ctx),
+        }
+    }
 }
 
 /// Where the passes over a container's own bytes that start beside its
@@ -653,7 +673,7 @@ impl ArchiveAnalyzer {
         data: &[u8],
         archive_path: &Path,
     ) -> Result<AnalysisReport> {
-        self.analyze_archive_bytes(data, archive_path, None, None)
+        self.analyze_archive_bytes(data, archive_path, None, None, None)
     }
 
     pub(crate) fn analyze_archive_bytes(
@@ -662,6 +682,7 @@ impl ArchiveAnalyzer {
         archive_path: &Path,
         identified: Option<(filefacts::FileId, &str)>,
         flight: Option<crate::analysis_cache::ReportFlight>,
+        parsed: Option<&crate::analysis_context::AnalysisContext<'_>>,
     ) -> Result<AnalysisReport> {
         // The container's own YARA scan and trait sweeps read only its
         // bytes, so they run beside the member walk and the scope ends with
@@ -669,7 +690,15 @@ impl ArchiveAnalyzer {
         // of a second that the analysis then waited for with the pool idle.
         let ahead = AheadSlots::default();
         let (mut report, file_type) = std::thread::scope(|scope| {
-            self.analyze_archive_members(scope, &ahead, data, archive_path, identified, flight)
+            self.analyze_archive_members(
+                scope,
+                &ahead,
+                data,
+                archive_path,
+                identified,
+                flight,
+                parsed,
+            )
         })?;
         let ahead = Ahead {
             scan: ahead.scan.into_inner(),
@@ -691,6 +720,7 @@ impl ArchiveAnalyzer {
         archive_path: &Path,
         identified: Option<(filefacts::FileId, &str)>,
         flight: Option<crate::analysis_cache::ReportFlight>,
+        parsed: Option<&crate::analysis_context::AnalysisContext<'_>>,
     ) -> Result<(AnalysisReport, FileType)> {
         if self.current_depth == 0 {
             self.lane_thread.store(
@@ -757,25 +787,44 @@ impl ArchiveAnalyzer {
             architectures: None,
         };
 
-        let ctx = crate::analysis_context::AnalysisContext::open_with(
-            // Container rules read the original bytes. Each member gets
-            // its own analysis, including its own string extraction.
-            self.engine
-                .filefacts_options()
-                .fileid(fileid)
-                .archive_text(false),
-            archive_path,
-            data,
-        );
-        let attach_root =
-            |report: &mut AnalysisReport, ctx: crate::analysis_context::AnalysisContext<'_>| {
+        // A caller's parse of these bytes is this one when it would come out
+        // the same: a type that is no archive is read with its text whatever
+        // is asked here, as a static library is, whose analysis as a binary
+        // has scanned every byte for strings before its members are walked.
+        let lent = parsed.filter(|lent| {
+            let theirs = lent.parsed.fileid();
+            std::ptr::eq(lent.content, data)
+                && lent.path == archive_path
+                && !fileid.file_type().is_archive()
+                && theirs.file_type() == fileid.file_type()
+                && theirs.source() == fileid.source()
+        });
+        let ctx = match lent {
+            Some(lent) => RootContext::Lent(lent),
+            None => RootContext::Opened(Box::new(
+                crate::analysis_context::AnalysisContext::open_with(
+                    // Container rules read the original bytes. Each member
+                    // gets its own analysis, including its own string
+                    // extraction.
+                    self.engine
+                        .filefacts_options()
+                        .fileid(fileid)
+                        .archive_text(false),
+                    archive_path,
+                    data,
+                ),
+            )),
+        };
+        let attach_root = |report: &mut AnalysisReport, ctx: RootContext<'_, '_, '_>| {
+            ctx.read(|ctx| {
                 report.filefacts = Some(crate::types::FilefactsView::of(
-                    &ctx,
+                    ctx,
                     self.engine.compact_members(),
                 ));
                 report.identity = ctx.identity();
-                crate::capabilities::merge_filefacts_context(report, &ctx);
-            };
+                crate::capabilities::merge_filefacts_context(report, ctx);
+            });
+        };
         if let Some(flight) = &flight
             && let Some(mut report) = flight.wait()
         {
@@ -786,44 +835,46 @@ impl ArchiveAnalyzer {
         }
 
         let mut report = AnalysisReport::new(target);
-        let filefacts_archive_entries: Vec<ArchiveEntry>;
-        let crx_archive_offset: Option<usize>;
-        let retained_format_facts: bool;
-        {
-            // Compact reports omit the serialized values, but successful
-            // parsing still allows a container-only report after unpack errors.
-            retained_format_facts = match file_type {
-                FileType::Iso => ctx.parsed.values().get("iso").is_some(),
-                FileType::Rpm => ctx.parsed.values().get("rpm").is_some(),
-                FileType::Rpa => ctx.parsed.values().get("rpa").is_some(),
-                _ => false,
-            };
-            filefacts_archive_entries = ctx.archive_entries();
-            crx_archive_offset = ctx
-                .parsed
-                .values()
-                .get("crx.archive_offset")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|offset| usize::try_from(offset).ok());
-            if matches!(file_type, FileType::Rpm) {
-                // Header-declared scripts are independent of payload decoding.
-                // Reuse the existing bounded source adapter, never execute RPM.
-                {
+        let (retained_format_facts, filefacts_archive_entries, crx_archive_offset) =
+            ctx.read(|ctx| {
+                // Compact reports omit the serialized values, but successful
+                // parsing still allows a container-only report after unpack
+                // errors.
+                let retained_format_facts = match file_type {
+                    FileType::Iso => ctx.parsed.values().get("iso").is_some(),
+                    FileType::Rpm => ctx.parsed.values().get("rpm").is_some(),
+                    FileType::Rpa => ctx.parsed.values().get("rpa").is_some(),
+                    _ => false,
+                };
+                let crx_archive_offset = ctx
+                    .parsed
+                    .values()
+                    .get("crx.archive_offset")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|offset| usize::try_from(offset).ok());
+                if matches!(file_type, FileType::Rpm) {
+                    // Header-declared scripts are independent of payload
+                    // decoding. Reuse the existing bounded source adapter,
+                    // never execute RPM.
                     super::declared_sources::append(
                         &ctx.parsed,
                         &self.engine,
                         &mut report,
                         self.cancelled.as_ref(),
                     );
+                    for error in ctx.parsed.errors() {
+                        guard.add_extraction_note(format!(
+                            "RPM header evidence incomplete: {}",
+                            error.message
+                        ));
+                    }
                 }
-                for error in ctx.parsed.errors() {
-                    guard.add_extraction_note(format!(
-                        "RPM header evidence incomplete: {}",
-                        error.message
-                    ));
-                }
-            }
-        }
+                (
+                    retained_format_facts,
+                    ctx.archive_entries(),
+                    crx_archive_offset,
+                )
+            });
 
         // Unshared analyses can release the parsed context before extraction.
         let pending = if let Some(flight) = flight {
@@ -1819,7 +1870,7 @@ impl Analyzer for ArchiveAnalyzer {
         // happened to sit at that name in the process's working directory
         // instead of the bytes handed in, and failed outright when the name
         // resolved to a directory.
-        self.analyze_archive_with_data(input.data, input.path)
+        self.analyze_archive_bytes(input.data, input.path, None, None, input.parsed_ctx)
     }
 
     fn analyze(&self, file_path: &Path) -> Result<AnalysisReport> {

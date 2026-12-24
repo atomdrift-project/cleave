@@ -32,6 +32,7 @@ impl ArchiveAnalyzer {
                     file_type,
                     sha256,
                     container_kind: Some(pyinstaller_entry_kind(entry.kind).to_string()),
+                    fileid: None,
                 }
             })
             .collect();
@@ -284,6 +285,7 @@ impl ArchiveAnalyzer {
                         file_data,
                         &file_type,
                         &sha256,
+                        None,
                     )
                 })) {
                     Ok(Ok(Some(mut r))) => {
@@ -344,15 +346,16 @@ impl ArchiveAnalyzer {
                     );
                 }
 
-                Some(MemberAnalysisResult {
-                    go_source: None,
+                Some(MemberAnalysisResult::new(
+                    None,
                     entry_path,
-                    archive_location,
+                    &archive_location,
                     entry_metadata,
                     report,
-                })
+                    &self.engine,
+                ))
             },
-            |result| acc.fold(result, &self.engine),
+            |result| acc.fold(result),
         );
 
         // Phase 3: Analyze non-class files (scripts, configs, etc.)
@@ -460,6 +463,7 @@ impl ArchiveAnalyzer {
                         file_data,
                         &file_type,
                         &sha256,
+                        None,
                     )
                 })) {
                     Ok(Ok(Some(mut r))) => {
@@ -522,15 +526,16 @@ impl ArchiveAnalyzer {
                     }
                 }
 
-                Some(MemberAnalysisResult {
-                    go_source: None,
+                Some(MemberAnalysisResult::new(
+                    None,
                     entry_path,
-                    archive_location,
+                    &archive_location,
                     entry_metadata,
                     report,
-                })
+                    &self.engine,
+                ))
             },
-            |result| acc.fold(result, &self.engine),
+            |result| acc.fold(result),
         );
 
         // Merge JAR collected results into the report
@@ -603,11 +608,32 @@ impl ArchiveAnalyzer {
             .iter()
             .map(|entry| entry.metadata().map_or(0, |m| m.len()))
             .collect();
+        // The longest chains of work start beside the walk, when it fans out.
+        let early = if parallel {
+            let mut early = early_starts(sizes.iter().copied());
+            let chains = long_chain_starts(
+                files
+                    .iter()
+                    .zip(&sizes)
+                    .map(|(entry, &bytes)| bytes.saturating_mul(chain_weight(entry.path()))),
+                &early,
+            );
+            early.extend(chains);
+            early.sort_unstable();
+            early
+        } else {
+            Vec::new()
+        };
+        let scripts: Vec<bool> = files
+            .iter()
+            .map(|entry| chain_weight(entry.path()) == SCRIPT_WEIGHT)
+            .collect();
         let mut acc = fold_disk_members(
             &files,
             &sizes,
+            &scripts,
+            &early,
             parallel,
-            &self.engine,
             |entry: &walkdir::DirEntry| {
                 let _thread_local_cache_clear_guard = ThreadLocalCacheClearGuard;
                 if self.is_cancelled() {
@@ -662,6 +688,7 @@ impl ArchiveAnalyzer {
                         file_data,
                         &file_type,
                         &sha256,
+                        None,
                     )
                 })) {
                     Ok(Ok(Some(mut r))) => {
@@ -711,8 +738,8 @@ impl ArchiveAnalyzer {
                     );
                 }
 
-                Some(MemberAnalysisResult {
-                    go_source: (file_type == FileType::Go).then(|| {
+                Some(MemberAnalysisResult::new(
+                    (file_type == FileType::Go).then(|| {
                         if file_data.len() <= 2 * 1024 * 1024 {
                             String::from_utf8_lossy(file_data).into_owned()
                         } else {
@@ -720,10 +747,11 @@ impl ArchiveAnalyzer {
                         }
                     }),
                     entry_path,
-                    archive_location,
+                    &archive_location,
                     entry_metadata,
                     report,
-                })
+                    &self.engine,
+                ))
             },
         );
 
@@ -753,9 +781,70 @@ impl ArchiveAnalyzer {
 const EARLY_START_MIN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How many members of one archive start early. Each holds its mapped file
-/// and working set for the whole walk, and its report until the walk reaches
-/// it.
+/// and working set beside the walk's windows, and its report until the walk
+/// ends.
 const EARLY_STARTS: usize = 4;
+
+/// How many long chains of work start early besides the largest members
+/// ([`long_chain_starts`]).
+const LONG_CHAIN_STARTS: usize = 12;
+
+/// How many times its size a member counts for when the long chains are
+/// chosen, or zero for a member that is not one. Only the order of the work
+/// depends on it, never a result.
+///
+/// A compressed archive holds several times its size, and what it holds is
+/// analysed file by file: a 67 MiB source tarball took longer than an 834 MiB
+/// library beside it. A script is parsed, walked and matched on one thread
+/// for most of its analysis: a 22 MiB bundle took 15 s where a 390 MiB
+/// framework binary took 38 s.
+fn chain_weight(path: &Path) -> u64 {
+    const ARCHIVES: [&str; 16] = [
+        "7z", "apk", "bz2", "crate", "gem", "gz", "jar", "nupkg", "tbz2", "tgz", "txz", "vsix",
+        "whl", "xz", "zip", "zst",
+    ];
+    const SCRIPTS: [&str; 12] = [
+        "cjs", "htm", "html", "js", "jsx", "lua", "mjs", "php", "py", "rb", "ts", "tsx",
+    ];
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return 0;
+    };
+    let named = |known: &[&str]| {
+        known
+            .iter()
+            .any(|name| extension.eq_ignore_ascii_case(name))
+    };
+    if named(&ARCHIVES) {
+        16
+    } else if named(&SCRIPTS) {
+        SCRIPT_WEIGHT
+    } else {
+        0
+    }
+}
+
+/// What [`chain_weight`] gives a script.
+const SCRIPT_WEIGHT: u64 = 6;
+
+/// The long chains that start as the walk does, besides the `taken` members:
+/// indices into `weights` ([`chain_weight`] times the member's size), heaviest
+/// first, of the members weighing [`EARLY_START_MIN_BYTES`] or more,
+/// [`LONG_CHAIN_STARTS`] at most, the earlier of equals.
+///
+/// The walk starts its heavy members first, but only those of the files it
+/// has reached: an app bundle's 26 MiB and 10 MiB scripts sat in the second
+/// and third parts of its walk and started 20 s and 70 s after the scripts of
+/// the first, each to run on alone at the end.
+fn long_chain_starts(weights: impl Iterator<Item = u64>, taken: &[usize]) -> Vec<usize> {
+    let mut chains: Vec<(std::cmp::Reverse<u64>, usize)> = weights
+        .enumerate()
+        .filter(|&(index, weight)| weight >= EARLY_START_MIN_BYTES && !taken.contains(&index))
+        .map(|(index, weight)| (std::cmp::Reverse(weight), index))
+        .collect();
+    chains.sort_unstable();
+    chains.truncate(LONG_CHAIN_STARTS);
+    chains.into_iter().map(|(_, index)| index).collect()
+}
 
 /// The members that start as the walk does, by index into `sizes` in
 /// ascending order: the largest of those at least
@@ -773,54 +862,13 @@ fn early_starts(sizes: impl Iterator<Item = u64>) -> Vec<usize> {
     early
 }
 
-/// Limit the total size of snapshots held by a disk walk, including members
-/// that start early. Keep consecutive ranges so absorption preserves item
-/// order. A single over-budget member always gets a window to itself.
-fn fold_disk_members<T: Sync>(
-    items: &[T],
-    sizes: &[u64],
-    parallel: bool,
-    engine: &crate::Engine,
-    analyze: impl Fn(&T) -> Option<MemberAnalysisResult> + Sync + Send,
-) -> MemberAccumulator {
-    let budget = super::member_window_bytes().saturating_mul(EARLY_STARTS) as u64;
-    let mut acc = MemberAccumulator::default();
-    let mut start = 0;
-    while start < sizes.len() {
-        let mut bytes = sizes[start];
-        let mut end = start + 1;
-        while end < sizes.len() && bytes.saturating_add(sizes[end]) <= budget {
-            bytes += sizes[end];
-            end += 1;
-        }
-        let window = &sizes[start..end];
-        let early = if parallel {
-            early_starts(window.iter().copied())
-        } else {
-            Vec::new()
-        };
-        let folded = fold_members_with_early_starts(
-            &items[start..end],
-            window,
-            &early,
-            parallel,
-            engine,
-            &analyze,
-        );
-        if start == 0 && end == items.len() {
-            return folded;
-        }
-        acc.absorb(folded);
-        start = end;
-    }
-    acc
-}
-
 /// Analyze `items` and fold every result in item order, with the members at
 /// the `early` indices (ascending) started at once on a pool of their own,
-/// beside the walk of the rest. `sizes` holds each item's bytes, by index:
-/// the walk starts its heavy members first
-/// ([`disk_member_priority`](super::disk_member_priority)).
+/// beside the walk of the rest. `sizes` holds each item's bytes and `scripts`
+/// whether it is named like a script, by index: the walk starts its heavy
+/// members first ([`disk_member_priority`](super::disk_member_priority)), and
+/// both it and the early pool hold a script back while the scripts being
+/// analysed fill the working-set budget.
 ///
 /// Results fold in order, so one member analysed for a long time holds back
 /// every member after it: the walk analyses a window past it and then waits.
@@ -837,15 +885,25 @@ fn fold_disk_members<T: Sync>(
 /// joins steals a file of the walk and returns late, and the walk's own
 /// thread steals seconds of the member's function recovery and holds its
 /// window open while every other worker idles. On a pool of their own
-/// ([`with_isolated_leaf_pool`](crate::rayon_nest::with_isolated_leaf_pool)),
-/// half the size of the walk's, the early members' joins are served by
-/// threads that have nothing else to run.
-fn fold_members_with_early_starts<T: Sync>(
+/// ([`with_isolated_leaf_pool`](crate::rayon_nest::with_isolated_leaf_pool))
+/// the early members' joins are served by threads that have nothing else to
+/// run. They are the early members of the whole walk, not of a window of it:
+/// a 2.6 GiB toolkit's 834 MiB library and its source tarball, the two
+/// longest chains of a 180 s scan, sat in its fourth and sixth windows and
+/// started 75 s and 117 s in, to finish with most of the machine idle.
+///
+/// The rest is walked in windows, which limit the total size of the
+/// snapshots the walk holds: consecutive ranges, so absorption preserves item
+/// order, and a single over-budget member gets a window to itself. A walk
+/// that fans out begins a window beside the last members of the one before
+/// it (see [`roll_batches`](super::roll_batches)), given the bytes those
+/// members leave of the budget.
+fn fold_disk_members<T: Sync>(
     items: &[T],
     sizes: &[u64],
+    scripts: &[bool],
     early: &[usize],
     parallel: bool,
-    engine: &crate::Engine,
     analyze: impl Fn(&T) -> Option<MemberAnalysisResult> + Sync + Send,
 ) -> MemberAccumulator {
     let rest: Vec<(usize, &T)> = items
@@ -853,51 +911,149 @@ fn fold_members_with_early_starts<T: Sync>(
         .enumerate()
         .filter(|(index, _)| early.binary_search(index).is_err())
         .collect();
-    let mut between: Vec<MemberAccumulator> = (0..=early.len())
-        .map(|_| MemberAccumulator::default())
-        .collect();
+    let size = |at: usize| sizes.get(rest[at].0).copied().unwrap_or(0);
+    let budget = super::member_window_bytes().saturating_mul(EARLY_STARTS) as u64;
+    // The window of `rest` at `start` that fits in `room`: one member at least.
+    let window = |start: usize, room: u64| {
+        let mut bytes = size(start);
+        let mut end = start + 1;
+        while end < rest.len() && bytes.saturating_add(size(end)) <= room {
+            bytes += size(end);
+            end += 1;
+        }
+        (end, bytes)
+    };
     let analyze = &analyze;
+    // Bytes of the early members still being analysed: the windows leave
+    // them their share of the budget.
+    let early_bytes = std::sync::atomic::AtomicU64::new(
+        early
+            .iter()
+            .map(|&index| sizes.get(index).copied().unwrap_or(0))
+            .fold(0, u64::saturating_add),
+    );
+    let early_bytes = &early_bytes;
+    // One window's members, folded apart around the early ones: those after
+    // `k` early members and before the next, at `k`.
+    let walk = |window: std::ops::Range<usize>, finished: &(dyn Fn(u64) + Sync)| {
+        let mut between: Vec<MemberAccumulator> = (0..=early.len())
+            .map(|_| MemberAccumulator::default())
+            .collect();
+        par_filter_fold_members(
+            &rest[window],
+            parallel,
+            |&(index, _)| {
+                sizes.get(index).and_then(|&bytes| {
+                    disk_member_priority(bytes, scripts.get(index).copied().unwrap_or(false))
+                })
+            },
+            |&(index, item)| {
+                let result = analyze(item);
+                finished(sizes.get(index).copied().unwrap_or(0));
+                result.map(|result| (index, result))
+            },
+            |(index, result)| {
+                let _aggregate = crate::mem_profile::phase(crate::mem_profile::Phase::Aggregate);
+                between[early.partition_point(|&e| e < index)].fold(result);
+            },
+        );
+        between
+    };
+    let mut windows: Vec<(usize, Vec<MemberAccumulator>)> = Vec::new();
     let early_results: Vec<Option<MemberAnalysisResult>> = std::thread::scope(|scope| {
         let started = (!early.is_empty()).then(|| {
-            let threads = (rayon::current_num_threads() / 2).max(1);
+            let threads = rayon::current_num_threads();
             scope.spawn(move || {
                 crate::rayon_nest::with_isolated_leaf_pool(threads, || {
-                    early
-                        .par_iter()
-                        .with_max_len(1)
-                        .map(|&index| analyze(&items[index]))
+                    // By position in `early`: the scripts first, the one
+                    // expected to hold most at their head, so those the
+                    // working-set budget holds back are the lighter ones.
+                    let bytes = |at: usize| sizes.get(early[at]).copied().unwrap_or(0);
+                    let working_set = |at: usize| {
+                        let script = scripts.get(early[at]).copied().unwrap_or(false);
+                        super::source_working_set(script, bytes(at))
+                    };
+                    let mut ranked: Vec<usize> = (0..early.len()).collect();
+                    ranked.sort_by_key(|&at| std::cmp::Reverse((working_set(at), bytes(at))));
+                    let results: Vec<parking_lot::Mutex<Option<MemberAnalysisResult>>> = early
+                        .iter()
+                        .map(|_| parking_lot::Mutex::new(None))
+                        .collect();
+                    super::for_each_priority_member(&ranked, ranked.len(), &working_set, |at| {
+                        let result = analyze(&items[early[at]]);
+                        early_bytes.fetch_sub(bytes(at), std::sync::atomic::Ordering::Relaxed);
+                        *results[at].lock() = result;
+                    });
+                    results
+                        .into_iter()
+                        .map(parking_lot::Mutex::into_inner)
                         .collect()
                 })
             })
         });
-        par_filter_fold_members(
-            &rest,
-            parallel,
-            |&(index, _)| {
-                sizes
-                    .get(index)
-                    .and_then(|&bytes| disk_member_priority(bytes))
-            },
-            |&(index, item)| analyze(item).map(|result| (index, result)),
-            |(index, result)| {
-                let _aggregate = crate::mem_profile::phase(crate::mem_profile::Phase::Aggregate);
-                // The members before the first early one, or after the last
-                // early one before this member.
-                between[early.partition_point(|&e| e < index)].fold(result, engine);
-            },
-        );
+        if parallel {
+            let cursor = parking_lot::Mutex::new(0);
+            let walked = parking_lot::Mutex::new(Vec::new());
+            super::roll_batches(
+                |ahead| {
+                    let mut start = cursor.lock();
+                    if *start >= rest.len() {
+                        return super::NextBatch::Done;
+                    }
+                    let room = budget
+                        .saturating_sub(early_bytes.load(std::sync::atomic::Ordering::Relaxed))
+                        .saturating_sub(ahead.bytes);
+                    if ahead.items > 0 && size(*start) > room {
+                        return super::NextBatch::Wait;
+                    }
+                    let (end, bytes) = window(*start, room);
+                    let batch = *start..end;
+                    *start = end;
+                    drop(start);
+                    super::NextBatch::Start {
+                        items: batch.len(),
+                        batch,
+                        bytes,
+                    }
+                },
+                |batch: std::ops::Range<usize>, finished| {
+                    let start = batch.start;
+                    let between = walk(batch, finished);
+                    walked.lock().push((start, between));
+                },
+            );
+            windows = walked.into_inner();
+            windows.sort_unstable_by_key(|&(start, _)| start);
+        } else {
+            let mut start = 0;
+            while start < rest.len() {
+                let (end, _) = window(start, budget);
+                windows.push((start, walk(start..end, &|_| {})));
+                start = end;
+            }
+        }
         started.map_or_else(Vec::new, |members| {
             members
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })
     });
-    let mut between = between.into_iter();
+    // The members after `k` early ones, of every window in turn.
+    let mut between = (0..=early.len()).map(|k| {
+        let mut pieces = windows
+            .iter_mut()
+            .map(|(_, between)| std::mem::take(&mut between[k]));
+        let mut acc = pieces.next().unwrap_or_default();
+        for piece in pieces {
+            acc.absorb(piece);
+        }
+        acc
+    });
     let mut acc = between.next().unwrap_or_default();
     for (result, after) in early_results.into_iter().zip(between) {
         if let Some(result) = result {
             let _aggregate = crate::mem_profile::phase(crate::mem_profile::Phase::Aggregate);
-            acc.fold(result, engine);
+            acc.fold(result);
         }
         acc.absorb(after);
     }
@@ -990,10 +1146,45 @@ mod early_start_tests {
         assert_eq!(pick(&[32 * MIB; 6]), [0, 1, 2, 3]);
     }
 
+    /// Long chains are scripts and compressed archives by weighted size,
+    /// apart from the members already chosen for their size.
+    #[test]
+    fn long_chains_are_the_heaviest_scripts_and_archives() {
+        let weigh = |members: &[(&str, u64)]| -> Vec<u64> {
+            members
+                .iter()
+                .map(|&(name, bytes)| bytes * chain_weight(Path::new(name)))
+                .collect()
+        };
+        let members = [
+            ("Electron Framework", 389 * MIB),
+            ("workbench.js", 38 * MIB),
+            ("small.js", 2 * MIB),
+            ("daemon.CJS", 26 * MIB),
+            ("licenses.html.gz", 2 * MIB),
+            ("notes.txt", 64 * MIB),
+            ("engine.cjs", 10 * MIB),
+            ("README", 64 * MIB),
+        ];
+        let weights = weigh(&members);
+        assert_eq!(weights[0], 0);
+        assert_eq!(weights[5], 0);
+        // Member 1 was chosen for its size; 2 is under the floor (12 MiB).
+        assert_eq!(
+            long_chain_starts(weights.iter().copied(), &[0, 1]),
+            [3, 6, 4]
+        );
+        let many = weigh(&[("bundle.js", 8 * MIB); 20]);
+        assert_eq!(
+            long_chain_starts(many.iter().copied(), &[]),
+            (0..LONG_CHAIN_STARTS).collect::<Vec<_>>()
+        );
+    }
+
     /// One member's result: findings whose rollup ties and wins depend on
     /// fold order, a YARA match several members share, a Go source and an
     /// archive entry. Member 7 yields nothing, as a member that fails to read.
-    fn member(index: usize) -> Option<MemberAnalysisResult> {
+    fn member(index: usize, engine: &crate::Engine) -> Option<MemberAnalysisResult> {
         if index == 7 {
             return None;
         }
@@ -1058,16 +1249,17 @@ mod early_start_tests {
             arch_context: None,
             trait_id: None,
         });
-        Some(MemberAnalysisResult {
-            go_source: index.is_multiple_of(9).then(|| format!("package m{index}")),
-            entry_path: path.clone(),
-            archive_location: format!("archive:{path}"),
-            entry_metadata: ArchiveEntry {
+        Some(MemberAnalysisResult::new(
+            index.is_multiple_of(9).then(|| format!("package m{index}")),
+            path.clone(),
+            &format!("archive:{path}"),
+            ArchiveEntry {
                 path,
                 ..ArchiveEntry::default()
             },
-            report: Some(report),
-        })
+            Some(report),
+            engine,
+        ))
     }
 
     /// What an accumulator holds, in the order it holds it.
@@ -1118,8 +1310,8 @@ mod early_start_tests {
         let items: Vec<usize> = (0..42).collect();
         let mut in_turn = MemberAccumulator::default();
         for &index in &items {
-            if let Some(result) = member(index) {
-                in_turn.fold(result, &engine);
+            if let Some(result) = member(index, &engine) {
+                in_turn.fold(result);
             }
         }
         let in_turn = held(in_turn);
@@ -1129,7 +1321,9 @@ mod early_start_tests {
             .map(|&i| if i % 5 == 0 { u64::MAX } else { 1 })
             .collect();
         for parallel in [false, true] {
-            let acc = fold_disk_members(&items, &oversized, parallel, &engine, |&i| member(i));
+            let acc = fold_disk_members(&items, &oversized, &[], &[], parallel, |&i| {
+                member(i, &engine)
+            });
             assert_eq!(format!("{:?}", held(acc)), format!("{in_turn:?}"));
         }
         // Every fifth member is heavy: a serial walk analyses some of those
@@ -1147,22 +1341,22 @@ mod early_start_tests {
             vec![3, 17, 30],
             vec![0, 1, 40, 41],
         ] {
-            for parallel in [true, false] {
-                let acc = fold_members_with_early_starts(
-                    &items,
-                    &sizes,
-                    &early,
-                    parallel,
-                    &engine,
-                    |&index: &usize| {
+            // In one window, and in many.
+            for (sizes, parallel) in [
+                (&sizes, true),
+                (&sizes, false),
+                (&oversized, true),
+                (&oversized, false),
+            ] {
+                let acc =
+                    fold_disk_members(&items, sizes, &[], &early, parallel, |&index: &usize| {
                         // An early member is the slow one: it finishes after
                         // the members behind it.
                         if early.contains(&index) {
                             std::thread::sleep(std::time::Duration::from_millis(40));
                         }
-                        member(index)
-                    },
-                );
+                        member(index, &engine)
+                    });
                 assert_eq!(
                     format!("{:?}", held(acc)),
                     format!("{in_turn:?}"),

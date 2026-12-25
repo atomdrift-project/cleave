@@ -2,6 +2,37 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.7.0 (2026-12-24)
+
+### Features
+
+- Patches are taken apart: each file a diff changes is analyzed in its own language, by the ordinary rules.
+- When the original is in the archive or beside the patch, the whole patched file is analyzed, not a fragment.
+- Debian patch series are applied in order to the upstream tarball, and patches in source RPMs to theirs.
+- Findings on a patch fragment must rest on added lines; old code is not the patch author's doing.
+- Diffs with no file extension, as is usual in `debian/patches`, are now recognized by their content.
+- Programs with their headers cut off or wiped are now recognized as x86 code, not opaque data.
+- JavaScript data flow now follows functions bound to a `const`, and functions invoked where they are written.
+- Library users can call `in_flight` to learn which file a stuck scan is on, and at which stage.
+
+### Fixes
+
+- Small files no longer stall for seconds behind the members of a large archive in the same scan.
+- Long Linux scans no longer pile up hundreds of thousands of memory mappings, creeping toward the kernel's limit.
+- The `member_types` observer is now told about top-level files, not only archive members.
+
+### Optimizations
+
+- Archives are read while earlier members are still being analyzed, instead of stopping for the slowest one.
+- Compressed Apple disk images are decoded on all cores, instead of leaving 7-Zip to do it on one.
+- The xz decoder is now liblzma 5.8, twice as fast as the old one.
+- Executables embedded in ELF files, and PyInstaller archives, are analyzed while the host is still being parsed.
+- Long character-run patterns are matched without an automaton; one took 1.8 seconds on a single script.
+- Rules search all function names and strings of a large binary at once, not one by one.
+- Source that the grammar cannot read is abandoned early, instead of after many seconds of trying.
+- Large scripts in an archive now share a memory budget, which lowers peak usage; tune it with `CLEAVE_SOURCE_WORKING_SET_MB`.
+- Long-lived library users can call `release_rule_sources` to free about 150 MB of rule text after loading.
+
 ## 3.6.0 (2026-12-23)
 
 ### Features

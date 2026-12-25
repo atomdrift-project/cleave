@@ -787,7 +787,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cleave"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -6461,7 +6461,7 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 [[package]]
 name = "xz2"
 version = "0.1.7"
-source = "git+https://github.com/atomdrift-project/filefacts.git#453114d56e42603f7593d8750de8e1a5c8f73c20"
+source = "git+https://github.com/atomdrift-project/filefacts.git#d47cbe8556cbb9665e9e4d8f6da65c9b943a3b36"
 dependencies = [
  "liblzma",
 ]

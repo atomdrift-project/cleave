@@ -91,6 +91,94 @@ impl Read for ReadAhead {
     }
 }
 
+/// The xz stream of a `.tar.xz`, decoded for its walk and, with the same
+/// bytes, for the parse of the same file.
+///
+/// The parse lists a compressed tar's members by inflating all of it, as
+/// the walk does to unpack them: a 34 MB `.tar.xz` of 105 MB was decoded by
+/// both, and its first 16 MiB a third time, 0.6 s of a core each. The parse
+/// reads what is written to `sharing` in place of its own decoder's bytes
+/// ([`filefacts::ParsedFile::inflating`]).
+///
+/// What the parse reports must be what it reports alone, so the bytes are
+/// shared only while its decoder would yield them too. That one is held to
+/// [`filefacts::Inflating::XZ_MEMORY`], so this one is as well, and where a
+/// stream needs more the sharing ends and the walk goes on without the
+/// limit, as it always has. Stopped anywhere short of a clean end at the
+/// file's last byte, the parse inflates the rest itself.
+pub(super) struct SharedXz<'a> {
+    data: &'a [u8],
+    decoder: xz2::read::XzDecoder<io::Cursor<&'a [u8]>>,
+    sharing: Option<filefacts::Inflating>,
+    // Bytes yielded while shared: where an unlimited decoder takes over.
+    made: u64,
+}
+
+impl<'a> SharedXz<'a> {
+    /// A decoder of `data` that writes what it yields to `sharing`.
+    pub(super) fn new(data: &'a [u8], sharing: Option<filefacts::Inflating>) -> Self {
+        let limited = sharing.as_ref().and_then(|_| {
+            xz2::stream::Stream::new_stream_decoder(filefacts::Inflating::XZ_MEMORY, 0).ok()
+        });
+        let input = io::Cursor::new(data);
+        let (decoder, sharing) = match limited {
+            Some(stream) => (xz2::read::XzDecoder::new_stream(input, stream), sharing),
+            None => (xz2::read::XzDecoder::new(input), None),
+        };
+        Self {
+            data,
+            decoder,
+            sharing,
+            made: 0,
+        }
+    }
+}
+
+impl Read for SharedXz<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.sharing.is_none() {
+            return self.decoder.read(buf);
+        }
+        match self.decoder.read(buf) {
+            Ok(0) if !buf.is_empty() => {
+                // A stream that ends before the file does is followed by
+                // another, which the parse reads on into and the walk does
+                // not.
+                if let Some(sharing) = self.sharing.take()
+                    && self.decoder.total_in() == self.data.len() as u64
+                {
+                    sharing.whole();
+                }
+                Ok(0)
+            }
+            Ok(n) => {
+                if let (Some(sharing), Some(made)) = (&mut self.sharing, buf.get(..n)) {
+                    sharing.push(made);
+                }
+                self.made += n as u64;
+                Ok(n)
+            }
+            Err(error) => {
+                self.sharing = None;
+                let limited = error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<xz2::stream::Error>())
+                    .is_some_and(|inner| matches!(inner, xz2::stream::Error::MemLimit));
+                if !limited {
+                    return Err(error);
+                }
+                // The limit was the parse's. A read that fails may have
+                // decoded bytes it did not return, so the stream is taken
+                // from its start, past what was returned.
+                let mut decoder = xz2::read::XzDecoder::new(io::Cursor::new(self.data));
+                io::copy(&mut decoder.by_ref().take(self.made), &mut io::sink())?;
+                self.decoder = decoder;
+                self.decoder.read(buf)
+            }
+        }
+    }
+}
+
 /// The smallest member worth a thread of its own: below it, starting the
 /// thread costs more of the walk than inflating the member does.
 const MEMBER_AHEAD_MIN_BYTES: u64 = 4 << 20;
@@ -276,6 +364,110 @@ mod tests {
             buf[..n].fill(7);
             self.good -= n;
             Ok(n)
+        }
+    }
+
+    /// A two-member tar and the xz stream of it.
+    fn tar_and_xz() -> (Vec<u8>, Vec<u8>) {
+        use std::io::Write;
+        let filler = vec![b'x'; 300_000];
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, body) in [
+            ("pkg-1.0/configure.ac", &b"AC_INIT([pkg], [1.0])\n"[..]),
+            ("pkg-1.0/main.c", filler.as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, path, body).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut xz = xz2::write::XzEncoder::new(Vec::new(), 1);
+        xz.write_all(&tar).unwrap();
+        (tar, xz.finish().unwrap())
+    }
+
+    /// `xz` with its first block's LZMA2 dictionary declared as `prop`
+    /// encodes it (28 is 64 MiB, 29 is 96 MiB).
+    fn with_dictionary(mut xz: Vec<u8>, prop: u8) -> Vec<u8> {
+        // The block header follows the 12-byte stream header; its filter
+        // flags read `21 01 <dict>` and it ends in its own CRC-32.
+        let end = 12 + (usize::from(xz[12]) + 1) * 4;
+        let at = xz[12..end]
+            .windows(2)
+            .position(|w| w == [0x21, 0x01])
+            .unwrap();
+        xz[12 + at + 2] = prop;
+        let crc = crc32fast::hash(&xz[12..end - 4]);
+        xz[end - 4..end].copy_from_slice(&crc.to_le_bytes());
+        xz
+    }
+
+    /// What the parse of the `.tar.xz` `xz` reports, and what a walk reads
+    /// of it: with the walk's decode shared with the parse, or each alone.
+    fn parsed_and_walked(xz: &[u8], shared: bool) -> (String, usize, io::Result<Vec<u8>>) {
+        let parsed = filefacts::OpenOptions::new()
+            .cache(false)
+            .path(std::path::Path::new("pkg-1.0.tar.xz"))
+            .open(xz);
+        let sharing = shared.then(|| parsed.inflating().unwrap());
+        let mut walked = Vec::new();
+        let read = SharedXz::new(xz, sharing).read_to_end(&mut walked);
+        (
+            serde_json::to_string(parsed.values()).unwrap(),
+            parsed.archive_members().len(),
+            read.map(|_| walked),
+        )
+    }
+
+    /// Sharing the walk's decode changes neither what the walk reads nor
+    /// what the parse reports: for a clean stream, one followed by another
+    /// (which only the parse reads into), one that needs more memory than
+    /// the parse allows (which only the walk decodes), and a corrupt one.
+    #[test]
+    fn a_shared_xz_decode_changes_nothing_for_the_walk_or_the_parse() {
+        let (tar, xz) = tar_and_xz();
+        let mut twice = xz.clone();
+        twice.extend_from_slice(&xz);
+        let mut corrupt = xz.clone();
+        let middle = corrupt.len() / 2;
+        corrupt[middle] ^= 0xff;
+        let cases = [
+            ("clean", xz.clone()),
+            ("two streams", twice),
+            ("at the memory limit", with_dictionary(xz.clone(), 28)),
+            ("past the memory limit", with_dictionary(xz.clone(), 29)),
+            ("corrupt", corrupt),
+        ];
+        for (name, bytes) in &cases {
+            let (alone, alone_members, alone_walk) = parsed_and_walked(bytes, false);
+            let (shared, shared_members, shared_walk) = parsed_and_walked(bytes, true);
+            assert_eq!(shared, alone, "{name}: the parse");
+            assert_eq!(shared_members, alone_members, "{name}: the members");
+            assert_eq!(
+                shared_walk.as_ref().map_err(ToString::to_string),
+                alone_walk.as_ref().map_err(ToString::to_string),
+                "{name}: the walk"
+            );
+            // What each case is here to show.
+            match *name {
+                "clean" | "at the memory limit" => {
+                    assert_eq!(shared_walk.unwrap(), tar, "{name}");
+                    assert_eq!(shared_members, 2, "{name}");
+                }
+                "past the memory limit" => {
+                    assert_eq!(shared_walk.unwrap(), tar, "{name}");
+                    assert_eq!(shared_members, 0, "{name}");
+                }
+                // The first stream's tar ends the listing, and the walk's
+                // decoder stops at the end of its one stream.
+                "two streams" => {
+                    assert_eq!(shared_members, 2, "{name}");
+                    assert_eq!(shared_walk.unwrap(), tar, "{name}");
+                }
+                _ => assert!(shared_walk.is_err(), "{name}"),
+            }
         }
     }
 

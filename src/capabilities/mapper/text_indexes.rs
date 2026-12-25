@@ -23,41 +23,52 @@ impl CapabilityMapper {
         file_type: RuleFileType,
     ) -> Arc<TextIndexes> {
         self.rules.note_file_type(file_type);
-        {
+        let slot = {
             let by_type = self.text_indexes.by_type.read();
-            if let Some(hit) = by_type.get(&file_type) {
-                return Arc::clone(hit);
-            }
-            if self.text_indexes.all.get().is_some() || by_type.len() >= MAX_TYPE_TEXT_INDEXES {
+            if let Some(slot) = by_type.get(&file_type) {
+                Some(Arc::clone(slot))
+            } else if self.text_indexes.all.get().is_some()
+                || by_type.len() >= MAX_TYPE_TEXT_INDEXES
+            {
+                None
+            } else {
                 drop(by_type);
-                return self.all_text_indexes();
+                // The limit is read again under the write lock: of the types
+                // that arrive together, only the first few are given a slot.
+                let mut by_type = self.text_indexes.by_type.write();
+                if by_type.len() < MAX_TYPE_TEXT_INDEXES || by_type.contains_key(&file_type) {
+                    Some(Arc::clone(by_type.entry(file_type).or_default()))
+                } else {
+                    None
+                }
             }
-        }
-        // Built before any lock is taken, as in `match_indexes`: it fans out.
-        tracing::debug!(?file_type, "building one file type's text indexes");
-        let built = Arc::new(TextIndexes::build(&self.rules, &self.platforms, &|idx| {
-            crate::composite_rules::FileType::rule_applies_to(
-                &self.rules.trait_def(idx).r#for,
-                file_type,
-            )
-        }));
-        Arc::clone(
-            self.text_indexes
-                .by_type
-                .write()
-                .entry(file_type)
-                .or_insert(built),
-        )
+        };
+        let Some(slot) = slot else {
+            return self.all_text_indexes();
+        };
+        // Built with no lock held, and once: the workers that meet a type
+        // together wait for one build (see `crate::build_once`).
+        Arc::clone(crate::build_once::get_or_build(&slot, || {
+            tracing::debug!(?file_type, "building one file type's text indexes");
+            Arc::new(TextIndexes::build(&self.rules, &self.platforms, &|idx| {
+                crate::composite_rules::FileType::rule_applies_to(
+                    &self.rules.trait_def(idx).r#for,
+                    file_type,
+                )
+            }))
+        }))
     }
 
-    /// The string and symbol indexes over every trait.
+    /// The string and symbol indexes over every trait, built once: an
+    /// archive's members reach their ninth type on every worker at once.
     pub(in crate::capabilities) fn all_text_indexes(&self) -> Arc<TextIndexes> {
-        if let Some(all) = self.text_indexes.all.get() {
-            return Arc::clone(all);
-        }
-        tracing::debug!("building the text indexes over every trait");
-        let built = Arc::new(TextIndexes::build(&self.rules, &self.platforms, &|_| true));
-        Arc::clone(self.text_indexes.all.get_or_init(|| built))
+        Arc::clone(crate::build_once::get_or_build(
+            &self.text_indexes.all,
+            || {
+                tracing::debug!("building the text indexes over every trait");
+                Arc::new(TextIndexes::build(&self.rules, &self.platforms, &|_| true))
+            },
+        ))
     }
 
     /// Build the string and symbol indexes that evaluating a file of

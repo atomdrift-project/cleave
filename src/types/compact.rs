@@ -826,29 +826,34 @@ fn compact_ast(
         return (Vec::new(), Vec::new());
     }
 
-    let mut target_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut member_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Each name is kept once, in order. A native binary lists a call for
+    // every call site, so the names are told apart as they stand and only
+    // the distinct ones copied: copying each into an ordered set first was
+    // 0.2 s at the end of a 148 MB library's analysis.
+    let mut targets: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+    let mut members: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
     for sym in &view.symbols {
         match sym {
             filefacts::Symbol::Call {
                 target: Some(target),
                 ..
             } if !retain_model || crate::model_facts::needed_symbol(target) => {
-                target_set.insert(target.clone());
+                targets.insert(target.as_str());
             }
             filefacts::Symbol::Member { path, .. }
                 if !retain_model || crate::model_facts::needed_symbol(path) =>
             {
-                member_set.insert(path.clone());
+                members.insert(path.as_str());
             }
             _ => {}
         }
     }
-
-    (
-        target_set.into_iter().collect(),
-        member_set.into_iter().collect(),
-    )
+    let in_order = |names: rustc_hash::FxHashSet<&str>| {
+        let mut names: Vec<&str> = names.into_iter().collect();
+        names.sort_unstable();
+        names.into_iter().map(str::to_owned).collect()
+    };
+    (in_order(targets), in_order(members))
 }
 
 // ========================================================================
@@ -1237,8 +1242,13 @@ pub fn compact_from_files_consuming(
     files: Vec<super::file_analysis::FileAnalysis>,
     facts: Facts,
 ) -> CompactReport {
+    use rayon::prelude::*;
+    // Each worker drops its `FileAnalysis` as soon as the projection exists,
+    // as the serial loop did, and an indexed collect keeps `files[]` order.
+    // One thread took 0.28 s here over a 10,400-member APK while that file's
+    // verdict, and the scan's wall time, waited on it.
     let compact_files: Vec<CompactFile> = files
-        .into_iter()
+        .into_par_iter()
         .map(|f| convert_file(&f, f.id, facts))
         .collect();
     assemble_report(compact_files, facts)

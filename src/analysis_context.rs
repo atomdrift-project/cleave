@@ -93,6 +93,48 @@ pub struct AnalysisContext<'a> {
     /// The raw-content gate of `content` swept beside the parse, until the
     /// evaluation takes it.
     raw_gate_ahead: std::sync::Mutex<Option<RawGateAhead>>,
+    /// The embedded images of this context's bytes, analyzed as children
+    /// beside the parse (see [`Self::hold_children`]).
+    children_ahead: std::sync::Mutex<Option<ChildrenAhead>>,
+    /// The structural draft of this context's ELF, made while its children
+    /// were still being analyzed (see [`Self::hold_elf_draft`]).
+    elf_draft_ahead: std::sync::Mutex<Option<ElfDraftAhead>>,
+    /// The installer this context's PE was forecast to carry, unpacked and
+    /// analyzed beside the parse (see [`Self::hold_sfx`]).
+    sfx_ahead: std::sync::Mutex<Option<SfxAhead>>,
+}
+
+/// An installer analyzed before the parse named it.
+#[derive(Debug)]
+pub(crate) struct SfxAhead {
+    /// The path the host was analyzed under.
+    pub(crate) path: std::path::PathBuf,
+    /// The installer the forecast named, and where its data starts.
+    pub(crate) kind: crate::analyzers::sfx_detector::SfxKind,
+    pub(crate) marker_offset: Option<usize>,
+    /// What unpacking and analyzing it made.
+    pub(crate) result: crate::analyzers::sfx_detector::SfxResult,
+}
+
+/// An ELF draft, with the path and digest it was made under.
+#[derive(Debug)]
+struct ElfDraftAhead {
+    path: std::path::PathBuf,
+    sha256: Option<String>,
+    draft: crate::analyzers::elf::ElfDraft,
+}
+
+/// Embedded images analyzed as children before the parse listed them.
+#[derive(Debug)]
+pub(crate) struct ChildrenAhead {
+    /// The host path the children were named under.
+    pub(crate) host_path: String,
+    /// The images analyzed, as the parse is expected to list them.
+    pub(crate) images: Vec<crate::analyzers::embedded_images::EmbeddedImage>,
+    /// Their analyses, in image order.
+    pub(crate) files: Vec<crate::types::FileAnalysis>,
+    /// What those analyses could not do.
+    pub(crate) gaps: crate::types::AnalysisGaps,
 }
 
 /// A raw-content gate sweep and the file type it was swept as.
@@ -156,6 +198,9 @@ impl<'a> AnalysisContext<'a> {
             parsed,
             yara_ahead: std::sync::Mutex::new(None),
             raw_gate_ahead: std::sync::Mutex::new(None),
+            children_ahead: std::sync::Mutex::new(None),
+            elf_draft_ahead: std::sync::Mutex::new(None),
+            sfx_ahead: std::sync::Mutex::new(None),
         }
     }
 
@@ -193,6 +238,117 @@ impl<'a> AnalysisContext<'a> {
             return None;
         }
         held.take().map(|ahead| ahead.hits)
+    }
+
+    /// Hold the analyses of the images this context's bytes carry, made
+    /// beside the parse, for the host's analyzer to take in place of its own.
+    pub(crate) fn hold_children(&self, ahead: ChildrenAhead) {
+        *self
+            .children_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ahead);
+    }
+
+    /// The children held for `data` at `host_path`: `None` unless `data` is
+    /// this context's bytes, the path is the one they were named under and
+    /// `images` is the list they were made from, since the parse's list is
+    /// the authority on what a host carries. Taken once.
+    pub(crate) fn take_children(
+        &self,
+        data: &[u8],
+        host_path: &str,
+        images: &[crate::analyzers::embedded_images::EmbeddedImage],
+    ) -> Option<ChildrenAhead> {
+        if !std::ptr::eq(data, self.content) {
+            return None;
+        }
+        let mut held = self
+            .children_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ahead = held.as_ref()?;
+        if ahead.host_path != host_path || ahead.images != images {
+            return None;
+        }
+        held.take()
+    }
+
+    /// Hold the structural `draft` of this context's ELF, made for `path`
+    /// and `sha256` beside the wait for its children, for its analyzer to
+    /// complete in place of drafting its own.
+    pub(crate) fn hold_elf_draft(
+        &self,
+        path: &Path,
+        sha256: Option<&str>,
+        draft: crate::analyzers::elf::ElfDraft,
+    ) {
+        *self
+            .elf_draft_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ElfDraftAhead {
+            path: path.to_path_buf(),
+            sha256: sha256.map(str::to_owned),
+            draft,
+        });
+    }
+
+    /// The draft held for `data` under `path` and `sha256`: `None` unless
+    /// `data` is this context's bytes and both are what it was made under,
+    /// since a report names its file by them. Taken once.
+    pub(crate) fn take_elf_draft(
+        &self,
+        data: &[u8],
+        path: &Path,
+        sha256: Option<&str>,
+    ) -> Option<crate::analyzers::elf::ElfDraft> {
+        if !std::ptr::eq(data, self.content) {
+            return None;
+        }
+        let mut held = self
+            .elf_draft_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ahead = held.as_ref()?;
+        if ahead.path != path || ahead.sha256.as_deref() != sha256 {
+            return None;
+        }
+        held.take().map(|ahead| ahead.draft)
+    }
+
+    /// Hold the analysis of the installer this context's PE was forecast to
+    /// carry, made beside the parse, for its analyzer to take in place of
+    /// its own.
+    pub(crate) fn hold_sfx(&self, ahead: SfxAhead) {
+        *self
+            .sfx_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ahead);
+    }
+
+    /// The installer analysis held for `data` at `path`: `None` unless
+    /// `data` is this context's bytes, the path is the one it was made
+    /// under, and the parse names the installer (`kind`, `marker_offset`)
+    /// that the forecast did, since the parse is the authority on what a
+    /// host carries. Taken once.
+    pub(crate) fn take_sfx(
+        &self,
+        data: &[u8],
+        path: &Path,
+        kind: crate::analyzers::sfx_detector::SfxKind,
+        marker_offset: Option<usize>,
+    ) -> Option<crate::analyzers::sfx_detector::SfxResult> {
+        if !std::ptr::eq(data, self.content) {
+            return None;
+        }
+        let mut held = self
+            .sfx_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ahead = held.as_ref()?;
+        if ahead.path != path || ahead.kind != kind || ahead.marker_offset != marker_offset {
+            return None;
+        }
+        held.take().map(|ahead| ahead.result)
     }
 
     /// Hold a YARA `scan` of this context's bytes over the `filters` buckets,
@@ -567,6 +723,60 @@ mod tests {
         assert!(
             symbols.contains("javax/crypto/Cipher.getInstance"),
             "JVM-style owners outside java/ should also qualify"
+        );
+    }
+
+    /// Children made beside the parse stand in for the analyzer's own only
+    /// for the bytes, the path and the image list they were made from, and
+    /// only once.
+    #[test]
+    fn children_ahead_are_taken_once_for_what_they_were_made_from() {
+        use crate::analyzers::embedded_images::EmbeddedImage;
+        let image = |offset| EmbeddedImage {
+            offset,
+            family: "elf".into(),
+            size: 4096,
+            base64: false,
+            format: None,
+        };
+        let (bytes, other) = (b"host".to_vec(), b"host".to_vec());
+        let path = Path::new("/samples/host");
+        let ctx = AnalysisContext::open(path, &bytes);
+        let hold = || {
+            let gaps = crate::types::AnalysisGaps::default();
+            gaps.record(crate::types::AnalysisGap::IoFailure);
+            ctx.hold_children(ChildrenAhead {
+                host_path: "/samples/host".into(),
+                images: vec![image(64)],
+                files: Vec::new(),
+                gaps,
+            });
+        };
+        hold();
+        assert!(
+            ctx.take_children(&other, "/samples/host", &[image(64)])
+                .is_none(),
+            "other bytes"
+        );
+        assert!(
+            ctx.take_children(&bytes, "/samples/renamed", &[image(64)])
+                .is_none(),
+            "another path"
+        );
+        assert!(
+            ctx.take_children(&bytes, "/samples/host", &[image(128)])
+                .is_none(),
+            "another image list"
+        );
+        let taken = ctx.take_children(&bytes, "/samples/host", &[image(64)]);
+        assert!(
+            taken.is_some_and(|ahead| ahead.gaps.contains(crate::types::AnalysisGap::IoFailure)),
+            "its gaps come with it"
+        );
+        assert!(
+            ctx.take_children(&bytes, "/samples/host", &[image(64)])
+                .is_none(),
+            "taken once"
         );
     }
 

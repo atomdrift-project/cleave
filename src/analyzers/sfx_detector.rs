@@ -70,6 +70,7 @@ pub(crate) fn inno_password(values: &filefacts::Values) -> Option<String> {
 }
 
 /// Result of an SFX analysis attempt.
+#[derive(Debug)]
 pub(crate) struct SfxResult {
     /// Findings describing extraction/parser diagnostics from external tools.
     pub extraction_findings: Vec<Finding>,
@@ -143,6 +144,8 @@ struct InnoExtractDiagnostic {
 /// attempted via system tools and is best-effort — missing tools degrade
 /// gracefully to detection-only mode. `inno_password`, from
 /// [`inno_password`], opens an Inno installer's encrypted files.
+/// `data_sha256` is the digest of `data` when the caller has it: an archive
+/// unpacked from memory is reported under it, and is not hashed again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_sfx(
     file_path: &Path,
@@ -150,6 +153,7 @@ pub(crate) fn analyze_sfx(
     marker_offset: Option<usize>,
     inno_password: Option<&str>,
     data: &[u8],
+    data_sha256: Option<&str>,
     engine: &crate::Engine,
     yara_engine: Option<Arc<YaraEngine>>,
     archive_config: Option<&ArchiveAnalyzerConfig>,
@@ -157,6 +161,7 @@ pub(crate) fn analyze_sfx(
     let extraction = try_extract(
         file_path,
         data,
+        data_sha256,
         kind,
         engine,
         yara_engine,
@@ -176,6 +181,50 @@ pub(crate) fn analyze_sfx(
         tool_missing: extraction.tool_missing,
         incomplete: extraction.incomplete,
     }
+}
+
+/// Unpack and analyze, beside the extraction of the PE `ctx` holds, the
+/// PyInstaller archive it is forecast to carry, and hold the result for its
+/// analyzer ([`crate::analysis_context::AnalysisContext::take_sfx`]).
+///
+/// The archive is found from the bytes alone, yet the parse names it only
+/// with everything else it extracts: a 60 MB bundle's 1,100 members were
+/// first unpacked 1.7 s into its scan, after the host's strings, and then
+/// analyzed for a second with nothing else of the file left to do. Only
+/// PyInstaller's, which unpacks in memory: the other installers run a tool
+/// into a directory, some with a password the parse reads.
+pub(crate) fn analyze_sfx_ahead(
+    ctx: &crate::analysis_context::AnalysisContext<'_>,
+    sha256: &str,
+    engine: &crate::Engine,
+    archive_config: &ArchiveAnalyzerConfig,
+) {
+    // Bytes before `MZ` move the image, and the analyzer then reads another
+    // slice than this one.
+    if !ctx.content.starts_with(b"MZ") {
+        return;
+    }
+    let Some(("pyinstaller", marker_offset)) = ctx.parsed.installer_ahead() else {
+        return;
+    };
+    let kind = SfxKind::PyInstaller;
+    let result = analyze_sfx(
+        ctx.path,
+        kind,
+        marker_offset,
+        None,
+        ctx.content,
+        Some(sha256),
+        engine,
+        engine.yara().cloned(),
+        Some(archive_config),
+    );
+    ctx.hold_sfx(crate::analysis_context::SfxAhead {
+        path: ctx.path.to_path_buf(),
+        kind,
+        marker_offset,
+        result,
+    });
 }
 
 /// Unpack a cross-platform Python single-file bundle (PyInstaller or Nuitka)
@@ -205,6 +254,7 @@ pub(crate) fn analyze_python_bundle(
         marker_offset,
         None,
         data,
+        None,
         engine,
         yara,
         Some(config),
@@ -302,9 +352,11 @@ fn build_innoextract_finding(diagnostic: &InnoExtractDiagnostic) -> Finding {
 }
 
 /// Try to extract the SFX contents using system tools.
+#[allow(clippy::too_many_arguments)]
 fn try_extract(
     file_path: &Path,
     data: &[u8],
+    data_sha256: Option<&str>,
     kind: SfxKind,
     engine: &crate::Engine,
     yara_engine: Option<Arc<YaraEngine>>,
@@ -323,6 +375,7 @@ fn try_extract(
     if kind == SfxKind::PyInstaller {
         return match analyze_pyinstaller_in_memory(
             data,
+            data_sha256,
             file_path,
             engine,
             yara_engine,
@@ -453,6 +506,7 @@ fn materialize_extraction_input(data: &[u8]) -> std::io::Result<tempfile::NamedT
 
 fn analyze_pyinstaller_in_memory(
     data: &[u8],
+    data_sha256: Option<&str>,
     file_path: &Path,
     engine: &crate::Engine,
     yara_engine: Option<Arc<YaraEngine>>,
@@ -467,7 +521,7 @@ fn analyze_pyinstaller_in_memory(
     if let Some(engine) = yara_engine {
         analyzer = analyzer.with_yara_arc(engine);
     }
-    analyzer.analyze_pyinstaller_bytes(data, file_path)
+    analyzer.analyze_pyinstaller_bytes(data, data_sha256, file_path)
 }
 
 pub(crate) fn innoextract_cmd() -> Option<std::path::PathBuf> {

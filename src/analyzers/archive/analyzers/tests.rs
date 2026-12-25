@@ -77,6 +77,33 @@ fn priority_members_over_the_working_set_budget_take_turns() {
     assert_eq!(most_held.load(Ordering::SeqCst), 1);
 }
 
+/// Every light member is analysed once, off the calling thread, while the
+/// caller's own work runs on it.
+#[test]
+fn solo_members_are_each_analysed_once_beside_the_callers_work() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let light: Vec<usize> = (0..40).collect();
+    let visits: Vec<AtomicUsize> = light.iter().map(|_| AtomicUsize::new(0)).collect();
+    let caller = std::thread::current().id();
+    let beside = AtomicUsize::new(0);
+    super::dispatch::for_each_solo(
+        &light,
+        0,
+        4,
+        &|i| {
+            assert_ne!(std::thread::current().id(), caller);
+            assert_eq!(rayon::current_num_threads(), 1);
+            visits[i].fetch_add(1, Ordering::Relaxed);
+        },
+        || {
+            assert_eq!(std::thread::current().id(), caller);
+            beside.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+    assert!(visits.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+    assert_eq!(beside.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 #[allow(clippy::panic)] // An empty group must never invoke its callback.
 fn isolated_group_starts_while_the_only_scan_worker_is_busy() {
@@ -101,8 +128,9 @@ fn isolated_group_starts_while_the_only_scan_worker_is_busy() {
         .build()
         .unwrap();
     pool.install(|| {
-        super::for_each_group_with_isolated_members(
+        super::for_each_heavy_member(
             &[0, 1, 2, 3],
+            4,
             |i| match i {
                 0 => Some(super::MemberDispatch::WholeMember(2)),
                 1 => Some(super::MemberDispatch::SourceAnalysis),
@@ -161,8 +189,9 @@ fn isolated_group_starts_while_the_only_scan_worker_is_busy() {
             .all(|count| count.load(Ordering::Relaxed) == 1)
     );
     pool.install(|| {
-        super::for_each_group_with_isolated_members(
+        super::for_each_heavy_member(
             &[],
+            4,
             |_| Some(super::MemberDispatch::WholeMember(2)),
             &|_| 0,
             |_| panic!("empty group"),
@@ -197,6 +226,7 @@ fn owned_members_release_inputs_before_ordered_fold() {
         par_filter_fold_owned_members(
             inputs,
             parallel,
+            0,
             |input| {
                 (input.index % 3 == 0).then_some(super::MemberPriority {
                     native: false,
@@ -205,6 +235,7 @@ fn owned_members_release_inputs_before_ordered_fold() {
                     working_set: 0,
                 })
             },
+            |input| input.index,
             |input| {
                 assert_eq!(input.dropped[input.index].load(Ordering::SeqCst), 0);
                 // A skipped or failed member still releases its buffer.
@@ -722,7 +753,9 @@ fn members_fold_in_item_order_however_they_finish() {
         super::par_filter_fold_members(
             &items,
             true,
+            0,
             |_| None,
+            |&i| (i % 13) as usize,
             |&i| {
                 // Early items are slow, so later ones overtake them.
                 let spin = u64::from((3000 - i) % 97) * 200;
@@ -782,4 +815,47 @@ fn member_signal_rank_puts_own_code_before_vendored_and_media() {
     assert!(rank("pkg/node_modules/dep/README.md") < rank("pkg/assets/logo.png"));
     // A manifest's name is matched case-insensitively.
     assert_eq!(rank("META-INF/MANIFEST.MF"), rank("pkg/package.json"));
+}
+
+/// A record is a wrapper when another's path extends its own at a `!` or
+/// `##` boundary, which is what asking each record against every other
+/// found.
+#[test]
+fn wrappers_are_the_paths_another_extends_at_a_boundary() {
+    use crate::FileAnalysis;
+    let paths = [
+        "a.zip",
+        "a.zip!inner.tar",
+        "a.zip!inner.tar!x.js",
+        "a.zip!inner.tar.gz",
+        "b.js",
+        "b.js##base64@12",
+        "b.js##base64@12!c.py",
+        "b.jsx",
+        "c#d",
+        "c#d#e",
+        "d!",
+        "",
+        "!e",
+    ];
+    let files: Vec<FileAnalysis> = paths
+        .iter()
+        .map(|path| FileAnalysis {
+            path: (*path).to_string(),
+            ..FileAnalysis::default()
+        })
+        .collect();
+    let wrappers = super::wrapper_paths(&files);
+    for file in &files {
+        let path = &file.path;
+        let extended = files.iter().any(|f| {
+            f.path.len() > path.len()
+                && f.path.starts_with(path.as_str())
+                && (f.path.as_bytes().get(path.len()) == Some(&b'!')
+                    || f.path.as_bytes()[path.len()..].starts_with(b"##"))
+        });
+        assert_eq!(wrappers.contains(path.as_str()), extended, "{path:?}");
+    }
+    assert!(wrappers.contains("a.zip") && wrappers.contains("b.js##base64@12"));
+    assert!(!wrappers.contains("b.jsx") && !wrappers.contains("c#d"));
 }

@@ -1614,6 +1614,9 @@ pub(crate) fn report_cache_store(
     }
     let path = db_path();
     let json = if path.is_none() && report.files.len() >= PARALLEL_JSON_FILES {
+        if files_exceed(report, memo::max_entry()) {
+            return;
+        }
         let Some(bytes) = bounded_json(report, memo::max_entry()) else {
             return;
         };
@@ -1673,6 +1676,36 @@ fn bounded_json(report: &AnalysisReport, limit: usize) -> Option<Vec<u8>> {
     };
     serde_json::to_writer(&mut buffer, report).ok()?;
     Some(buffer.data)
+}
+
+/// Whether the files of `report` alone serialize to more than `limit` bytes,
+/// measured across the pool and kept nowhere. [`bounded_json`] learns the
+/// same one thread and `limit` bytes later: 16 MB of a 10,400-member APK's
+/// report, written for 40 ms and thrown away.
+fn files_exceed(report: &AnalysisReport, limit: usize) -> bool {
+    use rayon::prelude::*;
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    if !crate::rayon_nest::inner_work_parallel() {
+        return false;
+    }
+    let total = std::sync::atomic::AtomicUsize::new(0);
+    report.files.par_iter().any(|file| {
+        let mut count = Count(0);
+        serde_json::to_writer(&mut count, file).is_ok()
+            && total
+                .fetch_add(count.0, Ordering::Relaxed)
+                .saturating_add(count.0)
+                > limit
+    })
 }
 
 /// Reports with at least this many files serialize them across the pool.

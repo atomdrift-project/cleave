@@ -96,6 +96,26 @@ impl ArchiveAnalyzer {
                 let mut unidentified = Unidentified::default();
                 let mut rc4 = (report.target.file_type == FileType::ApkAndroid.report_file_type())
                     .then(rc4_members::Collector::default);
+                // A DEX's literals are read as a member is analysed: on a
+                // solo pool, from a thread that only waits for it. Without
+                // those pools they are read when the walk asks for them.
+                let keys_ahead = crate::rayon_nest::solo_crew(1) > 0;
+                let read_keys_ahead = |rc4: &mut rc4_members::Collector| {
+                    if !keys_ahead {
+                        return;
+                    }
+                    // Ahead of this archive's members, as a nested one's
+                    // are: its passes over them wait for these.
+                    let depth = self.current_depth + 1;
+                    rc4.read_ahead(self.cancelled.as_ref(), |read| {
+                        std::thread::Builder::new()
+                            .name("rc4-keys".into())
+                            .spawn_scoped(threads, move || {
+                                crate::rayon_nest::on_solo_pool(depth, read);
+                            })
+                            .is_ok()
+                    });
+                };
                 let mut ahead = super::super::read_ahead::MembersAhead::new(
                     threads,
                     data,
@@ -260,6 +280,9 @@ impl ArchiveAnalyzer {
                                 window.push(member);
                             }
                         }
+                        if let Some(rc4) = rc4.as_mut() {
+                            read_keys_ahead(rc4);
+                        }
                     }
                 }
                 for member in self.identify_members(&mut unidentified) {
@@ -274,7 +297,11 @@ impl ArchiveAnalyzer {
                     }
                 }
 
-                if let Some(rc4) = rc4 {
+                if let Some(mut rc4) = rc4 {
+                    // The recovery reads every DEX for candidate keys: 0.3 s
+                    // of a 62 MB APK, beside which its members are analyzed.
+                    window.release();
+                    read_keys_ahead(&mut rc4);
                     for recovered in rc4.recover(
                         |message| {
                             report.metadata.errors.push(message);
@@ -565,6 +592,8 @@ impl ArchiveAnalyzer {
             }
 
             if let Some(rc4) = rc4 {
+                // As in the indexed walk: the members are analyzed beside it.
+                window.release();
                 for recovered in rc4.recover(
                     |message| {
                         report.metadata.errors.push(message);
@@ -629,6 +658,42 @@ impl ArchiveAnalyzer {
                 .context("Failed to start the tar decode thread")?;
             self.analyze_tar_archive_in_memory(reader, report, start, guard, label)
         })
+    }
+
+    /// The decode [`Self::analyze_slow_tar_archive`] would start, started
+    /// before the walk that reads it: on a thread of `scope`, up to one
+    /// member window ahead. `None` for any other type, and when the thread
+    /// cannot be started (the walk then starts the decode itself, and
+    /// reports why it cannot).
+    ///
+    /// The walk begins only once the container is parsed, and the parse of a
+    /// compressed tar decodes all of it to list its members. A 34 MB tar.xz
+    /// inside an APK was decoded for 1.2 s by its parse and then for 1.4 s
+    /// more by its walk, on one thread each; the APK's other 10,400 members
+    /// were done a second before that one was. Decoded beside the parse, the
+    /// first window is in memory when the walk asks for it.
+    ///
+    /// `sharing` takes an xz stream's bytes for the parse of the same file,
+    /// which then inflates none of it (see
+    /// [`super::super::read_ahead::SharedXz`]).
+    pub(in super::super) fn decode_slow_tar_ahead<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        data: &'scope [u8],
+        file_type: FileType,
+        sharing: Option<filefacts::Inflating>,
+    ) -> Option<super::super::read_ahead::ReadAhead> {
+        use super::super::read_ahead::{ReadAhead, SharedXz};
+        use std::io::Cursor;
+
+        let ahead = super::member_window_bytes();
+        match file_type {
+            FileType::TarXz => ReadAhead::spawn(scope, SharedXz::new(data, sharing), ahead),
+            FileType::TarBz2 => {
+                ReadAhead::spawn(scope, bzip2::read::BzDecoder::new(Cursor::new(data)), ahead)
+            }
+            _ => return None,
+        }
+        .ok()
     }
 
     /// Type and hash the members held back, together, and hand them over.
@@ -1474,7 +1539,9 @@ impl ArchiveAnalyzer {
         par_filter_fold_owned_members(
             members,
             self.members_run_parallel(total_files),
+            self.current_depth,
             member_priority,
+            |member| member.data.len(),
             |member| self.analyze_one_member(member, slow_log_label),
             |result| acc.fold(result),
         );
@@ -1503,17 +1570,32 @@ impl ArchiveAnalyzer {
         par_filter_fold_members(
             members,
             self.members_run_parallel(members.len()),
+            self.current_depth,
             |member| member_priority(member),
+            |member| member.data.len(),
             |member| self.analyze_one_member(member, slow_log_label),
             |result| acc.fold(result),
         );
         acc.finalize(report, start, archive_label, tools_used, total_files);
     }
 
+    /// [`Self::analyze_member`], with a Go member's source for the archive's
+    /// package context: for a caller that folds members and keeps no list of
+    /// the Go ones it read.
+    pub(super) fn analyze_one_member(
+        &self,
+        member: &MemoryArchiveMember,
+        slow_log_label: &'static str,
+    ) -> Option<MemberAnalysisResult> {
+        let mut result = self.analyze_member(member, slow_log_label)?;
+        result.go_source = GoSources::source_of(member);
+        Some(result)
+    }
+
     /// Analyze a single decompressed archive member. Pure per-member work —
     /// no aggregation. Safe to call from `par_iter` or sequentially as
     /// members stream in.
-    pub(super) fn analyze_one_member(
+    pub(super) fn analyze_member(
         &self,
         member: &MemoryArchiveMember,
         slow_log_label: &'static str,
@@ -1592,13 +1674,7 @@ impl ArchiveAnalyzer {
         }
 
         Some(MemberAnalysisResult::new(
-            (member.file_type == FileType::Go).then(|| {
-                if member.data.len() <= 2 * 1024 * 1024 {
-                    String::from_utf8_lossy(&member.data).into_owned()
-                } else {
-                    String::new()
-                }
-            }),
+            None,
             entry_path,
             &archive_location,
             entry_metadata,

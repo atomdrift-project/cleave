@@ -9,6 +9,55 @@ impl Engine {
         Engine {
             re,
             id: super::super::regex_scratch::next_regex_id(),
+            run: None,
+        }
+    }
+
+    /// An engine for the pattern `hir` was parsed to, which `re` compiles.
+    fn of_hir(re: regex_automata::meta::Regex, hir: &regex_syntax::hir::Hir) -> Engine {
+        let mut engine = Engine::new(re);
+        engine.run = class_run::ClassRun::of(hir);
+        engine
+    }
+
+    /// The run to search `input` by in place of the automaton: none for a
+    /// search that is anchored or wants its earliest end, which a run does
+    /// not answer.
+    fn run_for(&self, input: &regex_automata::Input<'_>) -> Option<&class_run::ClassRun> {
+        self.run.as_ref().filter(|_| {
+            !input.get_earliest() && matches!(input.get_anchored(), regex_automata::Anchored::No)
+        })
+    }
+
+    /// The leftmost-first match in `input`.
+    pub(crate) fn search(
+        &self,
+        cache: &mut regex_automata::meta::Cache,
+        input: &regex_automata::Input<'_>,
+    ) -> Option<regex_automata::Match> {
+        let Some(run) = self.run_for(input) else {
+            return self.re.search_with(cache, input);
+        };
+        let (start, end) = run.find(input.haystack(), input.get_range())?;
+        Some(regex_automata::Match::new(
+            regex_automata::PatternID::ZERO,
+            regex_automata::Span { start, end },
+        ))
+    }
+
+    /// Whether the pattern matches anywhere in the span of `haystack`: the
+    /// first proof of a match ends the search.
+    pub(crate) fn has_match(
+        &self,
+        cache: &mut regex_automata::meta::Cache,
+        haystack: &[u8],
+    ) -> bool {
+        match &self.run {
+            Some(run) => run.find(haystack, 0..haystack.len()).is_some(),
+            None => self
+                .re
+                .search_half_with(cache, &regex_automata::Input::new(haystack).earliest(true))
+                .is_some(),
         }
     }
 }
@@ -120,10 +169,7 @@ impl TraitRegex {
         }
         let engine = &self.engine;
         super::super::regex_scratch::with_cache(engine.id, &engine.re, |cache| {
-            engine
-                .re
-                .search_half_with(cache, &regex_automata::Input::new(haystack).earliest(true))
-                .is_some()
+            engine.has_match(cache, haystack.as_bytes())
         })
     }
 
@@ -138,10 +184,7 @@ impl TraitRegex {
         if haystack.len() < self.min_len {
             return false;
         }
-        self.engine
-            .re
-            .search_half_with(cache, &regex_automata::Input::new(haystack).earliest(true))
-            .is_some()
+        self.engine.has_match(cache, haystack.as_bytes())
     }
 
     /// Leftmost-first match, returned as a borrow of `haystack`.
@@ -185,8 +228,7 @@ impl TraitRegex {
             return None;
         }
         self.engine
-            .re
-            .search_with(cache, &regex_automata::Input::new(haystack))
+            .search(cache, &regex_automata::Input::new(haystack))
             .and_then(|m| haystack.get(m.start()..m.end()))
     }
 
@@ -222,7 +264,7 @@ impl TraitRegex {
         let mut it =
             regex_automata::util::iter::Searcher::new(regex_automata::Input::new(haystack));
         loop {
-            let m = it.advance(|input| Ok(self.engine.re.search_with(cache, input)));
+            let m = it.advance(|input| Ok(self.engine.search(cache, input)));
             let Some(m) = m else { return };
             let Some(span) = haystack.get(m.start()..m.end()) else {
                 continue;
@@ -311,7 +353,7 @@ fn shared_byte_engine_with_min_len(
         .configure(engine_config().utf8_empty(false))
         .build_from_hir(&hir)
         .ok()?;
-    let engine = Arc::new(Engine::new(re));
+    let engine = Arc::new(Engine::of_hir(re, &hir));
     let mut engines = ENGINES.lock();
     if let Some(existing) = engines
         .peek(&key)

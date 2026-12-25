@@ -229,6 +229,11 @@ pub const VARIABLES: &[Variable] = &[
         "How many large archive members run at once.",
     ),
     var(
+        "CLEAVE_HEAVY_MEMBER_THREADS",
+        Tuning,
+        "Threads of the pool each large archive member runs on; 0 keeps them on the scan pool.",
+    ),
+    var(
         "CLEAVE_INNER_PARALLEL_OWNERS",
         Tuning,
         "How many files may fan their own work across the pool.",
@@ -247,6 +252,11 @@ pub const VARIABLES: &[Variable] = &[
         "CLEAVE_LARGE_SCAN_LANES",
         Tuning,
         "Maximum archive lanes processing files of 64 MiB or larger.",
+    ),
+    var(
+        "CLEAVE_MEMBER_SOLO_POOLS",
+        Tuning,
+        "Single-thread pools small archive members are analysed on; 0 keeps them on the scan pool.",
     ),
     var(
         "CLEAVE_MEMBER_WINDOW_COUNT",

@@ -340,8 +340,12 @@ pub(crate) struct PathTraitIndex {
 impl PathTraitIndex {
     fn build(rules: &super::store::RuleStore) -> Self {
         use crate::composite_rules::Condition;
+        use rayon::prelude::*;
+        // Across the build pool ([`crate::build_once`]), in rule order: each
+        // path regex is compiled here, and one after another they were
+        // 0.2 s during which every member of an archive waited for the index.
         let traits: Vec<PathTrait> = rules
-            .loaded_traits()
+            .par_loaded_traits()
             .filter_map(|(trait_idx, trait_def)| {
                 // `basename` matches the final path component; `path` matches the
                 // full entry path (or its dir/base when scoped). Archive members
@@ -1274,9 +1278,9 @@ impl super::CapabilityMapper {
     ) -> Vec<Finding> {
         use rayon::prelude::*;
 
-        let index = self
-            .path_trait_index
-            .get_or_init(|| PathTraitIndex::build(&self.rules));
+        let index = crate::build_once::get_or_build(&self.path_trait_index, || {
+            PathTraitIndex::build(&self.rules)
+        });
 
         // One atom sweep over the entry names nominates (trait, entry) pairs
         // for the gated regex traits. Scoped targets (basename / dirname) are

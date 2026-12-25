@@ -291,6 +291,101 @@ where
     });
 }
 
+/// On-disk size from which a scan's file is a whale, analyzed on a rayon
+/// pool of its own.
+///
+/// A rayon worker waiting in a join runs whatever job it can steal, and
+/// cannot return to its own work until that job returns. On one pool, the
+/// members of a large archive are what every other file's worker steals
+/// while it waits for its own strings or traits, and each stolen run of
+/// members waits and steals in turn. Scanning 327 files (229 MB) with a
+/// 10,400-member APK among them, twenty files under 1 MB each (one of 761
+/// bytes) took 10 s apiece, until the APK's members ran out, and a 60 MB PE
+/// took 15 s where it takes 5 s alone: its thread came back from the APK's
+/// members to find its own work still ahead of it. A whale's work on a pool
+/// of its own is nobody else's to steal, and its threads steal nobody
+/// else's.
+const WHALE_BYTES: u64 = 16 << 20;
+
+/// Whale pools in use, across every scan in the process.
+static WHALE_POOLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A rayon pool for one whale ([`WHALE_BYTES`]), counted while held.
+struct WhalePool(rayon::ThreadPool);
+
+impl WhalePool {
+    /// A pool for a file of `file_len` bytes, when it is a whale on a shared
+    /// pool and a pool is to be had. `None` leaves the file on the pool it
+    /// is on, as every file was before.
+    fn claim(file_len: u64) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        // A file analyzed off the pool (the only path of its scan) or on a
+        // pool already its own has nobody to be kept apart from.
+        if file_len < WHALE_BYTES
+            || rayon::current_thread_index().is_none()
+            || crate::rayon_nest::on_dedicated_pool()
+        {
+            return None;
+        }
+        let threads = rayon::current_num_threads();
+        // Each pool is as wide as the shared one, since a whale alone uses
+        // all of it; so few of them, or the threads outnumber the cores many
+        // times over while several whales and the small files overlap.
+        // Whales past the cap share the pool as before.
+        let most = (threads / 16).clamp(1, 4);
+        let mut held = WHALE_POOLS.load(Ordering::Acquire);
+        loop {
+            if held >= most {
+                return None;
+            }
+            match WHALE_POOLS.compare_exchange_weak(
+                held,
+                held + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(now) => held = now,
+            }
+        }
+        let built = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            // As deep as the shared pool's: nested member analyses stack up
+            // on a waiting worker here too.
+            .stack_size(256 * 1024 * 1024)
+            .thread_name(|i| format!("whale-{i}"))
+            .start_handler(|_| crate::rayon_nest::mark_dedicated_pool_thread())
+            .build();
+        match built {
+            Ok(pool) => Some(Self(pool)),
+            Err(error) => {
+                WHALE_POOLS.fetch_sub(1, Ordering::AcqRel);
+                tracing::warn!(%error, "no pool for a large file; it shares the scan's");
+                None
+            }
+        }
+    }
+
+    /// Run `work` on the pool and wait for it without stealing: the calling
+    /// lane must not start another file's work on top of this one's, nor
+    /// hold up this file's result for it. A blocking handoff, as
+    /// `rayon_nest::with_isolated_leaf_pool` makes for a leaf.
+    fn run<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| self.0.install(work))
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+}
+
+impl Drop for WhalePool {
+    fn drop(&mut self) {
+        WHALE_POOLS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Analyze a single already-discovered file under the shared scan pipeline:
 /// honor cancellation, gate concurrent memory, apply the size and program-type
 /// filters (unless `all_files`), then analyze and deliver the result through
@@ -352,34 +447,82 @@ pub(super) fn analyze_one_path<F>(
     if oversized(file_len) {
         return;
     }
+    // Name this file among the analyses in flight (`crate::in_flight`), stage
+    // by stage, unless the caller tracks the scan as one request: of a
+    // directory scan that seems stuck, the first question is on which file.
+    let mut options = options.clone();
+    if options.phase.is_none() {
+        options.phase = Some(crate::PhaseTracker::with_label(
+            file_path.display().to_string(),
+        ));
+    }
+    let set_phase = |tracker: &Option<crate::PhaseTracker>, phase: &str| {
+        if let Some(tracker) = tracker {
+            tracker.set(phase);
+        }
+    };
+    set_phase(&options.phase, "cleave:memory_gate");
     let gate_wait = std::time::Instant::now();
     let _mem_permit = mem_gate.acquire_hinted(file_len, footprint_hint(file_path));
+    set_phase(&options.phase, "cleave:read");
+    // Once admitted: a whale waiting for memory holds no pool.
+    let whale = WhalePool::claim(file_len);
+    // On a pool of its own the analysis always fans out, and the shared
+    // pool's files are not throttled for it.
+    options.dedicated_pool |= whale.is_some();
+    let options = &options;
+    let set_phase = |phase: &str| set_phase(&options.phase, phase);
     let gate_wait_ms = gate_wait.elapsed().as_millis() as u64;
     let started = std::time::Instant::now();
 
     // Catch panics from any analyzer so one malformed file doesn't poison the
     // rayon thread pool and kill the entire scan.
-    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // Recheck in case the file grew while waiting for admission.
-        if max_scan_size > 0 && std::fs::metadata(file_path).is_ok_and(|m| oversized(m.len())) {
-            return;
-        }
-
-        // File-type filtering: read the file once and check type from loaded
-        // data, then hand the same bytes to the analyzer to avoid a second read.
-        if !all_files {
-            let Ok(file_data) = file_io::read_file_smart(file_path) else {
-                tracing::debug!(path = %file_path.display(), "Skipping unreadable file");
-                skipped.fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            let ft = analyzers::detect_file_type_from_data(file_path, file_data.as_slice());
-            if !analyzers::is_analyzable(file_path, &ft) {
-                tracing::debug!(path = %file_path.display(), file_type = ?ft, "Skipping non-analyzable file");
-                skipped.fetch_add(1, Ordering::Relaxed);
+    let analyze = || {
+        // On the thread the analysis and its callback run on, which for a
+        // whale is not this one.
+        let _current = options.phase.clone().map(crate::CurrentPhase::enter);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Recheck in case the file grew while waiting for admission.
+            if max_scan_size > 0 && std::fs::metadata(file_path).is_ok_and(|m| oversized(m.len())) {
                 return;
             }
-            let result = analyze_with_rules(file_path, options, engine, Some(file_data));
+
+            // File-type filtering: read the file once and check type from loaded
+            // data, then hand the same bytes to the analyzer to avoid a second read.
+            if !all_files {
+                let Ok(file_data) = file_io::read_file_smart(file_path) else {
+                    tracing::debug!(path = %file_path.display(), "Skipping unreadable file");
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let ft = analyzers::detect_file_type_from_data(file_path, file_data.as_slice());
+                if !analyzers::is_analyzable(file_path, &ft) {
+                    tracing::debug!(path = %file_path.display(), file_type = ?ft, "Skipping non-analyzable file");
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let result = analyze_with_rules(file_path, options, engine, Some(file_data));
+                match &result {
+                    Ok(_) => {
+                        analyzed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                set_phase("report");
+                callback(ScanEvent::File {
+                    path: file_path.to_path_buf(),
+                    result: Box::new(result),
+                });
+                // Release wasmtime Scanner VMs on this thread to prevent non-jemalloc
+                // memory accumulation. Each Scanner holds mmap'd VM regions
+                // (~50-100MB) that macOS keeps resident even after munmap (MADV_FREE).
+                composite_rules::evaluators::clear_thread_local_caches();
+                return;
+            }
+
+            let result = analyze_with_rules(file_path, options, engine, None);
             match &result {
                 Ok(_) => {
                     analyzed.fetch_add(1, Ordering::Relaxed);
@@ -388,32 +531,19 @@ pub(super) fn analyze_one_path<F>(
                     errors.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            set_phase("report");
             callback(ScanEvent::File {
                 path: file_path.to_path_buf(),
                 result: Box::new(result),
             });
-            // Release wasmtime Scanner VMs on this thread to prevent non-jemalloc
-            // memory accumulation. Each Scanner holds mmap'd VM regions
-            // (~50-100MB) that macOS keeps resident even after munmap (MADV_FREE).
             composite_rules::evaluators::clear_thread_local_caches();
-            return;
-        }
-
-        let result = analyze_with_rules(file_path, options, engine, None);
-        match &result {
-            Ok(_) => {
-                analyzed.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(_) => {
-                errors.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        callback(ScanEvent::File {
-            path: file_path.to_path_buf(),
-            result: Box::new(result),
-        });
-        composite_rules::evaluators::clear_thread_local_caches();
-    }));
+        }))
+    };
+    let panic_result = match &whale {
+        Some(whale) => whale.run(analyze),
+        None => analyze(),
+    };
+    drop(whale);
     // One line per top-level path: where a directory scan's wall clock went
     // (`RUST_LOG=cleave=info`). `gate_wait_ms` is time spent queued on the
     // memory gate before analysis began.
@@ -744,6 +874,56 @@ where
         analyzed: final_analyzed,
         errors: final_errors,
     })
+}
+
+#[cfg(test)]
+mod whale_tests {
+    use super::{WHALE_BYTES, WhalePool};
+
+    /// One test, since the count of pools in use is the process's.
+    #[test]
+    fn a_whale_on_a_shared_pool_gets_one_of_its_own() {
+        assert!(
+            WhalePool::claim(WHALE_BYTES).is_none(),
+            "off the pool there is nobody to keep apart from"
+        );
+        let shared = rayon::ThreadPoolBuilder::new().num_threads(2).build();
+        let Ok(shared) = shared else {
+            return;
+        };
+        shared.install(|| {
+            assert!(WhalePool::claim(WHALE_BYTES - 1).is_none(), "a small file");
+            let Some(whale) = WhalePool::claim(WHALE_BYTES) else {
+                // Another test holds the one pool a two-thread scan may have.
+                return;
+            };
+            assert!(
+                WhalePool::claim(WHALE_BYTES).is_none(),
+                "two threads leave room for one whale pool"
+            );
+            let lane = std::thread::current().id();
+            let (width, apart, fans_out, nested) = whale.run(|| {
+                (
+                    rayon::current_num_threads(),
+                    std::thread::current().id() != lane,
+                    rayon::join(
+                        crate::rayon_nest::inner_work_parallel,
+                        crate::rayon_nest::inner_work_parallel,
+                    ),
+                    WhalePool::claim(WHALE_BYTES).is_none(),
+                )
+            });
+            assert_eq!(width, 2, "as wide as the shared pool");
+            assert!(apart, "not on the lane's thread");
+            assert_eq!(fans_out, (true, true), "every worker may fan out");
+            assert!(nested, "a whale's own work claims no second pool");
+            drop(whale);
+            assert!(
+                WhalePool::claim(WHALE_BYTES).is_some(),
+                "a finished whale frees its place"
+            );
+        });
+    }
 }
 
 #[cfg(test)]

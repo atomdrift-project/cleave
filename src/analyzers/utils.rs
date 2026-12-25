@@ -133,6 +133,116 @@ pub(crate) fn analyze_embedded_as_child(
     Some(files)
 }
 
+/// Analyze every embedded image of a host as a child, in the order filefacts
+/// reported them. Images whose bytes cannot be read are skipped; `cancelled`
+/// is asked before each one starts.
+///
+/// The children are independent files, so they are analyzed side by side when
+/// this analysis may fan out. One after another on the host's thread they
+/// were most of a large binary's wall: a 148 MB Node addon carrying nine ELF
+/// images spent 6.3 s of 13 s there, 2.7 s of it on the largest.
+pub(crate) fn analyze_embedded_children(
+    host: &[u8],
+    host_path: &str,
+    host_type: crate::analyzers::FileType,
+    images: &[crate::analyzers::embedded_images::EmbeddedImage],
+    engine: &crate::Engine,
+    yara_engine: Option<&Arc<YaraEngine>>,
+    gaps: &crate::types::AnalysisGaps,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Vec<crate::types::FileAnalysis> {
+    let parallel = images.len() > 1 && crate::rayon_nest::inner_work_parallel();
+    analyze_embedded_images(
+        host,
+        host_path,
+        host_type,
+        images,
+        engine,
+        yara_engine,
+        gaps,
+        cancelled,
+        parallel,
+    )
+}
+
+/// Analyze, beside the extraction of the ELF `ctx` holds, the images it
+/// carries, and hold the result for its analyzer
+/// ([`crate::analysis_context::AnalysisContext::take_children`]).
+///
+/// The images are known from the bytes alone, yet the parse lists them only
+/// with everything else it extracts: on a 148 MB Node addon the nine children
+/// (1.5 s side by side) waited for 3 s of function recovery they never read.
+/// `parallel` is the caller's leave to fan out, asked on the thread that owns
+/// the analysis: this may run on another.
+pub(crate) fn analyze_embedded_children_ahead(
+    ctx: &crate::analysis_context::AnalysisContext<'_>,
+    engine: &crate::Engine,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    parallel: bool,
+) {
+    let Some(images) = crate::analyzers::embedded_images::EmbeddedImage::ahead(&ctx.parsed) else {
+        return;
+    };
+    if images.is_empty() {
+        return;
+    }
+    let host_path = ctx.path.display().to_string();
+    let gaps = crate::types::AnalysisGaps::default();
+    let files = analyze_embedded_images(
+        ctx.content,
+        &host_path,
+        crate::analyzers::FileType::Elf,
+        &images,
+        engine,
+        None, // YARA handled by child
+        &gaps,
+        cancelled,
+        parallel && images.len() > 1,
+    );
+    ctx.hold_children(crate::analysis_context::ChildrenAhead {
+        host_path,
+        images,
+        files,
+        gaps,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_embedded_images(
+    host: &[u8],
+    host_path: &str,
+    host_type: crate::analyzers::FileType,
+    images: &[crate::analyzers::embedded_images::EmbeddedImage],
+    engine: &crate::Engine,
+    yara_engine: Option<&Arc<YaraEngine>>,
+    gaps: &crate::types::AnalysisGaps,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    parallel: bool,
+) -> Vec<crate::types::FileAnalysis> {
+    let analyze = |image: &crate::analyzers::embedded_images::EmbeddedImage| {
+        if cancelled() {
+            return None;
+        }
+        let bytes = image.bytes(host)?;
+        analyze_embedded_as_child(
+            &bytes,
+            host_path,
+            host_type,
+            image,
+            engine.clone(),
+            yara_engine.cloned(),
+            gaps,
+        )
+    };
+    let children: Vec<Option<Vec<crate::types::FileAnalysis>>> = if parallel {
+        use rayon::prelude::*;
+        images.par_iter().map(analyze).collect()
+    } else {
+        images.iter().map(analyze).collect()
+    };
+    children.into_iter().flatten().flatten().collect()
+}
+
 fn normalize_embedded_nested_path(path: &str, temp_path: &str, child_prefix: &str) -> String {
     if path.starts_with(child_prefix) {
         return path.to_string();

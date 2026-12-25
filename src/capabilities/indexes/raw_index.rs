@@ -32,6 +32,22 @@ pub(super) struct LazyRegexSet {
     pub(super) set: OnceLock<Option<FileTypeRegexSet>>,
 }
 
+impl LazyRegexSet {
+    fn build(&self, file_type: &RuleFileType) -> Option<FileTypeRegexSet> {
+        let t = std::time::Instant::now();
+        let set = RawContentRegexIndex::build_regex_set(&self.patterns, &self.words, &self.substr);
+        tracing::debug!(
+            ?file_type,
+            patterns = self.patterns.len(),
+            words = self.words.len(),
+            atoms = self.substr.len(),
+            elapsed_ms = t.elapsed().as_millis() as u64,
+            "raw-content regex set built"
+        );
+        set
+    }
+}
+
 /// Presence set plus reusable atom-hit offsets from one raw-content gate pass.
 ///
 /// Offsets are complete for a trait only when that trait is in `atom_offsets`.
@@ -818,33 +834,25 @@ impl RawContentRegexIndex {
         }
     }
 
-    /// `file_type`'s set, built by its first caller. Race-don't-block, as in
-    /// [`compile_once`]: concurrent first callers each build one and the first
-    /// kept wins, so no thread waits on another's build.
+    /// `file_type`'s set, built by its first caller; callers that arrive while
+    /// it builds wait for it (see [`crate::build_once`]). They used to build a
+    /// copy each: a folder scan's workers met their first Java member together
+    /// and built its set 60 times.
     pub(super) fn set(&self, file_type: &RuleFileType) -> Option<&FileTypeRegexSet> {
         let lazy = self.by_file_type.get(file_type)?;
-        compile_once(&lazy.set, || {
-            let t = std::time::Instant::now();
-            let set = Self::build_regex_set(&lazy.patterns, &lazy.words, &lazy.substr);
-            tracing::debug!(
-                ?file_type,
-                patterns = lazy.patterns.len(),
-                words = lazy.words.len(),
-                atoms = lazy.substr.len(),
-                elapsed_ms = t.elapsed().as_millis() as u64,
-                "raw-content regex set built"
-            );
-            set
-        })
+        crate::build_once::get_or_build(&lazy.set, || lazy.build(file_type)).as_ref()
     }
 
-    /// Build every file type's set now, in parallel. For callers that will
-    /// meet every type (see `CapabilityMapper::warm_every_file_type`): left
-    /// lazy, every worker that meets a type before its set is kept builds its
-    /// own copy, and after a trait edit `validate`'s fixtures did exactly that.
+    /// Build every file type's set now, across the shared pool. For callers
+    /// that will meet every type (see `CapabilityMapper::warm_every_file_type`),
+    /// before they fan out: `validate`'s fixtures otherwise queue behind one
+    /// lazy build after another. Each type is built here by one worker, so
+    /// nothing waits and the builds need no pool of their own.
     pub(crate) fn warm(&self) {
-        self.by_file_type.par_iter().for_each(|(file_type, _)| {
-            let _ = self.set(file_type);
+        self.by_file_type.par_iter().for_each(|(file_type, lazy)| {
+            if lazy.set.get().is_none() {
+                let _ = lazy.set.set(lazy.build(file_type));
+            }
         });
     }
 

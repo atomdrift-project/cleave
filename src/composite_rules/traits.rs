@@ -1227,12 +1227,10 @@ pub(super) fn build_line_index(data: &[u8]) -> Vec<usize> {
     if data.is_empty() {
         return Vec::new();
     }
+    // One vectorized pass: the byte-at-a-time walk this replaces was 75 ms
+    // of a 148 MB binary's evaluation each time it ran.
     let mut starts = vec![0];
-    for (i, &b) in data.iter().enumerate() {
-        if b == b'\n' {
-            starts.push(i + 1);
-        }
-    }
+    starts.extend(memchr::memchr_iter(b'\n', data).map(|newline| newline + 1));
     starts
 }
 

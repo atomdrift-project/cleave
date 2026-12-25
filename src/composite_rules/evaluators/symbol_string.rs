@@ -468,7 +468,17 @@ pub(crate) fn eval_symbol<'a>(
 
     // Search in internal functions (important for statically linked Go binaries)
     if want_functions {
-        for func in &ctx.report.functions {
+        // A binary's functions outnumber its imports a thousand to one, and
+        // a rule that got here names a literal one of them must hold: ask
+        // only the functions that hold it (see `JoinedTexts`).
+        let functions = &ctx.report.functions;
+        let holding = symbol_literal(norm_exact_ref, norm_substr_ref, pattern, effective_regex)
+            .and_then(|literal| ctx.joined_function_names()?.holding(literal.as_bytes()));
+        let candidates: Box<dyn Iterator<Item = &crate::types::Function>> = match &holding {
+            Some(holding) => Box::new(holding.iter().filter_map(|&i| functions.get(i as usize))),
+            None => Box::new(functions.iter()),
+        };
+        for func in candidates {
             if let Some(span) = symbol_match_span(
                 &func.name,
                 norm_exact_ref,
@@ -552,6 +562,29 @@ pub(super) fn elf_export_name_offset(ctx: &EvaluationContext<'_>, name: &str) ->
         at = at.checked_add(part.len() + 1)?;
     }
     found
+}
+
+/// A literal every symbol that [`symbol_match_span`] accepts must hold, in
+/// that function's own order of precedence: the `exact:` name, the `substr:`
+/// needle, or a mandatory atom of the compiled `regex:`. `None` when there is
+/// none to name, and every symbol has to be asked: a pattern that did not
+/// compile is matched another way there, and so is not read for atoms here.
+/// Nor is an atom outside ASCII taken: the atom is read from the pattern as
+/// codepoints, the engine may read `\xNN` as a byte, and only in ASCII are
+/// the two the same bytes.
+fn symbol_literal<'p>(
+    exact: Option<&'p String>,
+    substr: Option<&'p String>,
+    pattern: Option<&String>,
+    compiled_regex: Option<&crate::composite_rules::condition::TraitRegex>,
+) -> Option<std::borrow::Cow<'p, str>> {
+    if let Some(literal) = exact.or(substr) {
+        return Some(std::borrow::Cow::Borrowed(literal.as_str()));
+    }
+    compiled_regex?;
+    crate::capabilities::derivation_memo::mandatory_atom_utf8(pattern?)
+        .filter(|atom| atom.is_ascii())
+        .map(std::borrow::Cow::Owned)
 }
 
 /// What a symbol condition matched in `symbol`, as a borrow of it: the whole
@@ -1249,6 +1282,18 @@ pub(crate) fn eval_text<'a, 'b>(
             }),
         _ => None,
     };
+
+    // A case-sensitive `substr:` has no such list, and matches only inside a
+    // string that holds its needle: one search of the joined values finds
+    // those (see `JoinedTexts`) where the loop asked each string in turn.
+    // The arm is the one `StringMatcher::resolve` gives `SubstrCs`.
+    let holding_strings: Option<Vec<u32>> = match (params.exact, params.substr) {
+        (None, Some(needle)) if !params.case_insensitive && candidate_strings.is_none() => ctx
+            .joined_string_values()
+            .and_then(|joined| joined.holding(needle.as_bytes())),
+        _ => None,
+    };
+    let candidate_strings = candidate_strings.or(holding_strings.as_deref());
 
     let batch_len = candidate_strings.map_or(ctx.report.strings.len(), <[u32]>::len);
     if batch_len == 0 {

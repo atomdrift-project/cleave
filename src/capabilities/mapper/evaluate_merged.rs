@@ -1145,9 +1145,15 @@ impl super::CapabilityMapper {
         while !removed.is_empty() {
             findings.retain(|f| !removed.contains(f.id.as_str()));
 
-            let owned_ids: Vec<String> = findings.iter().map(|f| f.id.to_string()).collect();
-            let mut current_ids: FxHashSet<&str> = owned_ids.iter().map(String::as_str).collect();
+            // Shared handles, not copies: the ids outlive the `iter_mut` below
+            // either way, and a copy of every id per round was an allocation
+            // per finding.
+            let owned_ids: Vec<crate::types::Istr> =
+                findings.iter().map(|f| f.id.clone()).collect();
+            let mut current_ids: FxHashSet<&str> =
+                owned_ids.iter().map(crate::types::Istr::as_str).collect();
             current_ids.extend(context.iter().copied());
+            let current_ids = ReferencedIds::new(current_ids);
             let mut orphaned: FxHashSet<crate::types::Istr> = FxHashSet::default();
             for finding in findings.iter_mut() {
                 if finding.trait_refs.is_empty() {
@@ -1195,8 +1201,10 @@ impl super::CapabilityMapper {
     fn trait_legs_resatisfying(
         &self,
         rule: &crate::composite_rules::CompositeTrait,
-        current_ids: &FxHashSet<&str>,
+        current_ids: &ReferencedIds<'_>,
     ) -> Option<Vec<crate::types::Istr>> {
+        // Scanned, not looked up: the legs are cited in the set's order.
+        let current_ids = &current_ids.ids;
         let backing = |condition: &Condition| -> Vec<&str> {
             let refs = condition.trait_references();
             if refs
@@ -1263,19 +1271,11 @@ impl super::CapabilityMapper {
     fn composite_trait_legs_still_match(
         &self,
         rule: &crate::composite_rules::CompositeTrait,
-        current_ids: &FxHashSet<&str>,
+        current_ids: &ReferencedIds<'_>,
     ) -> bool {
-        let matches = |id: &str| {
-            let trimmed = id.trim_end_matches('/');
-            if trimmed.contains("::") {
-                return current_ids.contains(trimmed);
-            }
-            // Reuse the same suffix and directory-prefix rules as an
-            // ordinary trait reference.
-            current_ids
-                .iter()
-                .any(|candidate| self.trait_reference_matches(trimmed, candidate))
-        };
+        // The same suffix and directory-prefix rules as an ordinary trait
+        // reference, answered from the index.
+        let matches = |id: &str| current_ids.count(id) > 0;
 
         if let Some(all) = &rule.all {
             for condition in all {
@@ -1298,10 +1298,14 @@ impl super::CapabilityMapper {
                     .all(|id| id.trim_end_matches('/').contains("::"))
                 {
                     refs.iter()
-                        .filter(|id| current_ids.contains(id.trim_end_matches('/')))
+                        .filter(|id| current_ids.ids.contains(id.trim_end_matches('/')))
                         .count()
+                } else if let [id] = refs {
+                    current_ids.count(id)
                 } else {
+                    // Several references may name one id; count each id once.
                     current_ids
+                        .ids
                         .iter()
                         .filter(|candidate| {
                             refs.iter()
@@ -1385,26 +1389,162 @@ impl super::CapabilityMapper {
     /// Check whether one finding id satisfies a trait reference, including
     /// exact, same-directory suffix, and directory-prefix references.
     fn trait_reference_matches(&self, id: &str, finding_id: &str) -> bool {
-        let id = id.trim_end_matches('/');
+        reference_matches(id, finding_id)
+    }
+}
 
-        // Specific reference (contains `::`): exact match only.
-        if id.contains("::") {
-            return finding_id == id;
+/// Whether the trait reference `id` names the finding `finding_id`.
+fn reference_matches(id: &str, finding_id: &str) -> bool {
+    let id = id.trim_end_matches('/');
+
+    // Specific reference (contains `::`): exact match only.
+    if id.contains("::") {
+        return finding_id == id;
+    }
+
+    // No slashes: suffix match (short name, same-directory style).
+    // e.g. "terminate" matches "execution/process::terminate"
+    if !id.contains('/') {
+        return finding_id
+            .strip_suffix(id)
+            .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('/'));
+    }
+
+    // Has slashes but no `::`: directory-prefix match.
+    // e.g. "micro-behaviors/fs" matches any finding under that path.
+    finding_id
+        .strip_prefix(id)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('/'))
+}
+
+/// The finding ids of one suppression round, arranged for the three ways a
+/// trait reference names a finding ([`reference_matches`]):
+/// exactly, as a directory it sits under, or by its short name.
+///
+/// Each composite finding re-checks its legs against every id every round.
+/// Scanning the set per reference made that findings × references × ids: on a
+/// 10,400-member APK, 15% of everything the thread carrying the archive did
+/// after its members were analyzed. The directory and name tables are built
+/// only when a reference needs them; most rounds ask for exact ids alone.
+struct ReferencedIds<'a> {
+    ids: FxHashSet<&'a str>,
+    tables: std::cell::OnceCell<ReferenceTables<'a>>,
+}
+
+#[derive(Default)]
+struct ReferenceTables<'a> {
+    /// Ids under each directory: for every prefix of an id whose rest is
+    /// empty or starts with `::` or `/`, how many ids have it.
+    under: rustc_hash::FxHashMap<&'a str, usize>,
+    /// Ids with each short name: for every suffix of an id that follows `::`
+    /// or `/`, how many ids have it.
+    named: rustc_hash::FxHashMap<&'a str, usize>,
+}
+
+impl<'a> ReferencedIds<'a> {
+    fn new(ids: FxHashSet<&'a str>) -> Self {
+        Self {
+            ids,
+            tables: std::cell::OnceCell::new(),
         }
+    }
 
-        // No slashes: suffix match (short name, same-directory style).
-        // e.g. "terminate" matches "execution/process::terminate"
-        if !id.contains('/') {
-            return finding_id
-                .strip_suffix(id)
-                .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('/'));
+    /// How many ids `reference` matches, as [`reference_matches`] decides.
+    fn count(&self, reference: &str) -> usize {
+        let reference = reference.trim_end_matches('/');
+        if reference.contains("::") {
+            return usize::from(self.ids.contains(reference));
         }
+        let tables = self.tables.get_or_init(|| self.build());
+        let table = if reference.contains('/') {
+            &tables.under
+        } else {
+            &tables.named
+        };
+        table.get(reference).copied().unwrap_or(0)
+    }
 
-        // Has slashes but no `::`: directory-prefix match.
-        // e.g. "micro-behaviors/fs" matches any finding under that path.
-        finding_id
-            .strip_prefix(id)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('/'))
+    fn build(&self) -> ReferenceTables<'a> {
+        let mut tables = ReferenceTables::default();
+        for &id in &self.ids {
+            let bytes = id.as_bytes();
+            // Every cut is beside an ASCII separator or at an end, so each
+            // is a character boundary, and each cut of one id has its own
+            // length: an id is counted once per table entry.
+            for cut in 0..=bytes.len() {
+                let rest = &bytes[cut..];
+                if rest.is_empty() || rest[0] == b'/' || rest.starts_with(b"::") {
+                    *tables.under.entry(&id[..cut]).or_default() += 1;
+                }
+                let before = &bytes[..cut];
+                if before.ends_with(b"/") || before.ends_with(b"::") {
+                    *tables.named.entry(&id[cut..]).or_default() += 1;
+                }
+            }
+        }
+        tables
+    }
+}
+
+#[cfg(test)]
+mod referenced_ids_tests {
+    use super::*;
+
+    /// The index must count exactly the ids a scan with `reference_matches`
+    /// finds, for every kind of reference and the awkward separators.
+    #[test]
+    fn counts_what_a_scan_of_the_ids_counts() {
+        let ids = [
+            "a/b/c::x",
+            "a/b/c::y",
+            "a/b::x",
+            "a/b",
+            "a/bc::x",
+            "a",
+            "x",
+            "q::x",
+            "a/b/c:::x",
+            "a/b/c::x/y",
+            "a/b/c::",
+            "a/b/",
+            "é/ü::ñ",
+            "é/ü/ñ",
+            "",
+        ];
+        let references = [
+            "a",
+            "a/",
+            "a/b",
+            "a/b/",
+            "a/b/c",
+            "a/bc",
+            "a/b/c::x",
+            "a/b/c::x/",
+            "x",
+            "y",
+            ":x",
+            "c",
+            "b",
+            "",
+            "/",
+            "é/ü",
+            "ñ",
+            "ü",
+            "a/b/c::",
+            "q",
+            "x/y",
+            "zz",
+            "a/b/c::x/y",
+        ];
+        let index = ReferencedIds::new(ids.iter().copied().collect());
+        for reference in references {
+            let scanned = index
+                .ids
+                .iter()
+                .filter(|id| reference_matches(reference, id))
+                .count();
+            assert_eq!(index.count(reference), scanned, "reference {reference:?}");
+        }
     }
 }
 

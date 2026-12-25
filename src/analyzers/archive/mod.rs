@@ -238,7 +238,7 @@ fn should_suppress_path_traversal_findings(
 /// An archive's own parse: opened for its analysis, or lent by a caller that
 /// had already opened the same bytes the same way.
 enum RootContext<'lent, 'theirs, 'ours> {
-    Opened(Box<crate::analysis_context::AnalysisContext<'ours>>),
+    Opened(std::sync::Arc<crate::analysis_context::AnalysisContext<'ours>>),
     Lent(&'lent crate::analysis_context::AnalysisContext<'theirs>),
 }
 
@@ -641,21 +641,36 @@ impl ArchiveAnalyzer {
     pub(crate) fn analyze_pyinstaller_bytes(
         &self,
         data: &[u8],
+        data_sha256: Option<&str>,
         archive_path: &Path,
     ) -> Result<AnalysisReport> {
         let start = std::time::Instant::now();
         if self.is_cancelled() {
             anyhow::bail!("Analysis cancelled before PyInstaller analysis");
         }
+        // The digest and the unpacking each read all of the host once, on
+        // one thread: a tenth and a third of a second of a 60 MB bundle. A
+        // host whose analysis hashed it hands the digest over.
+        let unpack = || {
+            unpack::pyinstaller::extract_to_memory(data)
+                .map_err(|e| anyhow::anyhow!("PyInstaller extract: {e}"))
+        };
+        let (sha256, unpacked) = match data_sha256 {
+            Some(sha256) => (sha256.to_owned(), unpack()),
+            None if crate::rayon_nest::inner_work_parallel() => {
+                rayon::join(|| calculate_sha256(data), unpack)
+            }
+            None => (calculate_sha256(data), unpack()),
+        };
         let target = TargetInfo {
             path: archive_path.display().to_string(),
             file_type: "pe".to_string(),
             size_bytes: data.len() as u64,
-            sha256: calculate_sha256(data),
+            sha256,
             architectures: None,
         };
         let mut report = AnalysisReport::new(target);
-        self.analyze_pyinstaller_archive_in_memory(data, archive_path, &mut report, start)?;
+        self.analyze_pyinstaller_archive_in_memory(unpacked?, archive_path, &mut report, start);
         Ok(report)
     }
 
@@ -801,7 +816,7 @@ impl ArchiveAnalyzer {
         });
         let ctx = match lent {
             Some(lent) => RootContext::Lent(lent),
-            None => RootContext::Opened(Box::new(
+            None => RootContext::Opened(std::sync::Arc::new(
                 crate::analysis_context::AnalysisContext::open_with(
                     // Container rules read the original bytes. Each member
                     // gets its own analysis, including its own string
@@ -834,61 +849,97 @@ impl ArchiveAnalyzer {
             return Ok((report, file_type));
         }
 
+        let archive_fits_memory = data.len() as u64 <= self.max_memory_file_size;
+
+        // A compressed tar is parsed by reading it through, and its walk
+        // asks nothing of that parse: it runs beside the walk, and the
+        // report takes what it found once the members are in, as a
+        // single-flight's report always has. Read first, a 34 MB `.tar.xz`
+        // among an APK's members was inflated for 1.1 s before the first of
+        // its 8,000 members began, with what was decoded ahead for them
+        // already waiting.
+        let tar_family_in_memory = archive_fits_memory && is_tar_container(file_type);
+        let parse_beside = match &ctx {
+            RootContext::Opened(ctx) if tar_family_in_memory => Some(std::sync::Arc::clone(ctx)),
+            _ => None,
+        };
+        // Beside the parse the next lines wait for; no earlier, so that a
+        // walk another analysis already made decodes nothing. A parse made
+        // beside the walk reads this decode in place of making its own: it
+        // was opened over these bytes, and it has not begun.
+        let mut decoded_ahead = archive_fits_memory
+            .then(|| {
+                let sharing = parse_beside
+                    .as_ref()
+                    .filter(|_| file_type == FileType::TarXz)
+                    .and_then(|ctx| ctx.parsed.inflating());
+                Self::decode_slow_tar_ahead(scope, data, file_type, sharing)
+            })
+            .flatten();
+
         let mut report = AnalysisReport::new(target);
         let (retained_format_facts, filefacts_archive_entries, crx_archive_offset) =
-            ctx.read(|ctx| {
-                // Compact reports omit the serialized values, but successful
-                // parsing still allows a container-only report after unpack
-                // errors.
-                let retained_format_facts = match file_type {
-                    FileType::Iso => ctx.parsed.values().get("iso").is_some(),
-                    FileType::Rpm => ctx.parsed.values().get("rpm").is_some(),
-                    FileType::Rpa => ctx.parsed.values().get("rpa").is_some(),
-                    _ => false,
-                };
-                let crx_archive_offset = ctx
-                    .parsed
-                    .values()
-                    .get("crx.archive_offset")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|offset| usize::try_from(offset).ok());
-                if matches!(file_type, FileType::Rpm) {
-                    // Header-declared scripts are independent of payload
-                    // decoding. Reuse the existing bounded source adapter,
-                    // never execute RPM.
-                    super::declared_sources::append(
-                        &ctx.parsed,
-                        &self.engine,
-                        &mut report,
-                        self.cancelled.as_ref(),
-                    );
-                    for error in ctx.parsed.errors() {
-                        guard.add_extraction_note(format!(
-                            "RPM header evidence incomplete: {}",
-                            error.message
-                        ));
+            if parse_beside.is_some() {
+                // None of these is a tar's.
+                (false, Vec::new(), None)
+            } else {
+                ctx.read(|ctx| {
+                    // Compact reports omit the serialized values, but successful
+                    // parsing still allows a container-only report after unpack
+                    // errors.
+                    let retained_format_facts = match file_type {
+                        FileType::Iso => ctx.parsed.values().get("iso").is_some(),
+                        FileType::Rpm => ctx.parsed.values().get("rpm").is_some(),
+                        FileType::Rpa => ctx.parsed.values().get("rpa").is_some(),
+                        _ => false,
+                    };
+                    let crx_archive_offset = ctx
+                        .parsed
+                        .values()
+                        .get("crx.archive_offset")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|offset| usize::try_from(offset).ok());
+                    if matches!(file_type, FileType::Rpm) {
+                        // Header-declared scripts are independent of payload
+                        // decoding. Reuse the existing bounded source adapter,
+                        // never execute RPM.
+                        super::declared_sources::append(
+                            &ctx.parsed,
+                            &self.engine,
+                            &mut report,
+                            self.cancelled.as_ref(),
+                        );
+                        for error in ctx.parsed.errors() {
+                            guard.add_extraction_note(format!(
+                                "RPM header evidence incomplete: {}",
+                                error.message
+                            ));
+                        }
                     }
-                }
-                (
-                    retained_format_facts,
-                    ctx.archive_entries(),
-                    crx_archive_offset,
-                )
-            });
+                    (
+                        retained_format_facts,
+                        ctx.archive_entries(),
+                        crx_archive_offset,
+                    )
+                })
+            };
 
-        // Unshared analyses can release the parsed context before extraction.
-        let pending = if let Some(flight) = flight {
-            Some((flight, ctx))
-        } else {
+        // Unshared analyses can release the parsed context before extraction,
+        // unless its parse is still being made beside it.
+        let pending = if flight.is_none() && parse_beside.is_none() {
             attach_root(&mut report, ctx);
             None
+        } else {
+            Some((flight, ctx))
         };
         let finish = |report: &mut AnalysisReport| {
             if let Some((flight, ctx)) = pending {
-                let complete = !self.is_cancelled()
-                    && !self.engine.rules().is_subset()
-                    && !crate::analysis_cache::evaluation_incomplete(report);
-                flight.complete(complete.then_some(&*report));
+                if let Some(flight) = flight {
+                    let complete = !self.is_cancelled()
+                        && !self.engine.rules().is_subset()
+                        && !crate::analysis_cache::evaluation_incomplete(report);
+                    flight.complete(complete.then_some(&*report));
+                }
                 attach_root(report, ctx);
             }
         };
@@ -990,7 +1041,6 @@ impl ArchiveAnalyzer {
             return Ok((report, file_type));
         }
 
-        let archive_fits_memory = data.len() as u64 <= self.max_memory_file_size;
         let zip_family_in_memory = is_zip_container(file_type)
             && archive_fits_memory
             && (!filefacts_archive_entries
@@ -1001,48 +1051,74 @@ impl ArchiveAnalyzer {
         // Tar family (plain and gzip/bzip2/xz/zstd compressed, and the
         // packages built on them) streams through the same in-memory member
         // window as zips when the archive fits in memory.
-        let tar_family_in_memory = archive_fits_memory && is_tar_container(file_type);
         if zip_family_in_memory || tar_family_in_memory {
             if tar_family_in_memory {
                 use std::io::Cursor;
                 let label = "tar archive";
-                match file_type {
-                    FileType::Tar => self.analyze_tar_archive_in_memory(
-                        Cursor::new(data),
-                        &mut report,
-                        start,
-                        &guard,
-                        label,
-                    )?,
-                    FileType::TarBz2 => self.analyze_slow_tar_archive(
-                        bzip2::read::BzDecoder::new(Cursor::new(data)),
-                        &mut report,
-                        start,
-                        &guard,
-                        label,
-                    )?,
-                    FileType::TarXz => self.analyze_slow_tar_archive(
-                        xz2::read::XzDecoder::new(Cursor::new(data)),
-                        &mut report,
-                        start,
-                        &guard,
-                        label,
-                    )?,
-                    FileType::TarZst => self.analyze_tar_archive_in_memory(
-                        zstd::stream::read::Decoder::new(Cursor::new(data))
-                            .context("Failed to create zstd decoder")?,
-                        &mut report,
-                        start,
-                        &guard,
-                        label,
-                    )?,
-                    _ => self.analyze_tar_archive_in_memory(
-                        flate2::read::GzDecoder::new(Cursor::new(data)),
-                        &mut report,
-                        start,
-                        &guard,
-                        label,
-                    )?,
+                let report = &mut report;
+                let guard = &guard;
+                let decoded_ahead = decoded_ahead.take();
+                let walk = move || -> Result<()> {
+                    if let Some(reader) = decoded_ahead {
+                        self.analyze_tar_archive_in_memory(reader, report, start, guard, label)?;
+                    } else {
+                        match file_type {
+                            FileType::Tar => self.analyze_tar_archive_in_memory(
+                                Cursor::new(data),
+                                report,
+                                start,
+                                guard,
+                                label,
+                            )?,
+                            FileType::TarBz2 => self.analyze_slow_tar_archive(
+                                bzip2::read::BzDecoder::new(Cursor::new(data)),
+                                report,
+                                start,
+                                guard,
+                                label,
+                            )?,
+                            FileType::TarXz => self.analyze_slow_tar_archive(
+                                xz2::read::XzDecoder::new(Cursor::new(data)),
+                                report,
+                                start,
+                                guard,
+                                label,
+                            )?,
+                            FileType::TarZst => self.analyze_tar_archive_in_memory(
+                                zstd::stream::read::Decoder::new(Cursor::new(data))
+                                    .context("Failed to create zstd decoder")?,
+                                report,
+                                start,
+                                guard,
+                                label,
+                            )?,
+                            _ => self.analyze_tar_archive_in_memory(
+                                flate2::read::GzDecoder::new(Cursor::new(data)),
+                                report,
+                                start,
+                                guard,
+                                label,
+                            )?,
+                        }
+                    }
+                    Ok(())
+                };
+                match parse_beside {
+                    // Whichever thread asks first makes the parse, and
+                    // attaching the report waits for it. Were no thread to
+                    // be had, the attach would make it.
+                    Some(ctx) => std::thread::scope(|threads| {
+                        let asked = std::thread::Builder::new()
+                            .name("archive-parse".into())
+                            .spawn_scoped(threads, move || {
+                                ctx.parsed.values();
+                            });
+                        if let Err(error) = asked {
+                            tracing::debug!(%error, "no thread for a tar's parse; read after its walk");
+                        }
+                        walk()
+                    })?,
+                    None => walk()?,
                 }
             } else if matches!(file_type, FileType::Crx) {
                 let payload = crx_archive_offset
@@ -1458,18 +1534,25 @@ impl ArchiveAnalyzer {
             b.crit.cmp(&a.crit).then_with(|| b.conf.total_cmp(&a.conf))
         });
         ranked.truncate(MAX_NESTED_FINDINGS);
-        let mut nested_findings: Vec<Finding> = ranked
-            .into_iter()
-            .map(|(finding, member_path)| {
-                let mut finding = finding.clone();
-                if let Some(member_path) = member_path {
-                    let relative_path =
-                        archive_member_relative_path(&report.target.path, member_path);
-                    locate_archive_member_finding(&mut finding, &relative_path);
-                }
-                finding
-            })
-            .collect();
+        let located = |(finding, member_path): (&Finding, Option<&str>)| {
+            let mut finding = finding.clone();
+            if let Some(member_path) = member_path {
+                let relative_path = archive_member_relative_path(&report.target.path, member_path);
+                locate_archive_member_finding(&mut finding, &relative_path);
+            }
+            finding
+        };
+        // Each copy is its own, and the pool has nothing else to do by now:
+        // one thread copied a 9,600-member APK's 50,000 for 50 ms of the
+        // 0.3 s this pass took, and a 5,600-member bundle's inside it for
+        // 35 ms before that.
+        let mut nested_findings: Vec<Finding> =
+            if ranked.len() >= 1024 && crate::rayon_nest::inner_work_parallel() {
+                use rayon::prelude::*;
+                ranked.into_par_iter().map(located).collect()
+            } else {
+                ranked.into_iter().map(located).collect()
+            };
 
         let entry_names: Vec<String> = report
             .archive_contents

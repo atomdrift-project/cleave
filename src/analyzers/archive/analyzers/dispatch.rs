@@ -56,22 +56,36 @@ pub(super) struct MemberPriority {
     pub(super) working_set: u64,
 }
 
+/// The size from which a source member is heavy, half that of any other:
+/// a script is parsed, walked and queried, at many times the cost a byte of
+/// data is read. A 212 KB Python source was 1.7 s on a light member's one
+/// thread, and the last member of its archive to end.
+const SOURCE_HEAVY_MIN_BYTES: usize = FLIGHT_WAIT_MIN_BYTES / 2;
+
 pub(super) fn member_priority(member: &MemoryArchiveMember) -> Option<MemberPriority> {
-    if member.data.len() < FLIGHT_WAIT_MIN_BYTES {
+    let heavy_from = if member.file_type.is_source_code() {
+        SOURCE_HEAVY_MIN_BYTES
+    } else {
+        FLIGHT_WAIT_MIN_BYTES
+    };
+    if member.data.len() < heavy_from {
         return None;
     }
     let native = matches!(member.file_type, FileType::Elf | FileType::Pe);
     let dispatch = if native && member.data.len() >= 16 * 1024 * 1024 {
-        native_member_threads().map(MemberDispatch::WholeMember)
-    } else if member.file_type.is_source_code() && member.data.len() >= source_leaf_min_bytes() {
-        static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *EARLY.get_or_init(|| crate::env::flag("CLEAVE_SOURCE_EARLY_DISPATCH")) {
-            source_leaf_threads().map(|_| MemberDispatch::SourceAnalysis)
-        } else {
-            None
-        }
-    } else {
+        native_member_threads()
+            .or_else(heavy_member_threads)
+            .map(MemberDispatch::WholeMember)
+    } else if member.file_type.is_source_code()
+        && member.data.len() >= source_leaf_min_bytes()
+        && source_early_dispatch()
+    {
+        source_leaf_threads().map(|_| MemberDispatch::SourceAnalysis)
+    } else if member.file_type.is_archive() {
+        // An archive fans its own members across the scan pool.
         None
+    } else {
+        heavy_member_threads().map(MemberDispatch::WholeMember)
     };
     Some(MemberPriority {
         native,
@@ -232,6 +246,30 @@ impl PriorityQueue<'_> {
     }
 }
 
+fn source_early_dispatch() -> bool {
+    static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EARLY.get_or_init(|| crate::env::flag("CLEAVE_SOURCE_EARLY_DISPATCH"))
+}
+
+/// Threads of the pool a heavy member that is no archive is analysed on,
+/// apart from the scan pool (`CLEAVE_HEAVY_MEMBER_THREADS`; 0 keeps such
+/// members on the scan pool). A heavy member is many joins deep, and on the
+/// scan pool each join it waits on steals whatever is nearest, a whole other
+/// member as readily as its own work: the DEX and native libraries of a
+/// 9,600-member APK each ran 0.6-1.6 s alone and 4.0-4.5 s in the archive,
+/// which waited on them. On four threads of their own the same scan took
+/// 5.6-5.9 s where it had taken 6.3-6.6 s. A small machine has no cores to
+/// spare for threads beside its pool, and a member already on a pool of its
+/// own is not moved again.
+pub(super) fn heavy_member_threads() -> Option<usize> {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    match *ASKED.get_or_init(|| crate::env::parse::<usize>("CLEAVE_HEAVY_MEMBER_THREADS")) {
+        Some(threads) => (threads > 0).then_some(threads),
+        None => (!crate::rayon_nest::on_isolated_leaf_pool() && rayon::current_num_threads() >= 32)
+            .then_some(4),
+    }
+}
+
 pub(super) fn native_member_threads() -> Option<usize> {
     static THREADS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| {
@@ -259,33 +297,158 @@ pub(super) fn source_leaf_min_bytes() -> usize {
     })
 }
 
-/// Start isolated leaf members without waiting for a free scan worker. A
-/// source pool created only inside its member task cannot help when that task
-/// sits behind unrelated nested joins. The caller supplies one bounded heavy
-/// group; results still use original indices and ordinary work stays on Rayon.
-pub(super) fn for_each_group_with_isolated_members(
+/// Run `f` on every member of the ranked queue `indices`: those `dispatch`
+/// names on threads outside the scan pool, `at_once` at most in flight, and
+/// the rest across the pool ([`for_each_priority_member`]). A member that
+/// waited for a free scan worker started behind every light member queued
+/// before it, and it is the heavy ones the archive ends on. Each invocation
+/// still belongs to its original index.
+///
+/// The members apart are held to [`source_working_set_budget`] as the pooled
+/// ones are: one that does not fit is passed over for the next in rank that
+/// does, and a queue running nothing starts its first member whatever it
+/// holds.
+pub(super) fn for_each_heavy_member(
     indices: &[usize],
-    dispatch: impl Fn(usize) -> Option<MemberDispatch>,
+    at_once: usize,
+    dispatch: impl Fn(usize) -> Option<MemberDispatch> + Sync,
     working_set: &(dyn Fn(usize) -> u64 + Sync),
     f: impl Fn(usize) + Sync + Send,
 ) {
+    let (apart, pooled): (Vec<usize>, Vec<usize>) = indices
+        .iter()
+        .partition(|&&index| dispatch(index).is_some());
+    if apart.is_empty() {
+        for_each_priority_member(indices, at_once, working_set, f);
+        return;
+    }
+    let slots = apart.len().min(at_once);
+    let queue = ApartQueue {
+        state: std::sync::Mutex::new(ApartState {
+            pending: apart.into(),
+            running: 0,
+        }),
+        finished: std::sync::Condvar::new(),
+        working_set,
+    };
     std::thread::scope(|scope| {
-        let mut ordinary = Vec::new();
-        for &index in indices {
-            if let Some(dispatch) = dispatch(index) {
-                let f = &f;
-                scope.spawn(move || match dispatch {
-                    MemberDispatch::WholeMember(threads) => {
-                        crate::rayon_nest::with_isolated_leaf_pool(threads, || f(index))
+        for _ in 0..slots {
+            scope.spawn(|| {
+                while let Some((index, weight)) = queue.take() {
+                    match dispatch(index) {
+                        Some(MemberDispatch::WholeMember(threads)) => {
+                            crate::rayon_nest::with_isolated_leaf_pool(threads, || f(index));
+                        }
+                        Some(MemberDispatch::SourceAnalysis) | None => f(index),
                     }
-                    MemberDispatch::SourceAnalysis => f(index),
-                });
-            } else {
-                ordinary.push(index);
+                    queue.finish(weight);
+                }
+            });
+        }
+        for_each_priority_member(&pooled, at_once, working_set, &f);
+    });
+}
+
+/// Run `f` for each of `light`, members of a container nested `depth` deep,
+/// on a solo pool, `crew` of them at a time while pools are free, and
+/// `beside` on this thread meanwhile.
+///
+/// The crew are threads of this call because `f` borrows from it; each only
+/// hands a member to a pool and sleeps until it is done. A member no thread
+/// could be had for is analysed here.
+pub(super) fn for_each_solo(
+    light: &[usize],
+    depth: usize,
+    crew: usize,
+    f: &(dyn Fn(usize) + Sync),
+    beside: impl FnOnce(),
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let take = || light.get(next.fetch_add(1, Ordering::Relaxed)).copied();
+    std::thread::scope(|scope| {
+        for _ in 0..crew {
+            let hand_over = || {
+                while let Some(index) = take() {
+                    crate::rayon_nest::on_solo_pool(depth, || f(index));
+                }
+            };
+            let spawned = std::thread::Builder::new()
+                .name("member-crew".into())
+                .spawn_scoped(scope, hand_over);
+            if let Err(error) = spawned {
+                tracing::debug!(%error, "no thread for a member crew");
+                break;
             }
         }
-        for_each_priority_member(&ordinary, ordinary.len(), working_set, &f);
+        beside();
     });
+    while let Some(index) = take() {
+        f(index);
+    }
+}
+
+/// The members [`for_each_heavy_member`] runs apart from the scan pool.
+struct ApartQueue<'a> {
+    state: std::sync::Mutex<ApartState>,
+    /// Signalled as each member finishes.
+    finished: std::sync::Condvar,
+    working_set: &'a (dyn Fn(usize) -> u64 + Sync),
+}
+
+struct ApartState {
+    /// Members not yet started, in rank order.
+    pending: std::collections::VecDeque<usize>,
+    /// Members being run.
+    running: usize,
+}
+
+impl ApartQueue<'_> {
+    /// The next member to run and the memory counted for it, once one fits;
+    /// `None` when none is left.
+    fn take(&self) -> Option<(usize, u64)> {
+        use std::sync::atomic::Ordering;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if state.pending.is_empty() {
+                return None;
+            }
+            let held = SOURCE_WORKING_SET.load(Ordering::Relaxed);
+            let budget = source_working_set_budget();
+            let fits = |&index: &usize| {
+                let weight = (self.working_set)(index);
+                weight == 0 || held.saturating_add(weight) <= budget
+            };
+            let at = if state.running == 0 {
+                Some(0)
+            } else {
+                state.pending.iter().position(fits)
+            };
+            if let Some(index) = at.and_then(|at| state.pending.remove(at)) {
+                state.running += 1;
+                let weight = (self.working_set)(index);
+                SOURCE_WORKING_SET.fetch_add(weight, Ordering::Relaxed);
+                return Some((index, weight));
+            }
+            // Members of this queue are running, so one will finish.
+            state = self
+                .finished
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn finish(&self, weight: u64) {
+        SOURCE_WORKING_SET.fetch_sub(weight, std::sync::atomic::Ordering::Relaxed);
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .running -= 1;
+        self.finished.notify_all();
+    }
 }
 
 /// Smallest member a busy single-flight is worth waiting for; smaller
@@ -402,13 +565,18 @@ where
 /// admission is enabled. Heavy members run in bounded groups; light members
 /// can run concurrently with that group. Folding always follows input order.
 ///
+/// `depth` is how deeply nested the container of `items` is, 0 for a file's
+/// outermost: the deeper one's light members are first to the solo pools.
+///
 /// An analysis that may not fan out (`parallel` false) walks its members on
 /// this thread, the [`SERIAL_HEAVY_FIRST`] heaviest ahead of the rest, and
 /// asks again before each one: once it may fan out, the members left do.
 pub(super) fn par_filter_fold_members<T, U, F>(
     items: &[T],
     parallel: bool,
+    depth: usize,
     priority: impl Fn(&T) -> Option<MemberPriority> + Sync,
+    bytes: impl Fn(&T) -> usize + Sync,
     f: F,
     fold: impl FnMut(U) + Send,
 ) where
@@ -464,13 +632,17 @@ pub(super) fn par_filter_fold_members<T, U, F>(
     };
     let prioritized = prioritized_heavy_members();
     // The heavy members of a chunk, heaviest first when prioritized, and
-    // its light ones.
+    // its light ones, largest first. A light member can still be seconds
+    // on its one thread: a 212 KB Python source was 1.7 s, and met half
+    // a second into its archive's order it was the last of the archive to
+    // end, with the archive's own passes and its container's waiting on it.
     let split = |chunk: std::ops::Range<usize>| -> (Vec<usize>, Vec<usize>) {
-        let (mut heavy, light): (Vec<usize>, Vec<usize>) =
+        let (mut heavy, mut light): (Vec<usize>, Vec<usize>) =
             chunk.partition(|&i| priority(&items[i]).is_some());
         if prioritized {
             heavy.sort_by_key(|&i| std::cmp::Reverse(priority(&items[i])));
         }
+        light.sort_by_key(|&i| std::cmp::Reverse(bytes(&items[i])));
         (heavy, light)
     };
     // Analyse `heavy` and `light` across the pool, telling `done` of each
@@ -487,40 +659,38 @@ pub(super) fn par_filter_fold_members<T, U, F>(
         // idles. The bound keeps the concurrent working set of big
         // members — each holds its strings, parse tree and regex scratch —
         // from multiplying across every archive in flight.
+        let heavy_part = || {
+            let dispatch = |i: usize| priority(&items[i]).and_then(|p| p.dispatch);
+            let working_set = |i: usize| priority(&items[i]).map_or(0, |p| p.working_set);
+            // One ranked queue, the bound kept by how many pull from it.
+            // Taken a group of that many at a time, each group ended by
+            // waiting on its slowest member: 42 heavy members of an app
+            // bundle's first 2,048 files ran as 32 and then 10, and the
+            // 10 waited 11 s for one 11 MB bundle among the 32.
+            if prioritized || heavy.iter().any(|&i| dispatch(i).is_some()) {
+                for_each_heavy_member(
+                    heavy,
+                    heavy_member_parallelism(),
+                    dispatch,
+                    &working_set,
+                    analyze,
+                );
+                return;
+            }
+            for group in heavy.chunks(heavy_member_parallelism()) {
+                group.par_iter().with_max_len(1).for_each(|&i| analyze(i));
+            }
+        };
+        // The light members each on a pool of one thread, where none waits
+        // under another job (see `rayon_nest::SoloPools`), with the heavy
+        // ones started from here meanwhile.
+        let crew = crate::rayon_nest::solo_crew(light.len());
+        if crew > 0 {
+            for_each_solo(light, depth, crew, &analyze, heavy_part);
+            return;
+        }
         rayon::join(
-            || {
-                let isolated =
-                    |i: &usize| priority(&items[*i]).is_some_and(|p| p.dispatch.is_some());
-                let working_set = |i: usize| priority(&items[i]).map_or(0, |p| p.working_set);
-                // One ranked queue, the bound kept by how many pull from it.
-                // Taken a group of that many at a time, each group ended by
-                // waiting on its slowest member: 42 heavy members of an app
-                // bundle's first 2,048 files ran as 32 and then 10, and the
-                // 10 waited 11 s for one 11 MB bundle among the 32.
-                if prioritized && !heavy.iter().any(isolated) {
-                    for_each_priority_member(
-                        heavy,
-                        heavy_member_parallelism(),
-                        &working_set,
-                        analyze,
-                    );
-                    return;
-                }
-                for group in heavy.chunks(heavy_member_parallelism()) {
-                    if group.iter().any(isolated) {
-                        for_each_group_with_isolated_members(
-                            group,
-                            |i| priority(&items[i]).and_then(|p| p.dispatch),
-                            &working_set,
-                            analyze,
-                        );
-                    } else if prioritized {
-                        for_each_priority_member(group, group.len(), &working_set, analyze);
-                    } else {
-                        group.par_iter().with_max_len(1).for_each(|&i| analyze(i));
-                    }
-                }
-            },
+            heavy_part,
             // One member to a job. Rayon otherwise cuts the list into a few
             // runs per thread and a run is walked by the thread that took it:
             // members are far from equal, and a run of large ones (a
@@ -769,7 +939,9 @@ pub(super) fn roll_batches<B: Send>(
 pub(super) fn par_filter_fold_owned_members<T, U>(
     items: impl IntoIterator<Item = T>,
     parallel: bool,
+    depth: usize,
     priority: impl Fn(&T) -> Option<MemberPriority>,
+    bytes: impl Fn(&T) -> usize,
     analyze: impl Fn(&T) -> Option<U> + Sync + Send,
     fold: impl FnMut(U) + Send,
 ) where
@@ -781,12 +953,17 @@ pub(super) fn par_filter_fold_owned_members<T, U>(
     // any recursive archive work), and is never contended.
     let slots: Vec<_> = items
         .into_iter()
-        .map(|item| (priority(&item), parking_lot::Mutex::new(Some(item))))
+        .map(|item| {
+            let (priority, bytes) = (priority(&item), bytes(&item));
+            (priority, parking_lot::Mutex::new(Some(item)), bytes)
+        })
         .collect();
     par_filter_fold_members(
         &slots,
         parallel,
+        depth,
         |slot| slot.0,
+        |slot| slot.2,
         |slot| {
             let item = slot.1.lock().take()?;
             analyze(&item)

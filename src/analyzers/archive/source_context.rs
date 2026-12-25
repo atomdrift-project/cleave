@@ -39,11 +39,12 @@ pub(super) fn attach(report: &mut AnalysisReport) {
     }
 }
 
-pub(super) fn attach_go(
-    report: &mut AnalysisReport,
+/// The Go package context of an archive's Go members: each a path and its
+/// source. `incomplete` when a member's source is not among them.
+pub(super) fn go_context(
     sources: &[(String, String)],
     incomplete: bool,
-) {
+) -> filefacts::package_context::GoSourceContext {
     let files: Vec<_> = sources
         .iter()
         .map(|(path, source)| SourceFile { path, source })
@@ -53,14 +54,15 @@ pub(super) fn attach_go(
     } else {
         Coverage::Complete
     };
-    let context = filefacts::package_context::go_source_context(
-        &files,
-        coverage,
-        &ContextLimits::default(),
-        None,
-    );
+    filefacts::package_context::go_source_context(&files, coverage, &ContextLimits::default(), None)
+}
+
+pub(super) fn attach_go(
+    report: &mut AnalysisReport,
+    context: &filefacts::package_context::GoSourceContext,
+) {
     if (context.truncated || !context.packages.is_empty())
-        && let Ok(facts) = serde_json::to_value(&context)
+        && let Ok(facts) = serde_json::to_value(context)
     {
         report.merge_kv_subtree("go_context", facts);
     }

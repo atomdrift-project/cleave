@@ -419,6 +419,8 @@ opt-level = 3
 opt-level = 3
 
 [patch.crates-io]
+# Inherited from a sibling by update-deps: [patch] applies only in the root.
+xz2 = { git = "https://github.com/atomdrift-project/filefacts.git" }
 # Avoid allocating placeholder objects for undefined YARA-X lookups.
 yara-x = { git = "https://github.com/tstromberg/yara-x", branch = "perf" }
 # Fold Unicode ranges by visiting only mapped code points.

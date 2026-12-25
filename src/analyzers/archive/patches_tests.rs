@@ -1,6 +1,7 @@
 //! Archives whose patches do and do not fit the files around them.
 #![allow(clippy::unwrap_used)]
 use super::ArchiveAnalyzer;
+use crate::analyzers::patched_files::tests::{finding_ids, old_and_new_rules};
 use crate::leaves::digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -112,4 +113,29 @@ fn a_series_builds_on_the_patches_before_it() {
             ("p/b.patch!!src/x.c", PATCHED),
         ])
     );
+}
+
+#[test]
+fn a_patch_does_not_answer_for_the_code_it_was_applied_to() {
+    let ids = |added: &str| {
+        let diff = format!("--- a/x.c\n+++ b/x.c\n@@ -2 +2,2 @@\n int a;\n+int {added};\n");
+        let report = ArchiveAnalyzer::new()
+            .with_engine(old_and_new_rules())
+            .analyze_archive_with_data(
+                &tar_gz(&[
+                    ("fix.patch", diff.as_bytes()),
+                    ("x.c", b"int old;\nint a;\nint z;\n"),
+                ]),
+                Path::new("pkg.tar.gz"),
+            )
+            .unwrap();
+        let of = |path: &str| {
+            let file = report.files.iter().find(|file| file.path == path);
+            finding_ids(file.unwrap())
+        };
+        assert_eq!(of("x.c"), ["test/patched::old"], "still the original's");
+        of("fix.patch!!x.c")
+    };
+    assert_eq!(ids("b"), [""; 0]);
+    assert_eq!(ids("new"), ["test/patched::both", "test/patched::new"]);
 }

@@ -26,12 +26,11 @@ const MAX_PATCHED_BYTES: usize = 32 * 1024 * 1024;
 /// How many files of one name are tried as the original.
 const MAX_CANDIDATES: usize = 8;
 
-/// A file a patch made: where its fragment is reported, and its bytes.
+/// A file a patch made, and where its fragment is reported.
 struct Applied {
     path: String,
     depth: u32,
     file: PatchedFile,
-    bytes: Vec<u8>,
 }
 
 impl ArchiveAnalyzer {
@@ -75,13 +74,19 @@ impl ArchiveAnalyzer {
             engine: &self.engine,
             cancellation: self.cancelled.as_ref(),
         };
+        let fragments: HashMap<&str, &FileAnalysis> = report
+            .files
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
         let parallel = self.members_run_parallel(applied.len());
         let analyzed: Vec<(String, Vec<FileAnalysis>)> =
             par_filter_map_members(&applied, parallel, |made| {
                 if host.is_cancelled() {
                     return None;
                 }
-                match host.analyze(&made.file, Some(&made.bytes), &made.path, made.depth) {
+                let fragment = fragments.get(made.path.as_str()).copied();
+                match host.analyze(&made.file, fragment, &made.path, made.depth) {
                     Ok(files) if !files.is_empty() => Some((made.path.clone(), files)),
                     Ok(_) => None,
                     Err(error) => {
@@ -204,14 +209,14 @@ impl ArchiveAnalyzer {
                     sources.add(file.path.clone(), file.source);
                     continue;
                 };
-                let Some(bytes) = sources.apply(&file, &original) else {
+                let Some(file) = sources.apply(&file, &original) else {
                     continue;
                 };
                 let member = member_name(&file.path);
                 let Some(&(_, depth)) = fragments.iter().find(|(name, _)| *name == member) else {
                     continue;
                 };
-                let Some(left) = budget.checked_sub(bytes.len()) else {
+                let Some(left) = budget.checked_sub(file.source.len()) else {
                     return Ok(applied);
                 };
                 budget = left;
@@ -220,7 +225,6 @@ impl ArchiveAnalyzer {
                     path: format!("{}!!{member}", host.replace('!', "!!")),
                     depth,
                     file,
-                    bytes,
                 });
             }
         }
@@ -280,7 +284,7 @@ impl<'a> Sources<'a> {
 
     /// `file` applied to the first file named `original` that it fits, as
     /// patched so far or, for a patch outside the series, as shipped.
-    fn apply(&mut self, file: &PatchedFile, original: &str) -> Option<Vec<u8>> {
+    fn apply(&mut self, file: &PatchedFile, original: &str) -> Option<PatchedFile> {
         let candidates: Vec<String> = self
             .named
             .get(basename(original))?
@@ -298,7 +302,7 @@ impl<'a> Sources<'a> {
                 .get(&path)
                 .and_then(|bytes| file.apply(bytes))
                 .or_else(|| file.apply(&self.read(&path)?))?;
-            self.patched.insert(path, made.clone());
+            self.patched.insert(path, made.source.clone());
             Some(made)
         })
     }

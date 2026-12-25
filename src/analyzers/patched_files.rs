@@ -5,14 +5,19 @@
 //! When the file the patch was made for is found, in the same archive or
 //! beside a scanned file, the member is the patched file, whole. Otherwise it
 //! is the fragment filefacts rebuilds from the added and context lines.
-//! Context is there so the parse and the rules see an added line in its place,
-//! but it is code the patch did not write, and a fragment is only part of a
-//! file. So a finding on one stands only when some of its evidence is on an
-//! added line: what rests on old code, on whole-file metrics or on an absence
-//! is dropped. The diff itself keeps its own findings as text.
+//! Old code is there so the parse and the rules see an added line in its
+//! place, but the patch did not write it. So a finding on either stands only
+//! when some of its evidence is on an added line: what rests on old code, on
+//! whole-file metrics or on an absence is dropped.
+//!
+//! The old code of a whole file can also hide an added line: it can use up the
+//! places a matcher records, or change how the line parses. So the fragment is
+//! read first and vouches for what it shows. The diff itself keeps its own
+//! findings as text.
+use super::archive::locate_archive_root_findings;
 use super::subfile::{MAX_SUBFILE_DEPTH, flatten_subreport, pick_analyzer};
 use super::{AnalysisInput, FileType, Lineage};
-use crate::types::{AnalysisGap, AnalysisReport, Evidence, FileAnalysis, Finding};
+use crate::types::{AnalysisGap, AnalysisReport, Criticality, Evidence, FileAnalysis, Finding};
 use filefacts::PatchedFile;
 use std::ops::Range;
 use std::path::Path;
@@ -55,7 +60,7 @@ pub(super) fn append(
                 .iter()
                 .find_map(|tree| file.apply(&originals::read_in(tree, name)?))
         });
-        total += patched.as_ref().map_or(file.source.len(), Vec::len);
+        total += patched.as_ref().unwrap_or(file).source.len();
         if index >= MAX_FILES || total > MAX_TOTAL_BYTES || host.is_cancelled() {
             report
                 .analysis_gaps
@@ -65,7 +70,12 @@ pub(super) fn append(
         // Reported depths count from this report's file; only the limit above
         // counts from where the analysis began.
         let path = format!("{}!!{}", report.target.path, member_name(&file.path));
-        match host.analyze(file, patched.as_deref(), &path, 1) {
+        let fragment = host.analyze(file, None, &path, 1);
+        let analyzed = match (&fragment, patched) {
+            (Ok(files), Some(whole)) => host.analyze(&whole, files.first(), &path, 1),
+            _ => fragment,
+        };
+        match analyzed {
             Ok(files) => report.files.extend(files),
             Err(error) => report
                 .metadata
@@ -73,6 +83,29 @@ pub(super) fn append(
                 .push(format!("patched file {path}: {error:#}")),
         }
     }
+    let joined = joined_findings(report, input.data, engine);
+    report.findings.extend(joined);
+}
+
+/// What the files a patch changes show together. They are one change, in a
+/// package that may hold many, so they are joined here and not left to the
+/// package. A `scope: archive` rule sees the patch's own findings beside them,
+/// as it sees an archive's beside its members'.
+fn joined_findings(report: &AnalysisReport, diff: &[u8], engine: &crate::Engine) -> Vec<Finding> {
+    let mut own = report.findings.clone();
+    locate_archive_root_findings(&mut own);
+    let members: Vec<&FileAnalysis> = report.files.iter().collect();
+    engine
+        .rules()
+        .evaluate_container_composites_with_members_after_own_traits(
+            report,
+            diff,
+            own.iter()
+                .chain(members.iter().flat_map(|file| &file.findings)),
+            &report.target.file_type,
+            Some(&crate::pipeline::container_origins(report)),
+            Some(&members),
+        )
 }
 
 /// The diff whose files are analyzed.
@@ -90,17 +123,18 @@ impl Host<'_> {
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
-    /// The entries for `file` and what is decoded out of it: of the whole
-    /// `patched` file, or of the fragment the diff shows. They are named under
-    /// `path` and reported at `report_depth`. A type nothing analyzes has none.
+    /// The entries for `file`, a fragment or whole, and what is decoded out
+    /// of it, named under `path` and reported at `report_depth`. A type nothing
+    /// analyzes has none. For a whole file, `fragment` is the entry of what
+    /// the diff shows of it.
     pub(super) fn analyze(
         &self,
         file: &PatchedFile,
-        patched: Option<&[u8]>,
+        fragment: Option<&FileAnalysis>,
         path: &str,
         report_depth: u32,
     ) -> anyhow::Result<Vec<FileAnalysis>> {
-        let bytes = patched.unwrap_or(&file.source);
+        let bytes = file.source.as_slice();
         let member = member_name(&file.path);
         let file_type =
             filefacts::FileId::from_path_and_bytes(Path::new(&member), bytes).file_type();
@@ -112,15 +146,24 @@ impl Host<'_> {
         input.cancellation = self.cancellation.cloned();
         let mut child = analyzer.analyze_input(&input)?;
         // The diff shows all of a file it creates.
-        if patched.is_none() && file.original.is_some() {
+        if file.original.is_some() {
+            let vouched = fragment.map_or(&[][..], |entry| &entry.findings);
+            let among = |all: &[Finding], id: &str| all.iter().any(|finding| finding.id == *id);
+            let missed: Vec<Finding> = vouched
+                .iter()
+                .filter(|f| f.crit >= Criticality::Suspicious && !among(&child.findings, &f.id))
+                .cloned()
+                .map(unplaced)
+                .collect();
             child
                 .findings
-                .retain(|finding| rests_on(finding, &file.added));
+                .retain(|f| rests_on(f, &file.added) || among(vouched, &f.id));
+            child.findings.extend(missed);
         }
         child.dedupe_findings();
         let doomed = self.engine.rules().doomed_low_value_ids(&child.findings);
         crate::context::capture(&mut child, bytes, file_type, &doomed);
-        tracing::debug!(path, whole = patched.is_some(), "analyzed patched file");
+        tracing::debug!(path, bytes = bytes.len(), "analyzed patched file");
         Ok(flatten_subreport(
             child,
             bytes,
@@ -130,6 +173,16 @@ impl Host<'_> {
             self.engine,
         ))
     }
+}
+
+/// `finding` without its places, which are the fragment's and not the file's.
+fn unplaced(mut finding: Finding) -> Finding {
+    finding.precomputed_spans = None;
+    for evidence in &mut finding.evidence {
+        evidence.offsets.clear();
+        evidence.location = None;
+    }
+    finding
 }
 
 /// Whether any evidence of `finding` is on one of the `added` ranges.
@@ -166,10 +219,42 @@ pub(super) fn member_name(path: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::analyzers) mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::analyzers::{Analyzer, FileType, generic::GenericAnalyzer};
+
+    /// Rules that find `int old`, `int new`, and the two together.
+    pub(in crate::analyzers) fn old_and_new_rules() -> crate::Engine {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules.yaml");
+        std::fs::write(
+            &rules,
+            r#"
+defaults: {for: [c], platforms: [unix], crit: notable}
+traits:
+  - id: test/patched::old
+    desc: Old code
+    if: {type: text, substr: int old}
+  - id: test/patched::new
+    desc: New code
+    if: {type: text, substr: int new}
+composite_rules:
+  - id: test/patched::both
+    desc: New code beside old
+    all: [{id: test/patched::old}, {id: test/patched::new}]
+"#,
+        )
+        .unwrap();
+        let rules = crate::capabilities::CapabilityMapper::from_yaml(&rules).unwrap();
+        crate::Engine::from_rules(Arc::new(rules))
+    }
+
+    pub(in crate::analyzers) fn finding_ids(file: &FileAnalysis) -> Vec<String> {
+        let mut ids: Vec<_> = file.findings.iter().map(|f| f.id.to_string()).collect();
+        ids.sort();
+        ids
+    }
 
     fn analyze(diff: &str) -> AnalysisReport {
         GenericAnalyzer::new(FileType::Text)
@@ -219,6 +304,130 @@ mod tests {
         let digest = |text: &str| crate::leaves::digest(text.as_bytes());
         assert_eq!(sha("int a;\nint z;\n"), digest("int a;\nint b;\nint z;\n"));
         assert_eq!(sha("other\n"), digest("int a;\nint b;\n"), "the fragment");
+    }
+
+    /// Old code is context: it can complete a finding but not make one.
+    #[test]
+    fn findings_on_a_whole_file_need_an_added_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.c"), "int old;\nint a;\nint z;\n").unwrap();
+        let ids = |added: &str, whole: bool| {
+            let diff = format!("--- a/x.c\n+++ b/x.c\n@@ -2 +2,2 @@\n int a;\n+int {added};\n");
+            let mut input =
+                AnalysisInput::new(Path::new("x.patch"), diff.as_bytes(), FileType::Text);
+            let trees = [dir.path().to_path_buf()];
+            input.trees = if whole { &trees } else { &[] };
+            let report = GenericAnalyzer::new(FileType::Text)
+                .with_engine(old_and_new_rules())
+                .analyze_input(&input)
+                .unwrap();
+            finding_ids(&report.files[0])
+        };
+        assert_eq!(ids("b", true), [""; 0], "the original's own code");
+        assert_eq!(
+            ids("new", true),
+            ["test/patched::both", "test/patched::new"]
+        );
+        assert_eq!(ids("new", false), ["test/patched::new"], "no original");
+    }
+
+    /// Old code can use up a matcher's places, or change how a line parses.
+    #[test]
+    fn a_fragment_vouches_for_what_it_shows() {
+        let whole = |original: &[u8]| {
+            filefacts::patched_files(b"--- a/x.c\n+++ b/x.c\n@@ -2 +2,2 @@\n int a;\n+int b;\n")[0]
+                .apply(original)
+                .unwrap()
+        };
+        let engine = old_and_new_rules();
+        let host = Host {
+            file_type: FileType::Text,
+            depth: 1,
+            engine: &engine,
+            cancellation: None,
+        };
+        let mut fragment = FileAnalysis::default();
+        for (id, crit) in [
+            ("test/patched::old", Criticality::Notable),
+            ("test/patched::shell", Criticality::Suspicious),
+        ] {
+            let mut finding = Finding::structural(id.to_owned(), String::new(), 1.0);
+            finding.crit = crit;
+            finding.evidence = vec![Evidence::default().with_offset(7)];
+            fragment.findings.push(finding);
+        }
+        let read = |original: &[u8]| {
+            host.analyze(&whole(original), Some(&fragment), "x.patch!!x.c", 1)
+                .unwrap()
+                .remove(0)
+        };
+        let file = read(b"int old;\nint a;\n");
+        assert_eq!(
+            finding_ids(&file),
+            ["test/patched::old", "test/patched::shell"]
+        );
+        let shell = file.findings.iter().find(|f| f.id == "test/patched::shell");
+        assert_eq!(shell.unwrap().evidence[0].byte_offset(), None, "not here");
+        let file = read(b"int z;\nint a;\n");
+        assert_eq!(
+            finding_ids(&file),
+            ["test/patched::shell"],
+            "worth a second view"
+        );
+    }
+
+    /// Two files of one patch are one change; two patches are not.
+    #[test]
+    fn the_files_of_one_patch_are_read_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules.yaml");
+        std::fs::write(
+            &rules,
+            r#"
+defaults: {for: [c], platforms: [unix], crit: notable}
+traits:
+  - id: test/joined::left
+    desc: Left code
+    if: {type: text, substr: int left}
+  - id: test/joined::right
+    desc: Right code
+    if: {type: text, substr: int right}
+  - id: test/joined::patch
+    desc: Patch header
+    for: [text]
+    if: {type: text, substr: "+++ b/"}
+composite_rules:
+  - id: test/joined::both
+    desc: One change adds both
+    for: [text, c]
+    scope: archive
+    all: [{id: test/joined::patch}, {id: test/joined::left}, {id: test/joined::right}]
+"#,
+        )
+        .unwrap();
+        let rules = crate::capabilities::CapabilityMapper::from_yaml(&rules).unwrap();
+        let engine = crate::Engine::from_rules(Arc::new(rules));
+        let adds = |name: &str, line: &str| {
+            format!("--- a/{name}\n+++ b/{name}\n@@ -1 +1,2 @@\n int a;\n+{line}\n")
+        };
+        let joined = |diff: &str| {
+            GenericAnalyzer::new(FileType::Text)
+                .with_engine(engine.clone())
+                .analyze_input(&AnalysisInput::new(
+                    Path::new("fix.patch"),
+                    diff.as_bytes(),
+                    FileType::Text,
+                ))
+                .unwrap()
+                .findings
+                .iter()
+                .any(|finding| finding.id == "test/joined::both")
+        };
+        let left = adds("l.c", "int left;");
+        assert!(joined(&(left.clone() + &adds("r.c", "int right;"))));
+        assert!(!joined(&left));
+        let context = "--- a/r.c\n+++ b/r.c\n@@ -1 +1,2 @@\n int right;\n+int b;\n";
+        assert!(!joined(&(left + context)), "old code is not the change");
     }
 
     #[test]

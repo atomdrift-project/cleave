@@ -609,9 +609,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1805,7 +1805,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.6.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#d47cbe8556cbb9665e9e4d8f6da65c9b943a3b36"
+source = "git+https://github.com/atomdrift-project/filefacts.git#dac6e035bb5f5027d5d087ad4be1d15bb8c575aa"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -5271,7 +5271,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#d47cbe8556cbb9665e9e4d8f6da65c9b943a3b36"
+source = "git+https://github.com/atomdrift-project/filefacts.git#dac6e035bb5f5027d5d087ad4be1d15bb8c575aa"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6461,7 +6461,7 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 [[package]]
 name = "xz2"
 version = "0.1.7"
-source = "git+https://github.com/atomdrift-project/filefacts.git#d47cbe8556cbb9665e9e4d8f6da65c9b943a3b36"
+source = "git+https://github.com/atomdrift-project/filefacts.git#dac6e035bb5f5027d5d087ad4be1d15bb8c575aa"
 dependencies = [
  "liblzma",
 ]

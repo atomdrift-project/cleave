@@ -1463,13 +1463,19 @@ fn declarator_identifier(
             .map(str::to_string)
             .filter(|n| !n.is_empty());
     }
-    if let Some(inner) = node.child_by_field_name("declarator")
-        && let Some(name) = declarator_identifier(&inner, source, depth + 1)
+    let declarator = node.child_by_field_name("declarator");
+    if let Some(inner) = &declarator
+        && let Some(name) = declarator_identifier(inner, source, depth + 1)
     {
         return Some(name);
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
+        // Searched above. Searching it again at every level doubles the work
+        // per level, and `*****/` left of a cut comment nests dozens deep.
+        if Some(child) == declarator {
+            continue;
+        }
         if let Some(name) = declarator_identifier(&child, source, depth + 1) {
             return Some(name);
         }

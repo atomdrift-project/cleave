@@ -1197,3 +1197,20 @@ fn edge_js_csharp_body_becomes_a_csharp_view() {
         .expect("C# view");
     assert_eq!(view.file_type, "csharp");
 }
+
+/// A patch shows a file from the middle, often from inside a banner comment.
+/// The `*****/` that is left parses as nested pointer declarators with no
+/// name; searching them must take time linear in the depth.
+#[test]
+fn nameless_nested_declarators_are_searched_once() {
+    let source = format!(
+        "    POSSIBILITY OF SUCH DAMAGE.\n\\{}/\n\nint after(void) {{\n    return 1;\n}}\n",
+        "*".repeat(77)
+    );
+    let analyzer = UnifiedSourceAnalyzer::for_file_type(&FileType::C)
+        .unwrap()
+        .with_engine(crate::Engine::empty());
+    let started = std::time::Instant::now();
+    analyzer.analyze_source(std::path::Path::new("fragment.cpp"), &source);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}

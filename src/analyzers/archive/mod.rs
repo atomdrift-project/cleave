@@ -65,7 +65,7 @@ const MAX_ARCHIVE_PATH_TRAVERSAL_EVIDENCE: usize = 10;
 /// Give container-owned findings an explicit archive-root location. An
 /// absent/value/offset-only location otherwise becomes the empty scope key,
 /// which can let `scope: archive` join it to evidence from unrelated members.
-fn locate_archive_root_findings(findings: &mut [Finding]) {
+pub(super) fn locate_archive_root_findings(findings: &mut [Finding]) {
     for finding in findings {
         for evidence in &mut finding.evidence {
             match evidence.location.as_deref() {

@@ -10,6 +10,25 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// Whether a hex check's location pins it to a slice small enough that
+/// sweeping the whole file for its atoms would do strictly more work than
+/// the check itself (`offset`, a bounded `offset_range`, `section_offset*`).
+///
+/// A range from a fixed start to the end of the file (`offset_range:
+/// [0, null]`, `[4096, null]`) pins nothing: left out of the gate, each such
+/// trait swept the rest of every binary for itself. Across a 327-file folder
+/// the 59 slowest of them spent 8 s that way, as much as every `section:`
+/// hex trait together, and mostly for an atom the file does not hold. A
+/// negative start counts from the end of the file, and is a slice.
+fn pins_a_slice(
+    offset: Option<i64>,
+    offset_range: Option<(i64, Option<i64>)>,
+    section_offset: bool,
+) -> bool {
+    let to_end_of_file = matches!(offset_range, Some((start, None)) if start >= 0);
+    offset.is_some() || (offset_range.is_some() && !to_end_of_file) || section_offset
+}
+
 /// Index for fast batched `Condition::Hex` candidate gating.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct HexMatchIndex {
@@ -42,14 +61,11 @@ impl HexMatchIndex {
             let Condition::Hex(q) = &trait_def.r#if else {
                 continue;
             };
-            // Pinned hex checks (`offset`, `offset_range`, `section_offset*`)
-            // already inspect a tiny fixed slice in nanoseconds; scanning the
-            // whole file for their atoms would do strictly more work.
-            if q.offset.is_some()
-                || q.offset_range.is_some()
-                || q.section_offset.is_some()
-                || q.section_offset_range.is_some()
-            {
+            if pins_a_slice(
+                q.offset,
+                q.offset_range,
+                q.section_offset.is_some() || q.section_offset_range.is_some(),
+            ) {
                 continue;
             }
             let Some(atoms) =
@@ -108,6 +124,17 @@ impl HexMatchIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_range_to_the_end_of_the_file_is_gated() {
+        assert!(!pins_a_slice(None, None, false));
+        assert!(!pins_a_slice(None, Some((0, None)), false));
+        assert!(!pins_a_slice(None, Some((4096, None)), false));
+        assert!(pins_a_slice(None, Some((-1024, None)), false));
+        assert!(pins_a_slice(None, Some((0, Some(512))), false));
+        assert!(pins_a_slice(Some(0), None, false));
+        assert!(pins_a_slice(None, Some((0, None)), true));
+    }
 
     #[test]
     fn overlapping_hex_atoms_cross_chunk_boundaries() -> anyhow::Result<()> {

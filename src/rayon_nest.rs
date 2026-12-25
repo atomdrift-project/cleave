@@ -443,6 +443,13 @@ pub(crate) fn on_dedicated_pool() -> bool {
     DEDICATED_POOL.with(Cell::get)
 }
 
+/// Mark the calling thread as a worker of a pool that serves one top-level
+/// analysis: every thread of such a pool may fan out, since all of the
+/// pool's work is that analysis's. Meant for the pool's start handler.
+pub(crate) fn mark_dedicated_pool_thread() {
+    DEDICATED_POOL.with(|flag| flag.set(true));
+}
+
 pub(crate) fn on_isolated_leaf_pool() -> bool {
     ISOLATED_LEAF_POOL.with(Cell::get)
 }
@@ -484,6 +491,200 @@ pub(crate) fn with_isolated_leaf_pool<T: Send>(
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })
+}
+
+/// The single-thread pools a container's light members are analysed on, one
+/// member to a pool.
+///
+/// On the scan pool a member waiting in one of its own `join`s takes whatever
+/// job is at hand and cannot return to its own work until that job ends. A
+/// 9 KB script of an APK was 2.8 s under a nested bundle's walk, twelve such
+/// waits deep on one worker's stack, and the archive's last members began
+/// only as that stack unwound, 1 s after the pool had gone idle. A pool of
+/// one thread runs a member to its end, its `join`s plain calls.
+///
+/// A pool is held for one member at a time, which shares the pools among the
+/// containers walked at once and bounds the light members in analysis by the
+/// pools there are. They are kept for the process: a thread's regex scratch
+/// and compiled queries are warm for the next member.
+///
+/// A pool coming back goes to whoever has waited longest. Left for the
+/// first to ask, it went back to the thread returning it, which asks again
+/// at once for its container's next member: a bundle met while two larger
+/// containers held every pool had none until one of them ran out of
+/// members, a third of a second later, and its largest member, begun then,
+/// was the last of the whole file to end.
+///
+/// Among those waiting, the member of the most deeply nested container goes
+/// first. A container is not done with its members:
+/// its own passes over them follow on one thread, and then its parent's
+/// over everything. Served in turn with its parent's 9,600 members, a
+/// bundle inside an APK ended its 5,000 last of all, and its passes (0.2 s)
+/// and then the APK's (1.2 s) ran one after the other with the pool idle;
+/// served first, a nested container's passes run while its parent still
+/// has members to analyse.
+struct SoloPools {
+    state: std::sync::Mutex<SoloState>,
+    /// The most pools there may be.
+    cap: usize,
+}
+
+#[derive(Default)]
+struct SoloState {
+    /// Empty while anyone waits.
+    idle: Vec<rayon::ThreadPool>,
+    /// Pools there are, idle or lent.
+    built: usize,
+    /// Those waiting for a pool, the longest first, each with the depth of
+    /// the container whose member it holds.
+    waiting: std::collections::VecDeque<(usize, std::sync::mpsc::SyncSender<rayon::ThreadPool>)>,
+}
+
+impl SoloState {
+    /// Whoever is next in line: the deepest, and of those the one that has
+    /// waited longest.
+    fn next_waiting(&mut self) -> Option<std::sync::mpsc::SyncSender<rayon::ThreadPool>> {
+        let deepest = self.waiting.iter().map(|&(depth, _)| depth).max()?;
+        let at = self
+            .waiting
+            .iter()
+            .position(|&(depth, _)| depth == deepest)?;
+        self.waiting.remove(at).map(|(_, give)| give)
+    }
+}
+
+/// A pool lent to one member, returned when dropped.
+struct Solo<'a> {
+    pool: Option<rayon::ThreadPool>,
+    pools: &'a SoloPools,
+}
+
+impl Drop for Solo<'_> {
+    fn drop(&mut self) {
+        let Some(mut pool) = self.pool.take() else {
+            return;
+        };
+        let mut state = self.pools.lock();
+        // A waiter's channel has room for the one pool it is sent, so
+        // nothing blocks under the lock.
+        while let Some(next) = state.next_waiting() {
+            match next.send(pool) {
+                Ok(()) => return,
+                // It stopped waiting.
+                Err(std::sync::mpsc::SendError(back)) => pool = back,
+            }
+        }
+        state.idle.push(pool);
+    }
+}
+
+impl SoloPools {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::default(),
+            cap,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SoloState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// An idle pool, a new one while there is room, or else one that comes
+    /// back, in turn among the members of containers nested `depth` deep.
+    /// `None` when one had to be built and could not be.
+    fn take(&self, depth: usize) -> Option<Solo<'_>> {
+        let lent = |pool| Solo {
+            pool: Some(pool),
+            pools: self,
+        };
+        let mut state = self.lock();
+        if let Some(pool) = state.idle.pop() {
+            return Some(lent(pool));
+        }
+        if state.built >= self.cap {
+            let (give, given) = std::sync::mpsc::sync_channel(1);
+            state.waiting.push_back((depth, give));
+            drop(state);
+            return given.recv().ok().map(lent);
+        }
+        state.built += 1;
+        drop(state);
+        // The stack of a scan pool thread, so that a member has the room
+        // here it has there.
+        let built = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(256 * 1024 * 1024)
+            .thread_name(|_| "member-solo".into())
+            .start_handler(|_| {
+                crate::leaf_affinity::apply();
+                DEDICATED_POOL.with(|flag| flag.set(true));
+                ISOLATED_LEAF_POOL.with(|flag| flag.set(true));
+            })
+            .build();
+        match built {
+            Ok(pool) => Some(lent(pool)),
+            Err(error) => {
+                tracing::warn!(%error, "no thread for a member's pool; analysed without one");
+                let mut state = self.lock();
+                state.built -= 1;
+                // Those who wait counted on this pool among the ones to
+                // come back: they go without, as this member does.
+                let waiting = std::mem::take(&mut state.waiting);
+                drop(state);
+                drop(waiting);
+                None
+            }
+        }
+    }
+
+    /// Run `work`, a member of a container nested `depth` deep, on one of
+    /// the pools, or here when none can be had.
+    fn run<T: Send>(&self, depth: usize, work: impl FnOnce() -> T + Send) -> T {
+        match self.take(depth) {
+            Some(solo) => match &solo.pool {
+                Some(pool) => pool.install(work),
+                None => work(),
+            },
+            None => work(),
+        }
+    }
+}
+
+/// The process's solo pools (`CLEAVE_MEMBER_SOLO_POOLS`, 0 for none), as
+/// many as the pool first asked from has threads: the members they take are
+/// the ones that pool would have run.
+fn solo_pools() -> Option<&'static SoloPools> {
+    static POOLS: std::sync::OnceLock<Option<SoloPools>> = std::sync::OnceLock::new();
+    POOLS
+        .get_or_init(|| {
+            let cap = crate::env::parse::<usize>("CLEAVE_MEMBER_SOLO_POOLS")
+                .unwrap_or_else(rayon::current_num_threads);
+            (cap > 0).then(|| SoloPools::new(cap))
+        })
+        .as_ref()
+}
+
+/// How many threads should hand `members` light members to the solo pools,
+/// or 0 to leave them on this pool: a leaf's pool is its own already, and on
+/// a small pool the extra threads cost more than a member's wait does.
+pub(crate) fn solo_crew(members: usize) -> usize {
+    if members == 0 || on_isolated_leaf_pool() || rayon::current_num_threads() < 32 {
+        return 0;
+    }
+    solo_pools().map_or(0, |pools| members.min(pools.cap))
+}
+
+/// Analyse one light member of a container nested `depth` deep on a solo
+/// pool (see [`SoloPools`]), waiting for one to be free. Not for a pool's
+/// worker, which would wait asleep.
+pub(crate) fn on_solo_pool<T: Send>(depth: usize, work: impl FnOnce() -> T + Send) -> T {
+    match solo_pools() {
+        Some(pools) => pools.run(depth, work),
+        None => work(),
+    }
 }
 
 fn serial_traits_forced() -> bool {
@@ -662,6 +863,101 @@ pub(crate) fn inner_work_parallel() -> bool {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// A member on a solo pool has the pool's one thread to itself, and the
+    /// pool goes to the next member: with one pool, two members sent at
+    /// once run one after the other on the same thread.
+    #[test]
+    fn a_solo_pool_runs_one_member_at_a_time_and_is_lent_again() {
+        let pools = SoloPools::new(1);
+        let running = std::sync::atomic::AtomicUsize::new(0);
+        let member = || {
+            pools.run(0, || {
+                assert!(on_isolated_leaf_pool());
+                assert_eq!(rayon::current_num_threads(), 1);
+                assert_eq!(running.fetch_add(1, Ordering::SeqCst), 0, "one at a time");
+                let (a, b) = rayon::join(
+                    || std::thread::current().id(),
+                    || std::thread::current().id(),
+                );
+                assert_eq!(a, b, "a join here is two calls");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                running.fetch_sub(1, Ordering::SeqCst);
+                a
+            })
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(member);
+            let second = scope.spawn(member);
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(first, second, "the one pool served both");
+        assert_ne!(first, std::thread::current().id());
+        assert_eq!(pools.lock().built, 1);
+        assert_eq!(pools.lock().idle.len(), 1);
+    }
+
+    /// A member's panic leaves its pool for the next.
+    #[test]
+    #[allow(clippy::panic)] // The panic is the case.
+    fn a_solo_pool_comes_back_from_a_panic() {
+        let pools = SoloPools::new(1);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pools.run(0, || panic!("member"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(pools.run(0, || 7), 7);
+    }
+
+    /// A pool coming back goes to the one waiting for it, not to the next
+    /// to ask: the thread returning it asks again at once.
+    #[test]
+    fn a_solo_pool_coming_back_goes_to_the_longest_waiter() {
+        let pools = SoloPools::new(1);
+        let order = std::sync::Mutex::new(Vec::new());
+        let held = pools.take(0);
+        assert!(held.is_some());
+        std::thread::scope(|scope| {
+            scope.spawn(|| pools.run(0, || order.lock().unwrap().push("waited")));
+            while pools.lock().waiting.is_empty() {
+                std::thread::yield_now();
+            }
+            drop(held);
+            pools.run(0, || order.lock().unwrap().push("asked after"));
+        });
+        assert_eq!(*order.lock().unwrap(), ["waited", "asked after"]);
+        assert_eq!(pools.lock().idle.len(), 1);
+    }
+
+    /// Among those waiting, a member of the more deeply nested container
+    /// is served first, however long the others have waited; those of one
+    /// depth keep their turn.
+    #[test]
+    fn a_solo_pool_coming_back_goes_to_the_deepest_waiter() {
+        let pools = SoloPools::new(1);
+        let order = std::sync::Mutex::new(Vec::new());
+        let held = pools.take(0);
+        assert!(held.is_some());
+        std::thread::scope(|scope| {
+            for (waiters, depth, name) in [
+                (1, 0, "outer"),
+                (2, 2, "inner"),
+                (3, 1, "middle"),
+                (4, 2, "inner, later"),
+            ] {
+                let (pools, order) = (&pools, &order);
+                scope.spawn(move || pools.run(depth, || order.lock().unwrap().push(name)));
+                while pools.lock().waiting.len() < waiters {
+                    std::thread::yield_now();
+                }
+            }
+            drop(held);
+        });
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["inner", "inner, later", "middle", "outer"]
+        );
+    }
 
     #[test]
     fn isolated_leaf_workers_keep_nested_work_on_the_same_pool() {

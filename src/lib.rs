@@ -113,6 +113,9 @@ mod scan_mem_gate;
 // Adaptive nested rayon: serial member-inner joins when 2+ top-level files share the pool.
 mod rayon_nest;
 
+// One build of each lazily built index, however many workers ask first.
+mod build_once;
+
 /// This crate's version, captured from `Cargo.toml` at compile time.
 ///
 /// Exposed so a binary that links cleave as a library can read the cleave
@@ -123,26 +126,32 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Recommended jemalloc configuration for any binary that runs cleave's
 /// analysis over a sustained workload.
 ///
-/// Without it, a long-running analysis exhausts `vm.max_map_count` and dies:
-/// `mmap` starts returning `ENOMEM`, Rust's allocator gets a null back and
+/// What it guards against is `vm.max_map_count`: past that many mappings
+/// `mmap` returns `ENOMEM`, Rust's allocator gets a null back and
 /// `handle_alloc_error` aborts with `memory allocation of N bytes failed` — a
 /// message that reads like OOM but is not.
 ///
-/// Two settings together bound the mapping count, and neither suffices alone:
+/// Address space is retained (jemalloc's default on 64-bit Linux, left as it
+/// is). The arenas then grow by a few large mappings and hand freed pages
+/// back with `madvise`, which leaves the mappings whole. With `retain:false`,
+/// as this once was, every extent is a mapping of its own, made and trimmed
+/// one system call at a time under the address-space lock every thread
+/// shares. Measured on a 64-core Linux 6.18 host with heuristic overcommit:
 ///
-/// - `retain:false`. jemalloc defaults it to `true` on 64-bit Linux, where a
-///   freed extent keeps its address space and is decommitted with
-///   `mprotect(PROT_NONE)` rather than unmapped. Every decommit splits a VMA.
-/// - A long `muzzy_decay_ms`. With retain off, jemalloc unmaps freed extents
-///   and re-mmaps small ones, so live extents scatter into separate VMAs
-///   instead. Purging rarely lets them be reused in place.
+/// - 4,248 files, 2.3 GB: 362,128 mappings and still rising at 91 s without
+///   retention — a third of the default 1,048,576 ceiling — against a peak
+///   of 8,227 and 78 s with it, at the same peak RSS.
+/// - 327 files, 229 MB: 174,031 `mmap` and 166,637 `munmap` calls and 46,000
+///   mappings in 6.8 s, against 6,691, 5,926 and 6,800 in 6.3 s.
 ///
-/// Under sustained archive-heavy load an unconfigured worker reaches the
-/// default 1,048,576-mapping ceiling within minutes. Never purging muzzy pages
-/// (`-1`) keeps the count lowest but lets RSS climb toward the peak working
-/// set; purging every minute reintroduces the unmap/remap churn. Ten minutes
-/// holds the mapping count on a plateau with steady RSS. The plateau moves
-/// with load, so size the ceiling for the busy case.
+/// Under strict overcommit (`vm.overcommit_memory=2`) jemalloc decommits a
+/// retained extent by remapping it, and every decommit splits a mapping:
+/// such a host wants `retain:false` (`_RJEM_MALLOC_CONF=retain:false`), with
+/// the long `muzzy_decay_ms` below to keep unmapped extents from scattering.
+///
+/// Never purging muzzy pages (`-1`) keeps the mapping count lowest but lets
+/// RSS climb toward the peak working set; purging every minute brings back
+/// the churn. Ten minutes holds both steady.
 ///
 /// Four arenas suit a bounded analysis pool and avoid multiplying dirty extents
 /// across jemalloc's CPU-scaled default; one-second dirty decay returns
@@ -176,7 +185,7 @@ pub const JEMALLOC_CONF: &std::ffi::CStr =
 /// See the Apple-gated definition above.
 #[cfg(not(target_vendor = "apple"))]
 pub const JEMALLOC_CONF: &std::ffi::CStr =
-    c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:600000,retain:false,background_thread:true";
+    c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:600000,background_thread:true";
 
 // Re-export commonly used types at crate root
 use analyzers::FileTypeExt;
@@ -480,15 +489,16 @@ pub struct AnalysisOptions {
     /// cache key.
     pub skip_predicate: Option<SkipPredicate>,
     /// Optional caller-supplied observer, told the report file type of each
-    /// archive member as its analysis begins: on whichever worker analyzes
-    /// it, once per member, so a type is named as often as it occurs. Lets a
-    /// caller ready what it keeps per type (the model that scores members of
-    /// that type) while the rest of the archive is analyzed. A member served
-    /// from a cache is not named. Not part of the analysis cache key.
+    /// analyzed file once it is detected, and of each archive member as its
+    /// analysis begins: on whichever worker analyzes it, once per file or
+    /// member, so a type is named as often as it occurs. Lets a caller ready
+    /// what it keeps per type (the model that scores files of that type)
+    /// while the analysis runs. A file or member served from a cache may not
+    /// be named. Not part of the analysis cache key.
     pub member_types: Option<MemberTypes>,
 }
 
-/// Caller-supplied observer of archive member types (see
+/// Caller-supplied observer of file and archive member types (see
 /// [`AnalysisOptions::member_types`]). `Arc` so it is cheap to share across
 /// the rayon fan-out. A newtype so [`AnalysisOptions`] can keep deriving
 /// `Debug`.
@@ -606,6 +616,71 @@ impl Default for PhaseTracker {
     fn default() -> Self {
         Self::new()
     }
+}
+
+thread_local! {
+    /// The tracker of the scan file this thread is analyzing or reporting.
+    static CURRENT_PHASE: std::cell::RefCell<Option<PhaseTracker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes a tracker the calling thread's [`PhaseTracker::current`] until
+/// dropped, then restores the one before it.
+pub(crate) struct CurrentPhase(Option<PhaseTracker>);
+
+impl CurrentPhase {
+    pub(crate) fn enter(tracker: PhaseTracker) -> Self {
+        Self(CURRENT_PHASE.with(|current| current.replace(Some(tracker))))
+    }
+}
+
+impl Drop for CurrentPhase {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        CURRENT_PHASE.with(|current| *current.borrow_mut() = previous);
+    }
+}
+
+impl PhaseTracker {
+    /// The tracker of the file a scan ([`scan_directory`], [`scan_paths`],
+    /// [`scan_files`]) is analyzing on the calling thread, from the start of
+    /// that file's analysis to the end of its [`ScanEvent::File`] callback:
+    /// a callback that goes on to work on the report names its own stages
+    /// here, so [`in_flight`] says what the file is waiting for. `None` on
+    /// any other thread.
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        CURRENT_PHASE.with(|current| current.borrow().clone())
+    }
+}
+
+/// One analysis in flight: a labeled [`PhaseTracker`] still held.
+#[derive(Debug, Clone)]
+pub struct InFlight {
+    /// The tracker's label: for a scan's file, its path.
+    pub label: String,
+    /// The stage it is in; empty before the first is named.
+    pub phase: String,
+    /// How long it has been in that stage.
+    pub phase_elapsed: std::time::Duration,
+    /// How long since it began.
+    pub elapsed: std::time::Duration,
+}
+
+/// Every analysis in flight, longest-running first: what a caller reports
+/// when a scan seems to sit still. One pass over the registry; cheap enough
+/// to ask every second.
+#[must_use]
+pub fn in_flight() -> Vec<InFlight> {
+    snapshot_active_phases()
+        .into_iter()
+        .map(|(label, phase, phase_elapsed, elapsed)| InFlight {
+            label,
+            phase,
+            phase_elapsed,
+            elapsed,
+        })
+        .collect()
 }
 
 /// Snapshot row for one in-flight analysis: (label, phase name, time in

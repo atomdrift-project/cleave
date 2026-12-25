@@ -217,14 +217,18 @@ impl AnalysisReport {
         // Sort key: deepest wrappers first, so findings propagate level by
         // level — a child merges into its immediate wrapper before that
         // wrapper is itself merged (as a child) into the next level up.
-        let level_of = |file: &FileAnalysis| (file.depth, wrapper_delimiter_count(&file.path));
-        let mut child_indices: Vec<usize> = self
+        // Read once per file: a key the sort recomputes counts the path's
+        // delimiters at every comparison.
+        let levels: Vec<(u32, usize)> = self
             .files
             .iter()
-            .enumerate()
-            .filter_map(|(idx, _)| parents[idx].map(|_| idx))
+            .map(|file| (file.depth, wrapper_delimiter_count(&file.path)))
             .collect();
-        child_indices.sort_by_key(|&idx| std::cmp::Reverse(level_of(&self.files[idx])));
+        let mut child_indices: Vec<usize> = (0..self.files.len())
+            .filter(|&idx| parents[idx].is_some())
+            .collect();
+        child_indices.sort_by_key(|&idx| std::cmp::Reverse(levels[idx]));
+        let parallel = self.files.len() >= 32 && crate::rayon_nest::inner_work_parallel();
 
         // Merge one level at a time, batching every child of the same parent
         // into a single extend + dedupe. The per-child variant re-deduplicated
@@ -238,64 +242,50 @@ impl AnalysisReport {
         // strictly below its children's), so flushing at level boundaries
         // preserves the propagation order.
         let mut changed = FxHashSet::default();
-        let mut pending: FxHashMap<usize, Vec<Finding>> = FxHashMap::default();
         let mut i = 0;
         while i < child_indices.len() {
-            let level = level_of(&self.files[child_indices[i]]);
-            while i < child_indices.len() {
-                let child_idx = child_indices[i];
-                if level_of(&self.files[child_idx]) != level {
-                    break;
-                }
-                i += 1;
-                let Some(parent_idx) = parents[child_idx] else {
-                    continue;
-                };
-                if parent_idx == child_idx || self.files[child_idx].findings.is_empty() {
-                    continue;
-                }
+            let level = levels[child_indices[i]];
+            let end = i + child_indices[i..]
+                .iter()
+                .take_while(|&&idx| levels[idx] == level)
+                .count();
+            let givers: Vec<(usize, usize)> = child_indices[i..end]
+                .iter()
+                .filter_map(|&child_idx| Some((child_idx, parents[child_idx]?)))
+                .filter(|&(child_idx, parent_idx)| {
+                    parent_idx != child_idx && !self.files[child_idx].findings.is_empty()
+                })
+                .collect();
+            i = end;
 
-                // Stamp the inherited copies with the child's file id so consumers
-                // can tell a wrapper finding bubbled up from a member (and from which
-                // one), and de-duplicate the view by attributing it to its origin.
-                // Preserve any deeper `src` already set (a finding inherited through
-                // several wrapper layers keeps pointing at where it was located).
-                let child_id = self.files[child_idx].id;
-                pending.entry(parent_idx).or_default().extend(
-                    self.files[child_idx].findings.iter().cloned().map(|mut f| {
-                        f.src.get_or_insert(child_id);
-                        // Precomputed emission spans are member-local byte
-                        // offsets; on the wrapper they are as meaningless as
-                        // `archive:`-located evidence (which the span
-                        // derivation filters out). Carrying them up unioned
-                        // child offsets into the wrapper's spans and evicted
-                        // its own under the span cap.
-                        f.precomputed_spans = None;
-                        // Same reasoning for raw evidence: stamp inherited
-                        // locations `archive:`-prefixed (as the fold rollup
-                        // does), so the wrapper's span derivation skips them
-                        // instead of emitting child byte offsets as wrapper
-                        // spans.
-                        for ev in &mut f.evidence {
-                            match &ev.location {
-                                None => ev.location = Some("archive:member".to_string()),
-                                Some(loc) if !loc.starts_with("archive:") => {
-                                    ev.location = Some(format!("archive:member:{loc}"));
-                                }
-                                _ => {}
-                            }
-                        }
-                        f
-                    }),
-                );
+            // A level's children are read, never written, until its flush:
+            // their copies are made side by side and handed over in the
+            // order the children stand in. One thread copied a 10,400-member
+            // APK's findings for 0.1 s of the 0.5 s this pass took, with the
+            // scan's other threads idle.
+            let copies: Vec<Vec<Finding>> = if parallel && givers.len() >= 32 {
+                use rayon::prelude::*;
+                givers
+                    .par_iter()
+                    .map(|&(child_idx, _)| inherited_copies(&self.files[child_idx]))
+                    .collect()
+            } else {
+                givers
+                    .iter()
+                    .map(|&(child_idx, _)| inherited_copies(&self.files[child_idx]))
+                    .collect()
+            };
+            let mut pending: FxHashMap<usize, Vec<Finding>> = FxHashMap::default();
+            for (&(_, parent_idx), copies) in givers.iter().zip(copies) {
+                pending.entry(parent_idx).or_default().extend(copies);
                 changed.insert(parent_idx);
             }
             // Flush the level: one extend + one dedupe per parent, however many
             // children contributed.
-            for (parent_idx, findings) in pending.drain() {
+            for (parent_idx, findings) in pending {
                 let parent = &mut self.files[parent_idx];
                 parent.findings.extend(findings);
-                dedupe_finding_list(&mut parent.findings);
+                dedupe_finding_list(&mut parent.findings, parallel);
             }
         }
 
@@ -1130,11 +1120,20 @@ impl AnalysisReport {
             }
         }
 
-        for file in &mut self.files {
+        // Each file's formula, summary and output order read that file alone.
+        // One thread took 0.25 s here over a 10,400-member APK, with nothing
+        // else in the scan left to run beside it.
+        let settle = |file: &mut FileAnalysis| {
             file.strip_source_fields();
             Self::refresh_formula(file);
             file.compute_summary();
             sort_for_output(file);
+        };
+        if self.files.len() >= 32 && crate::rayon_nest::inner_work_parallel() {
+            use rayon::prelude::*;
+            self.files.par_iter_mut().for_each(settle);
+        } else {
+            self.files.iter_mut().for_each(settle);
         }
 
         // Compute report summary and merge metadata into it

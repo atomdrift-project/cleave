@@ -38,6 +38,26 @@ pub(crate) struct ElfAnalyzer {
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
+/// An ELF's structural analysis up to where its embedded children join it
+/// ([`ElfAnalyzer::draft_ahead`]).
+#[derive(Debug)]
+pub(crate) struct ElfDraft {
+    report: AnalysisReport,
+    /// What the children are followed by; `None` for bytes that are not an
+    /// ELF, whose report is complete.
+    rest: Option<DraftRest>,
+}
+
+#[derive(Debug)]
+struct DraftRest {
+    start: std::time::Instant,
+    tools_used: Vec<String>,
+    /// The finding that the string limits were hit, when they were.
+    truncated: Option<Finding>,
+    /// The code quoted in the host's strings, each piece a leaf.
+    layers: Vec<crate::types::FileAnalysis>,
+}
+
 impl ElfAnalyzer {
     /// Creates a new ELF analyzer with default configuration
     #[must_use]
@@ -102,6 +122,43 @@ impl ElfAnalyzer {
         precomputed_sha256: Option<&str>,
         ctx: &Ctx<'a>,
     ) -> AnalysisReport {
+        let draft = ctx
+            .take_elf_draft(data, logical_path, precomputed_sha256)
+            .unwrap_or_else(|| {
+                self.draft(logical_path, analysis_path, data, precomputed_sha256, ctx)
+            });
+        self.finish(draft, data, ctx)
+    }
+
+    /// Draft the analysis of the ELF `ctx` holds beside the wait for its
+    /// embedded children, and hold it for [`Self::analyze_elf_core`].
+    ///
+    /// The children and the YARA scan of a large binary outlast its parse:
+    /// on a 148 MB Node addon the parse was done at 1.4 s, the scan at 1.85 s
+    /// and the two embedded libraries at 2.3 s, and only then did this
+    /// analysis spend 0.45 s on the code quoted in the host's strings, which
+    /// reads none of them.
+    pub(crate) fn draft_ahead<'a>(
+        &self,
+        path: &Path,
+        data: &'a [u8],
+        precomputed_sha256: Option<&str>,
+        ctx: &Ctx<'a>,
+    ) {
+        let draft = self.draft(path, path, data, precomputed_sha256, ctx);
+        ctx.hold_elf_draft(path, precomputed_sha256, draft);
+    }
+
+    /// Everything of the structural analysis that reads the parse alone:
+    /// all but the embedded children, which [`Self::finish`] adds.
+    fn draft<'a>(
+        &self,
+        logical_path: &Path,
+        analysis_path: &Path,
+        data: &'a [u8],
+        precomputed_sha256: Option<&str>,
+        ctx: &Ctx<'a>,
+    ) -> ElfDraft {
         let start = std::time::Instant::now();
         let sha256 = precomputed_sha256
             .map(ToString::to_string)
@@ -116,7 +173,10 @@ impl ElfAnalyzer {
             architectures: None,
         };
         if !data.starts_with(b"\x7fELF") {
-            return AnalysisReport::new(target);
+            return ElfDraft {
+                report: AnalysisReport::new(target),
+                rest: None,
+            };
         }
 
         let mut report = AnalysisReport::new(target);
@@ -264,40 +324,12 @@ impl ElfAnalyzer {
                 .get_or_insert_with(Default::default),
         );
 
-        // Embedded ELF / PE images filefacts located (it skips core dumps,
-        // whose memory holds the images they ran), analyzed as children.
-        if !self.skip_embedded_scan {
-            let host_path = report.target.path.clone();
-            for image in
-                crate::analyzers::embedded_images::EmbeddedImage::from_values(parsed_values)
-            {
-                if self.is_cancelled() {
-                    break;
-                }
-                let Some(bytes) = image.bytes(data) else {
-                    continue;
-                };
-                if let Some(files) = crate::analyzers::utils::analyze_embedded_as_child(
-                    &bytes,
-                    &host_path,
-                    crate::analyzers::FileType::Elf,
-                    &image,
-                    self.engine.clone(),
-                    None, // YARA handled by child
-                    &report.analysis_gaps,
-                ) {
-                    report.files.extend(files);
-                }
-            }
-        }
-
         // Report string truncation if limits were hit
-        if self
+        let truncated = self
             .string_extractor
             .truncated
             .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            report.findings.push(Finding {
+            .then(|| Finding {
                 precomputed_spans: None,
                 src: None,
                 id: "metadata/strings-truncated".to_string().into(),
@@ -313,7 +345,6 @@ impl ElfAnalyzer {
                 source_file: None,
                 downgraded: false,
             });
-        }
         tools_used.push("stng".to_string());
 
         // Analyze embedded code in strings
@@ -325,6 +356,61 @@ impl ElfAnalyzer {
             Some(&crate::FileType::Elf),
             self.cancellation.as_deref(),
         );
+        ElfDraft {
+            report,
+            rest: Some(DraftRest {
+                start,
+                tools_used,
+                truncated,
+                layers,
+            }),
+        }
+    }
+
+    /// Complete a [`Self::draft`] with the embedded children of `data`: the
+    /// report's files are the children and then the layers quoted in its
+    /// strings, as when one pass made both.
+    fn finish<'a>(&self, draft: ElfDraft, data: &'a [u8], ctx: &Ctx<'a>) -> AnalysisReport {
+        let ElfDraft { mut report, rest } = draft;
+        let Some(DraftRest {
+            start,
+            tools_used,
+            truncated,
+            layers,
+        }) = rest
+        else {
+            return report;
+        };
+
+        // Embedded ELF / PE images filefacts located (it skips core dumps,
+        // whose memory holds the images they ran), analyzed as children.
+        if !self.skip_embedded_scan {
+            let images =
+                crate::analyzers::embedded_images::EmbeddedImage::from_values(ctx.parsed.values());
+            // Children analyzed beside the extraction are these, when the
+            // parse lists the images they were made from.
+            let files = match ctx.take_children(data, &report.target.path, &images) {
+                Some(ahead) => {
+                    for gap in ahead.gaps.iter() {
+                        report.analysis_gaps.record(gap);
+                    }
+                    ahead.files
+                }
+                None => crate::analyzers::utils::analyze_embedded_children(
+                    data,
+                    &report.target.path,
+                    crate::analyzers::FileType::Elf,
+                    &images,
+                    &self.engine,
+                    None, // YARA handled by child
+                    &report.analysis_gaps,
+                    &|| self.is_cancelled(),
+                ),
+            };
+            report.files.extend(files);
+        }
+
+        report.findings.extend(truncated);
         report.files.extend(layers);
 
         // Emit recursive-scan counters. Mirrors pe.rs — embedded
@@ -669,7 +755,7 @@ impl Analyzer for ElfAnalyzer {
         let ctx = match input.parsed_ctx {
             Some(ctx) => ctx,
             None => {
-                opened = input.open_ctx_with(self.engine.filefacts_options());
+                opened = input.open_ctx_beside_raw_gate(&self.engine, "elf");
                 &opened
             }
         };

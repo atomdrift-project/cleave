@@ -256,6 +256,67 @@ impl<'a> AnalysisInput<'a> {
         crate::analysis_context::AnalysisContext::open_with(options, self.path, self.data)
     }
 
+    /// Open a fresh context under `engine`'s options, sweeping the
+    /// raw-content gate of a native binary (`label`: `elf`, `pe`) beside the
+    /// parse when it is too large to get one within its evaluation.
+    ///
+    /// An embedded binary is opened here, not by the pipeline that sweeps a
+    /// top-level one: the two 35 MB libraries inside a 148 MB Go addon each
+    /// parsed for ~3 s on one thread and then swept themselves once per raw
+    /// regex, 39% of the cycles of the busiest quarter second of that file's
+    /// scan. The context holds the hits for the evaluation, as an archive's
+    /// large members hold theirs; presence only, so results are unchanged.
+    #[must_use]
+    pub(crate) fn open_ctx_beside_raw_gate(
+        &self,
+        engine: &crate::Engine,
+        label: &str,
+    ) -> crate::analysis_context::AnalysisContext<'a> {
+        let open = || self.open_ctx_with(engine.filefacts_options());
+        if self.data.len() <= crate::capabilities::RAW_GATE_MAX_BYTES
+            || !crate::rayon_nest::inner_work_parallel()
+        {
+            return open();
+        }
+        // The YARA scan reads the same bytes and nothing of the parse, and
+        // the evaluation ran it last: each of the two libraries above
+        // scanned for 0.3 s after everything else of its own was done, and
+        // their host's evaluation waited for them. Beside the parse, the
+        // evaluation takes it from the context (`Engine::
+        // evaluate_and_merge_findings_with_precomputed`), which scans for
+        // itself whenever these are not the bytes and buckets it wants.
+        use crate::analyzers::FileTypeExt;
+        let filters = self.file_type.yara_filetypes();
+        let yara = engine.yara().filter(|yara| yara.is_loaded()).filter(|_| {
+            crate::engine::yara_skip_reason(
+                &self.path.to_string_lossy(),
+                self.file_type,
+                self.data.len(),
+            )
+            .is_none()
+        });
+        let gate = || {
+            let rules = engine.rules();
+            let gate_type = rules.detect_file_type(label);
+            rules
+                .sweep_raw_gate(self.data, &gate_type)
+                .map(|hits| (gate_type, hits))
+        };
+        let (ctx, (scan, gate)) = rayon::join(open, || {
+            rayon::join(
+                || yara.map(|yara| yara.scan_bytes(self.data, Some(filters.as_slice()))),
+                gate,
+            )
+        });
+        if let Some(scan) = scan {
+            ctx.hold_yara(filters, scan);
+        }
+        if let Some((gate_type, hits)) = gate {
+            ctx.hold_raw_gate(gate_type, hits);
+        }
+        ctx
+    }
+
     /// Get SHA256 (computes if not already memoized).
     #[must_use]
     pub fn sha256(&self) -> String {

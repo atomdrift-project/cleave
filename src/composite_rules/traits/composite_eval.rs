@@ -517,10 +517,10 @@ impl CompositeTrait {
 
         if result.matched {
             // Check proximity constraints (near_lines, near_bytes)
-            let proximity_result = self.check_proximity_constraints(
+            let proximity_result = self.check_proximity_constraints_indexed(
                 result.evidence.clone(),
                 &proximity_tags,
-                ctx.binary_data,
+                &|| ctx.line_starts(),
             );
 
             // Record proximity debug if applicable
@@ -1124,11 +1124,26 @@ impl CompositeTrait {
     /// reproduces the rule's condition structure: every located `all:` leg plus
     /// at least `needs` distinct `any:` legs (see `window_satisfies_groups`).
     /// When empty, falls back to counting individual evidence items.
+    #[cfg(test)]
     pub(super) fn check_proximity_constraints(
         &self,
         evidence: Vec<Evidence>,
         tagged_locations: &[TaggedLocation],
         binary_data: &[u8],
+    ) -> Option<Vec<Evidence>> {
+        let line_starts = build_line_index(binary_data);
+        self.check_proximity_constraints_indexed(evidence, tagged_locations, &|| &line_starts)
+    }
+
+    /// [`Self::check_proximity_constraints`] over the file's line index,
+    /// asked for only when a `near_lines:` constraint reads it: the index is
+    /// a pass over the whole file, and the evaluation keeps one for all of
+    /// its composites (see `EvaluationContext::line_starts`).
+    pub(super) fn check_proximity_constraints_indexed<'l>(
+        &self,
+        evidence: Vec<Evidence>,
+        tagged_locations: &[TaggedLocation],
+        line_index: &dyn Fn() -> &'l [usize],
     ) -> Option<Vec<Evidence>> {
         if self.near_lines.is_none() && self.near_bytes.is_none() {
             return Some(evidence);
@@ -1151,17 +1166,17 @@ impl CompositeTrait {
         // Track the winning window range for evidence filtering
         let mut line_window: Option<(usize, usize)> = None;
         let mut byte_window: Option<(u64, u64)> = None;
-        let mut line_starts_cache: Option<Vec<usize>> = None;
+        let mut line_starts_cache: Option<&[usize]> = None;
 
         if !tagged_locations.is_empty() {
             // Cross-condition proximity: the window must reproduce the rule's
             // condition structure (all `all:` legs + enough `any:` legs).
             if let Some(max_line_span) = self.near_lines {
-                let line_starts = build_line_index(binary_data);
+                let line_starts = line_index();
                 let items: Vec<(usize, usize)> = tagged_locations
                     .iter()
                     .filter_map(|t| {
-                        tagged_to_line(t, &line_starts).map(|line| (line, t.condition_index))
+                        tagged_to_line(t, line_starts).map(|line| (line, t.condition_index))
                     })
                     .collect();
                 // A positioned all-leg without a line mapping is different
@@ -1201,12 +1216,12 @@ impl CompositeTrait {
         } else {
             // Fallback: no condition tags (shouldn't happen for composites, but safe default)
             if let Some(max_line_span) = self.near_lines {
-                let line_starts = build_line_index(binary_data);
+                let line_starts = line_index();
                 line_window = Some(evidence_within_line_range(
                     &evidence,
                     max_line_span,
                     min_distinct,
-                    &line_starts,
+                    line_starts,
                 )?);
                 line_starts_cache = Some(line_starts);
             }
@@ -1226,11 +1241,10 @@ impl CompositeTrait {
             .filter_map(|mut ev| {
                 if !ev.offsets.is_empty() {
                     let explicit_line = line_starts_cache
-                        .as_ref()
                         .filter(|starts| starts.is_empty())
                         .and_then(|starts| evidence_to_line(&ev, starts));
                     ev.offsets.retain(|offset| {
-                        if let (Some((start, end)), Some(ls)) = (line_window, &line_starts_cache) {
+                        if let (Some((start, end)), Some(ls)) = (line_window, line_starts_cache) {
                             let line = byte_offset_to_line(ls, *offset as usize).or(explicit_line);
                             return line.is_some_and(|line| (start..=end).contains(&line));
                         }
@@ -1241,7 +1255,7 @@ impl CompositeTrait {
                     ev.location = Some(format!("0x{first:x}"));
                     return Some(ev);
                 }
-                if let (Some((start, end)), Some(ls)) = (line_window, &line_starts_cache)
+                if let (Some((start, end)), Some(ls)) = (line_window, line_starts_cache)
                     && let Some(line) = evidence_to_line(&ev, ls)
                 {
                     return (line >= start && line <= end).then_some(ev);

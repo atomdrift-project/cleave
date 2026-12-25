@@ -11,31 +11,33 @@ impl ArchiveAnalyzer {
     /// pipeline used for ZIP archives.
     pub(in super::super) fn analyze_pyinstaller_archive_in_memory(
         &self,
-        data: &[u8],
+        mem: unpack::pyinstaller::MemoryStats,
         archive_path: &Path,
         report: &mut AnalysisReport,
         start: std::time::Instant,
-    ) -> Result<()> {
-        let mem = unpack::pyinstaller::extract_to_memory(data)
-            .map_err(|e| anyhow::anyhow!("PyInstaller extract: {e}"))?;
-
-        let members: Vec<MemoryArchiveMember> = mem
-            .entries
-            .into_iter()
-            .map(|entry| {
-                let logical = Path::new(&entry.name);
-                let file_type = crate::analyzers::detect_file_type_from_data(logical, &entry.data);
-                let sha256 = calculate_sha256(&entry.data);
-                MemoryArchiveMember {
-                    relative_path: entry.name,
-                    data: entry.data.into(),
-                    file_type,
-                    sha256,
-                    container_kind: Some(pyinstaller_entry_kind(entry.kind).to_string()),
-                    fileid: None,
-                }
-            })
-            .collect();
+    ) {
+        let member = |entry: unpack::pyinstaller::MemoryEntry| {
+            let logical = Path::new(&entry.name);
+            let file_type = crate::analyzers::detect_file_type_from_data(logical, &entry.data);
+            let sha256 = calculate_sha256(&entry.data);
+            MemoryArchiveMember {
+                relative_path: entry.name,
+                data: entry.data.into(),
+                file_type,
+                sha256,
+                container_kind: Some(pyinstaller_entry_kind(entry.kind).to_string()),
+                fileid: None,
+            }
+        };
+        // Each entry is typed and digested by itself, and a bundle's are
+        // its interpreter and libraries: 0.1 s of a 60 MB one's on one
+        // thread, before any of them could be analyzed.
+        let members: Vec<MemoryArchiveMember> = if crate::rayon_nest::inner_work_parallel() {
+            use rayon::prelude::*;
+            mem.entries.into_par_iter().map(member).collect()
+        } else {
+            mem.entries.into_iter().map(member).collect()
+        };
 
         let mut pyarmor = pyarmor_members::Collector::default();
         for member in &members {
@@ -63,7 +65,6 @@ impl ArchiveAnalyzer {
         );
 
         // The interpreter version is filefacts' `binary.installer.python_version`.
-        Ok(())
     }
 
     /// Analyze JAR-like archives (JAR, WAR, EAR, APK, AAR) with optimized class file handling.
@@ -240,7 +241,10 @@ impl ArchiveAnalyzer {
         par_filter_fold_members(
             &classes_to_analyze,
             self.members_run_parallel(classes_to_analyze.len()),
+            self.current_depth,
             |_| None,
+            // In walk order: an entry's size is a `stat` away.
+            |_| 0,
             |entry| {
                 let _thread_local_cache_clear_guard = ThreadLocalCacheClearGuard;
                 if self.is_cancelled() {
@@ -409,7 +413,10 @@ impl ArchiveAnalyzer {
         par_filter_fold_members(
             &non_class_files,
             self.members_run_parallel(non_class_files.len()),
+            self.current_depth,
             |_| None,
+            // In walk order: an entry's size is a `stat` away.
+            |_| 0,
             |entry| {
                 let _thread_local_cache_clear_guard = ThreadLocalCacheClearGuard;
                 if self.is_cancelled() {
@@ -634,6 +641,7 @@ impl ArchiveAnalyzer {
             &scripts,
             &early,
             parallel,
+            self.current_depth,
             |entry: &walkdir::DirEntry| {
                 let _thread_local_cache_clear_guard = ThreadLocalCacheClearGuard;
                 if self.is_cancelled() {
@@ -904,6 +912,7 @@ fn fold_disk_members<T: Sync>(
     scripts: &[bool],
     early: &[usize],
     parallel: bool,
+    depth: usize,
     analyze: impl Fn(&T) -> Option<MemberAnalysisResult> + Sync + Send,
 ) -> MemberAccumulator {
     let rest: Vec<(usize, &T)> = items
@@ -942,10 +951,16 @@ fn fold_disk_members<T: Sync>(
         par_filter_fold_members(
             &rest[window],
             parallel,
+            depth,
             |&(index, _)| {
                 sizes.get(index).and_then(|&bytes| {
                     disk_member_priority(bytes, scripts.get(index).copied().unwrap_or(false))
                 })
+            },
+            |&(index, _)| {
+                sizes
+                    .get(index)
+                    .map_or(0, |&bytes| usize::try_from(bytes).unwrap_or(usize::MAX))
             },
             |&(index, item)| {
                 let result = analyze(item);
@@ -1293,8 +1308,8 @@ mod early_start_tests {
             files,
             entries,
             yara,
-            acc.go_sources,
-            acc.go_incomplete,
+            acc.go.sources,
+            acc.go.incomplete,
             acc.files_analyzed,
         )
     }
@@ -1321,7 +1336,7 @@ mod early_start_tests {
             .map(|&i| if i % 5 == 0 { u64::MAX } else { 1 })
             .collect();
         for parallel in [false, true] {
-            let acc = fold_disk_members(&items, &oversized, &[], &[], parallel, |&i| {
+            let acc = fold_disk_members(&items, &oversized, &[], &[], parallel, 0, |&i| {
                 member(i, &engine)
             });
             assert_eq!(format!("{:?}", held(acc)), format!("{in_turn:?}"));
@@ -1349,7 +1364,7 @@ mod early_start_tests {
                 (&oversized, false),
             ] {
                 let acc =
-                    fold_disk_members(&items, sizes, &[], &early, parallel, |&index: &usize| {
+                    fold_disk_members(&items, sizes, &[], &early, parallel, 0, |&index: &usize| {
                         // An early member is the slow one: it finishes after
                         // the members behind it.
                         if early.contains(&index) {

@@ -60,6 +60,25 @@ impl EmbeddedImage {
             .collect()
     }
 
+    /// The images of an ELF as filefacts scans them ahead of its parse, in
+    /// the form [`Self::from_values`] reads them from the finished parse.
+    /// `None` where the parse's list is not that scan alone.
+    pub(crate) fn ahead(parsed: &filefacts::ParsedFile<'_>) -> Option<Vec<Self>> {
+        let found = parsed.embedded_ahead()?;
+        Some(
+            found
+                .into_iter()
+                .map(|image| Self {
+                    offset: image.offset,
+                    family: image.family.to_string(),
+                    size: image.size,
+                    base64: image.encoding == Some("base64"),
+                    format: image.format.map(str::to_string),
+                })
+                .collect(),
+        )
+    }
+
     /// Name fragment for the child: `pe`, `pe.nsis`, `elf`.
     pub(crate) fn display_kind(&self) -> String {
         match &self.format {

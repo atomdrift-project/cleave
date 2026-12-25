@@ -15,8 +15,11 @@ impl Collector {
         if data.len() > 16 * 1024 * 1024 {
             return;
         }
+        // A substring search, not a compare at every offset: this runs over
+        // each member on the thread that walks the archive, and the window
+        // compare was 2.6% of that thread's work on a 62 MB APK.
         let runtime =
-            data.len() <= 8 * 1024 * 1024 && data.windows(12).any(|v| v == b"pyarmor-vax-");
+            data.len() <= 8 * 1024 * 1024 && memchr::memmem::find(data, b"pyarmor-vax-").is_some();
         let candidate = matches!(
             member.file_type,
             FileType::Python | FileType::PythonBytecode

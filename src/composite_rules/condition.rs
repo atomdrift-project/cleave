@@ -12,6 +12,7 @@ pub(crate) use validate::find_backtrack_issue;
 #[allow(clippy::wildcard_imports)]
 use validate::*;
 
+mod class_run;
 mod regexes;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use regexes::*;
@@ -60,6 +61,9 @@ static REGEX_CACHE: std::sync::LazyLock<
 pub(crate) struct Engine {
     pub(crate) re: regex_automata::meta::Regex,
     pub(crate) id: u64,
+    /// The pattern as one run of a byte class, when it is one: searched
+    /// without the automaton (see [`class_run::ClassRun`]).
+    pub(crate) run: Option<class_run::ClassRun>,
 }
 
 /// Custom serde for offset ranges that accepts/produces ergonomic formats:

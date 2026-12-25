@@ -267,6 +267,87 @@ impl<'a> FindingScope<'a> {
     }
 }
 
+/// A file's short texts (its function names, its extracted strings) laid end
+/// to end, so that a literal a rule needs is searched for once across all of
+/// them and not once inside each.
+///
+/// A rule that reaches the per-text loop has already passed its gate: some
+/// text holds its literal, and the loop then asks every text in turn which
+/// one. On a 148 MB Go library that was 900 symbol rules each walking up to
+/// 248,000 function names (4.8 CPU-seconds) and 420 `substr:` rules each
+/// walking every string. One `memmem` over the joined bytes names the few
+/// texts worth asking; the loop visits those, in the same order, with the
+/// same matcher, so what it reports cannot change.
+#[derive(Debug)]
+pub(crate) struct JoinedTexts {
+    /// Every text followed by [`Self::END`].
+    joined: Vec<u8>,
+    /// Where text `i` starts in `joined`, then one entry for where it ends.
+    starts: Vec<u32>,
+}
+
+impl JoinedTexts {
+    /// A byte no UTF-8 text holds: a needle that is text itself never
+    /// matches across two neighbours.
+    const END: u8 = 0xFF;
+    /// Below this many texts the walk is as cheap as building this.
+    const MIN_TEXTS: usize = 1024;
+
+    /// `None` when there are too few texts to be worth it, or more bytes
+    /// than a `u32` offset reaches.
+    fn of<'t>(texts: impl ExactSizeIterator<Item = &'t str> + Clone) -> Option<Self> {
+        if texts.len() < Self::MIN_TEXTS {
+            return None;
+        }
+        let bytes: usize = texts.clone().map(|text| text.len() + 1).sum();
+        u32::try_from(bytes).ok()?;
+        let mut joined = Vec::with_capacity(bytes);
+        let mut starts = Vec::with_capacity(texts.len() + 1);
+        for text in texts {
+            starts.push(u32::try_from(joined.len()).ok()?);
+            joined.extend_from_slice(text.as_bytes());
+            joined.push(Self::END);
+        }
+        starts.push(u32::try_from(joined.len()).ok()?);
+        Some(Self { joined, starts })
+    }
+
+    /// How many texts were joined.
+    fn len(&self) -> usize {
+        self.starts.len().saturating_sub(1)
+    }
+
+    /// The indices of the texts that hold `needle`, ascending. `None` for a
+    /// needle that could match across texts or in all of them.
+    pub(crate) fn holding(&self, needle: &[u8]) -> Option<Vec<u32>> {
+        if needle.is_empty() || needle.contains(&Self::END) {
+            return None;
+        }
+        let finder = memchr::memmem::Finder::new(needle);
+        let mut holding = Vec::new();
+        let mut from = 0usize;
+        while let Some(hit) = self.joined.get(from..).and_then(|rest| finder.find(rest)) {
+            let at = u32::try_from(from + hit).ok()?;
+            // The text a hit lies in is the last one starting at or before it.
+            let index = self
+                .starts
+                .partition_point(|&start| start <= at)
+                .checked_sub(1)?;
+            holding.push(u32::try_from(index).ok()?);
+            // One hit names the text; the next search starts at its neighbour.
+            from = usize::try_from(*self.starts.get(index + 1)?).ok()?;
+        }
+        Some(holding)
+    }
+}
+
+/// The [`JoinedTexts`] of one file, each built when a rule first needs it.
+#[derive(Debug, Default)]
+pub(crate) struct JoinedTextCaches {
+    function_names: OnceLock<Option<JoinedTexts>>,
+    string_values: OnceLock<Option<JoinedTexts>>,
+}
+
 /// Per-file lazy caches shared by every [`EvaluationContext`] built for one
 /// member. A member's evaluation constructs several contexts (the trait pass,
 /// then each composite fixed-point iteration, then downgrade re-evaluation);
@@ -289,6 +370,8 @@ pub(crate) struct FileEvalCaches {
     html_comment_free_source: Arc<OnceLock<Scanned<Option<Vec<u8>>>>>,
     comment_free_source: Arc<OnceLock<Scanned<Option<Vec<u8>>>>>,
     commentless_ast: Arc<once_cell::sync::OnceCell<Option<super::evaluators::CommentFreeAst>>>,
+    line_starts: Arc<OnceLock<Vec<usize>>>,
+    joined_texts: Arc<JoinedTextCaches>,
 }
 
 /// Pre-order index of named AST nodes in a parsed `tree_sitter::Tree`,
@@ -491,6 +574,12 @@ pub(crate) struct EvaluationContext<'a> {
     /// both CPU (a 487 MB disk image spent ~185 CPU-s re-transcoding) and peak
     /// RSS (one transient copy per concurrent rule instead of one shared).
     pub cached_lossy_utf8: Arc<OnceLock<Scanned<String>>>,
+    /// Where each line of `binary_data` starts, for `near_lines:` (see
+    /// [`Self::line_starts`]).
+    pub cached_line_starts: Arc<OnceLock<Vec<usize>>>,
+    /// The report's function names and string values, joined for one search
+    /// (see [`JoinedTexts`]).
+    pub(crate) joined_texts: Arc<JoinedTextCaches>,
     /// Byte-preserving source normalization used by filefacts AST parsing.
     pub cached_ast_source_utf8: Arc<OnceLock<String>>,
     /// True while evaluating a `crit: exception` composite. A directory trait
@@ -572,6 +661,8 @@ impl<'a> EvaluationContext<'a> {
             inline_yara_results: None,
             cached_kv_offsets: Arc::new(OnceLock::new()),
             cached_lossy_utf8: Arc::new(OnceLock::new()),
+            cached_line_starts: Arc::new(OnceLock::new()),
+            joined_texts: Arc::default(),
             cached_ast_source_utf8: Arc::new(OnceLock::new()),
             ast_kind_cache: None,
             ast_query_cache: None,
@@ -622,7 +713,45 @@ impl<'a> EvaluationContext<'a> {
         self.cached_html_comment_free_source = Arc::clone(&caches.html_comment_free_source);
         self.cached_comment_free_source = Arc::clone(&caches.comment_free_source);
         self.cached_commentless_ast = Arc::clone(&caches.commentless_ast);
+        self.cached_line_starts = Arc::clone(&caches.line_starts);
+        self.joined_texts = Arc::clone(&caches.joined_texts);
         self
+    }
+
+    /// The function names of the report, joined, when there are enough of
+    /// them (see [`JoinedTexts`]). `None` also when the cell was filled from
+    /// another list of functions, which no caller should arrange: the walk
+    /// over every name is always right.
+    pub(crate) fn joined_function_names(&self) -> Option<&JoinedTexts> {
+        let functions = &self.report.functions;
+        self.joined_texts
+            .function_names
+            .get_or_init(|| JoinedTexts::of(functions.iter().map(|f| f.name.as_str())))
+            .as_ref()
+            .filter(|joined| joined.len() == functions.len())
+    }
+
+    /// The string values of the report, joined: as
+    /// [`Self::joined_function_names`].
+    pub(crate) fn joined_string_values(&self) -> Option<&JoinedTexts> {
+        let strings = &self.report.strings;
+        self.joined_texts
+            .string_values
+            .get_or_init(|| JoinedTexts::of(strings.iter().map(|s| s.value.as_str())))
+            .as_ref()
+            .filter(|joined| joined.len() == strings.len())
+    }
+
+    /// The byte offset each line of `binary_data` starts at, built on first
+    /// use and kept for the file.
+    ///
+    /// Every `near_lines:` composite that reached its proximity check built
+    /// this for itself: on a 148 MB binary that was 0.9 s on one thread at
+    /// the end of the evaluation, a dozen byte-at-a-time walks of the same
+    /// bytes one after another.
+    pub(crate) fn line_starts(&self) -> &[usize] {
+        self.cached_line_starts
+            .get_or_init(|| super::traits::build_line_index(self.binary_data))
     }
 
     /// Raw bytes with HTML / ASP.NET comments masked, computed once per file
@@ -686,6 +815,7 @@ impl<'a> EvaluationContext<'a> {
             .cached_source_utf8
             .and_then(|_| std::str::from_utf8(source).ok());
         masked.cached_lossy_utf8 = Arc::new(OnceLock::new());
+        masked.cached_line_starts = Arc::new(OnceLock::new());
         masked
     }
 
@@ -1029,6 +1159,8 @@ impl<'a> EvaluationContext<'a> {
             inline_yara_results: None,
             cached_kv_offsets: Arc::new(OnceLock::new()),
             cached_lossy_utf8: Arc::new(OnceLock::new()),
+            cached_line_starts: Arc::new(OnceLock::new()),
+            joined_texts: Arc::default(),
             cached_ast_source_utf8: Arc::new(OnceLock::new()),
             ast_kind_cache: None,
             ast_query_cache: None,
@@ -1481,6 +1613,9 @@ fn mask_markup_comments(
 }
 
 mod exact_index;
+
+#[cfg(test)]
+mod joined_texts_tests;
 
 #[cfg(test)]
 mod markup_comment_tests;

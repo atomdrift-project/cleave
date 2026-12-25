@@ -121,7 +121,7 @@ impl LeanRegex {
             let mut it =
                 regex_automata::util::iter::Searcher::new(regex_automata::Input::new(haystack));
             loop {
-                let m = it.advance(|input| Ok(self.re.search_with(cache, input)));
+                let m = it.advance(|input| Ok(self.search(cache, input)));
                 let Some(m) = m else { return };
                 if !f(m.start(), m.end()) {
                     return;
@@ -147,7 +147,7 @@ impl LeanRegex {
                 let input = regex_automata::Input::new(haystack).span(lo..hi);
                 let mut it = regex_automata::util::iter::Searcher::new(input);
                 loop {
-                    let m = it.advance(|input| Ok(self.re.search_with(cache, input)));
+                    let m = it.advance(|input| Ok(self.search(cache, input)));
                     let Some(m) = m else { break };
                     if !f(m.start(), m.end()) {
                         return;
@@ -165,9 +165,7 @@ impl LeanRegex {
     /// Whether the pattern matches anywhere in `haystack`.
     pub(crate) fn is_match(&self, haystack: &[u8]) -> bool {
         crate::composite_rules::regex_scratch::with_cache(self.id, &self.re, |cache| {
-            self.re
-                .search_half_with(cache, &regex_automata::Input::new(haystack).earliest(true))
-                .is_some()
+            self.has_match(cache, haystack)
         })
     }
 }

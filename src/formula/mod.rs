@@ -34,7 +34,59 @@ const EXCLUDED: [(&str, &str); 3] = [
 
 /// The formula for a file's findings: notable-or-higher findings, aggregated
 /// by directory, or `None` when there are none.
+///
+/// Reads what [`crate::output::filter_findings_for_formula`] keeps, without
+/// building it. That aggregate clones every finding, evidence included, to
+/// pick each directory's best, and the formula then reads two fields of the
+/// notable ones. A directory's best finding is its most critical, so a
+/// finding below notable never decides one that is kept: only the notable
+/// findings need visiting, and only their criticality and confidence
+/// compared. Formulas are refreshed for every file of a report up to three
+/// times (inheritance, finalize, the unmatched-trait strip); on a
+/// 10,400-member APK the clones were 0.2 s of one thread each time.
 pub(crate) fn of(findings: &[Finding]) -> Option<String> {
+    let mut best: FxHashMap<&str, (Criticality, f32)> = FxHashMap::default();
+    let mut inputs: Vec<FindingInput> = Vec::new();
+    for finding in findings {
+        if finding.crit < Criticality::Notable {
+            continue;
+        }
+        if crate::output::is_internal_finding(finding) {
+            if finding.conf >= crate::output::FORMULA_MIN_CONF {
+                inputs.push(FindingInput {
+                    id: finding.id.to_string(),
+                    severity: Severity::from(finding.crit),
+                });
+            }
+            continue;
+        }
+        let directory = crate::output::finding_directory(finding);
+        best.entry(directory)
+            .and_modify(|(crit, conf)| {
+                // The aggregate's rule: higher criticality, then higher
+                // confidence. Its last tie-break, on id, changes neither.
+                if finding.crit > *crit || (finding.crit == *crit && finding.conf > *conf) {
+                    (*crit, *conf) = (finding.crit, finding.conf);
+                }
+            })
+            .or_insert((finding.crit, finding.conf));
+    }
+    inputs.extend(
+        best.into_iter()
+            .filter(|&(_, (_, conf))| conf >= crate::output::FORMULA_MIN_CONF)
+            .map(|(directory, (crit, _))| FindingInput {
+                id: directory.to_string(),
+                severity: Severity::from(crit),
+            }),
+    );
+    let formula = generate_formula(inputs.iter());
+    (!formula.is_empty()).then_some(formula)
+}
+
+/// The formula as built from the full directory aggregate: what [`of`] must
+/// equal for any findings.
+#[cfg(test)]
+fn of_aggregate(findings: &[Finding]) -> Option<String> {
     let inputs: Vec<FindingInput> = crate::output::filter_findings_for_formula(findings)
         .iter()
         .map(|f| FindingInput {
@@ -368,5 +420,71 @@ mod finding_tests {
             formula.contains('H'),
             "Expected H (Hydrogen) for micro-behaviors"
         );
+    }
+
+    /// `of` visits the notable findings alone; the aggregate it replaced
+    /// built every directory's best finding first. They must agree wherever
+    /// criticality, confidence, variants and internal findings mix.
+    #[test]
+    fn formula_is_the_aggregates() {
+        let finding = |id: &str, crit: Criticality, conf: f32, source: &str| {
+            let mut finding = test_finding(id, crit);
+            finding.conf = conf;
+            if let Some(evidence) = finding.evidence.first_mut() {
+                evidence.source = source.to_string();
+            }
+            finding
+        };
+        let crits = [
+            Criticality::Baseline,
+            Criticality::Notable,
+            Criticality::Suspicious,
+            Criticality::Hostile,
+        ];
+        let confs = [0.2_f32, 0.5, 0.9];
+        let ids = [
+            "objectives/lateral-movement/supply-chain::npm",
+            "objectives/lateral-movement/supply-chain::pypi",
+            "objectives/lateral-movement/supply-chain",
+            "micro-behaviors/fs/file::open",
+            "micro-behaviors/fs/file::unlink",
+            "micro-behaviors/net/socket",
+            "well-known/tools/curl::flag",
+        ];
+        // Every pair of findings over the grid, with an internal finding and
+        // a baseline one riding along: each directory sees each ordering of
+        // criticality and confidence, on either side of the confidence floor.
+        let mut cases = 0_usize;
+        for (a, id_a) in ids.iter().enumerate() {
+            for id_b in ids.iter().skip(a) {
+                for crit_a in crits {
+                    for crit_b in crits {
+                        for conf_a in confs {
+                            for conf_b in confs {
+                                let findings = vec![
+                                    finding(id_a, crit_a, conf_a, "test"),
+                                    finding(id_b, crit_b, conf_b, "test"),
+                                    finding(
+                                        "micro-behaviors/fs/file",
+                                        crit_b,
+                                        conf_a,
+                                        "binary_analyzer",
+                                    ),
+                                    finding(id_a, Criticality::Baseline, 1.0, "test"),
+                                ];
+                                assert_eq!(
+                                    of(&findings),
+                                    of_aggregate(&findings),
+                                    "{id_a} {crit_a:?} {conf_a} / {id_b} {crit_b:?} {conf_b}"
+                                );
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 4000, "the grid was walked: {cases}");
+        assert_eq!(of(&[]), of_aggregate(&[]));
     }
 }

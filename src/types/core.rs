@@ -595,9 +595,19 @@ impl AnalysisReport {
     /// `evidence` (capped at `MAX_EVIDENCE_PER_TRAIT`) and `trait_refs`
     /// (deduplicated). Order of first appearance is preserved.
     pub fn dedupe_findings(&mut self) {
-        dedupe_finding_list(&mut self.findings);
-        for file in &mut self.files {
-            dedupe_finding_list(&mut file.findings);
+        // Each list is its own: over a 10,400-member archive one thread took
+        // 0.1 s here, after the last member and before anything else.
+        let parallel = self.files.len() >= 32 && crate::rayon_nest::inner_work_parallel();
+        dedupe_finding_list(&mut self.findings, parallel);
+        if parallel {
+            use rayon::prelude::*;
+            self.files
+                .par_iter_mut()
+                .for_each(|file| dedupe_finding_list(&mut file.findings, false));
+        } else {
+            for file in &mut self.files {
+                dedupe_finding_list(&mut file.findings, false);
+            }
         }
     }
 
@@ -1516,7 +1526,10 @@ fn deep_merge_objects(
 /// is concatenated and re-deduplicated through
 /// [`super::traits_findings::deduplicate_evidence`]; `trait_refs` is unioned.
 /// First appearance order is preserved.
-fn dedupe_finding_list(findings: &mut Vec<Finding>) {
+/// Collapse the findings of one list that share an id, in order of first
+/// appearance. `parallel` lets a long list's evidence be deduplicated across
+/// the pool: each finding's is its own.
+fn dedupe_finding_list(findings: &mut Vec<Finding>, parallel: bool) {
     use rustc_hash::FxHashMap;
     if findings.len() <= 1 {
         return;
@@ -1534,7 +1547,7 @@ fn dedupe_finding_list(findings: &mut Vec<Finding>) {
     }
     // After concatenation each surviving finding may carry redundant evidence;
     // run the existing evidence dedup pass once.
-    for f in findings {
+    let settle = |f: &mut Finding| {
         if f.evidence.len() > 1 {
             let ev = std::mem::take(&mut f.evidence);
             f.evidence = super::traits_findings::deduplicate_evidence(ev);
@@ -1543,7 +1556,52 @@ fn dedupe_finding_list(findings: &mut Vec<Finding>) {
                     .truncate(super::traits_findings::MAX_EVIDENCE_PER_TRAIT);
             }
         }
+    };
+    if parallel && findings.len() >= 64 {
+        use rayon::prelude::*;
+        findings.par_iter_mut().for_each(settle);
+    } else {
+        findings.iter_mut().for_each(settle);
     }
+}
+
+/// A child file's findings as its wrapper inherits them.
+fn inherited_copies(child: &FileAnalysis) -> Vec<Finding> {
+    child
+        .findings
+        .iter()
+        .cloned()
+        .map(|mut f| {
+            // Stamp the inherited copies with the child's file id so consumers
+            // can tell a wrapper finding bubbled up from a member (and from which
+            // one), and de-duplicate the view by attributing it to its origin.
+            // Preserve any deeper `src` already set (a finding inherited through
+            // several wrapper layers keeps pointing at where it was located).
+            f.src.get_or_insert(child.id);
+            // Precomputed emission spans are member-local byte
+            // offsets; on the wrapper they are as meaningless as
+            // `archive:`-located evidence (which the span
+            // derivation filters out). Carrying them up unioned
+            // child offsets into the wrapper's spans and evicted
+            // its own under the span cap.
+            f.precomputed_spans = None;
+            // Same reasoning for raw evidence: stamp inherited
+            // locations `archive:`-prefixed (as the fold rollup
+            // does), so the wrapper's span derivation skips them
+            // instead of emitting child byte offsets as wrapper
+            // spans.
+            for ev in &mut f.evidence {
+                match &ev.location {
+                    None => ev.location = Some("archive:member".to_string()),
+                    Some(loc) if !loc.starts_with("archive:") => {
+                        ev.location = Some(format!("archive:member:{loc}"));
+                    }
+                    _ => {}
+                }
+            }
+            f
+        })
+        .collect()
 }
 
 fn merge_finding(existing: &mut Finding, new: Finding) {

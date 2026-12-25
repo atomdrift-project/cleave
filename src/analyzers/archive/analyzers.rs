@@ -57,7 +57,7 @@ use dispatch::{
     source_leaf_threads, source_working_set, with_nested_archive_stack,
 };
 #[cfg(test)]
-use dispatch::{MemberDispatch, MemberPriority, for_each_group_with_isolated_members};
+use dispatch::{MemberDispatch, MemberPriority, for_each_heavy_member};
 
 mod member;
 
@@ -370,25 +370,29 @@ impl FoldedReport {
             // - decoded-layer records themselves (`##` in the path): their
             //   findings, evidence included, are what inheritance copies into
             //   the parent file.
-            let exempt: Vec<bool> = (0..nested.len())
-                .map(|i| {
-                    let path = &nested[i].path;
-                    if path.contains(crate::types::file_analysis::ENCODING_DELIMITER) {
-                        return true;
-                    }
-                    nested.iter().any(|f| {
-                        f.path.len() > path.len()
-                            && f.path.starts_with(path.as_str())
-                            && (f.path.as_bytes().get(path.len()) == Some(&b'!')
-                                || f.path.as_bytes()[path.len()..].starts_with(b"##"))
-                    })
+            let wrappers = wrapper_paths(&nested);
+            let exempt: Vec<bool> = nested
+                .iter()
+                .map(|file| {
+                    file.path
+                        .contains(crate::types::file_analysis::ENCODING_DELIMITER)
+                        || wrappers.contains(file.path.as_str())
                 })
                 .collect();
-            for (i, is_exempt) in exempt.into_iter().enumerate() {
-                if !is_exempt {
-                    let f = std::mem::take(&mut nested[i]);
-                    nested[i] = rebuild_slim_member(f, engine);
+            drop(wrappers);
+            // A record is rebuilt from itself alone, so a bundle's are
+            // rebuilt side by side: its 8,300, one after another, were
+            // 80 ms between its last member and its report.
+            let rebuild = |(file, exempt): (&mut FileAnalysis, bool)| {
+                if !exempt {
+                    *file = rebuild_slim_member(std::mem::take(file), engine);
                 }
+            };
+            if nested.len() >= 256 && crate::rayon_nest::inner_work_parallel() {
+                use rayon::prelude::*;
+                nested.par_iter_mut().zip(exempt).for_each(rebuild);
+            } else {
+                nested.iter_mut().zip(exempt).for_each(rebuild);
             }
         }
         Self {
@@ -399,6 +403,29 @@ impl FoldedReport {
             archive_contents,
         }
     }
+}
+
+/// The paths among `files` that another of them extends at a `!` or `##`
+/// boundary: the wrappers of nested members and decoded layers.
+///
+/// Every boundary of every path names its wrapper, so each path is read
+/// once. Asked of each record against every other, a bundle's 8,300 records
+/// were 70 million comparisons, 0.1 s on one thread, and a 54,000-member
+/// archive's would be forty times that.
+fn wrapper_paths(files: &[FileAnalysis]) -> rustc_hash::FxHashSet<&str> {
+    let mut wrappers = rustc_hash::FxHashSet::default();
+    for file in files {
+        let path = file.path.as_str();
+        let bytes = path.as_bytes();
+        for (at, &byte) in bytes.iter().enumerate() {
+            let boundary = byte == b'!' || (byte == b'#' && bytes.get(at + 1) == Some(&b'#'));
+            // Both marks are ASCII, so `at` is a character boundary.
+            if boundary && let Some(wrapper) = path.get(..at) {
+                wrappers.insert(wrapper);
+            }
+        }
+    }
+    wrappers
 }
 
 struct MemoryArchiveMember {
@@ -492,6 +519,54 @@ fn rebuild_slim_member(mut file: FileAnalysis, engine: &crate::Engine) -> FileAn
     slim
 }
 
+/// The Go members an archive's package context is read from, in member
+/// order, within that context's input budget.
+#[derive(Default)]
+struct GoSources {
+    /// Each member's path in the archive and its source.
+    sources: Vec<(String, String)>,
+    bytes: usize,
+    /// A member's source is not among them.
+    incomplete: bool,
+}
+
+impl GoSources {
+    /// A Go member's source as the context reads it: none of one over
+    /// 2 MiB, which leaves the context incomplete.
+    fn source_of(member: &MemoryArchiveMember) -> Option<String> {
+        (member.file_type == FileType::Go).then(|| {
+            if member.data.len() <= 2 * 1024 * 1024 {
+                String::from_utf8_lossy(&member.data).into_owned()
+            } else {
+                String::new()
+            }
+        })
+    }
+
+    fn push(&mut self, entry_path: String, source: String) {
+        if source.is_empty() {
+            self.incomplete = true;
+        }
+        if self.bytes + source.len() <= 8 * 1024 * 1024 && self.sources.len() < 512 {
+            self.bytes += source.len();
+            self.sources.push((entry_path, source));
+        } else {
+            self.incomplete = true;
+        }
+    }
+
+    fn absorb(&mut self, other: Self) {
+        self.incomplete |= other.incomplete;
+        for (path, source) in other.sources {
+            self.push(path, source);
+        }
+    }
+
+    fn context(&self) -> filefacts::package_context::GoSourceContext {
+        super::source_context::go_context(&self.sources, self.incomplete)
+    }
+}
+
 /// Folds each member's result into deduplicated aggregate state and drops the
 /// (large) member `AnalysisReport` immediately. This lets an archive's members
 /// be analyzed in bounded byte-windows without ever holding every member's
@@ -499,9 +574,9 @@ fn rebuild_slim_member(mut file: FileAnalysis, engine: &crate::Engine) -> FileAn
 /// member-heavy archives (e.g. a 4 MB wheel with thousands of members).
 #[derive(Default)]
 struct MemberAccumulator {
-    go_sources: Vec<(String, String)>,
-    go_source_bytes: usize,
-    go_incomplete: bool,
+    go: GoSources,
+    /// The package context of `go`, where it was read beside the members.
+    go_context: Option<filefacts::package_context::GoSourceContext>,
     /// Distinct finding ids seen across all members. Reported as both the trait
     /// and capability tally (the two are identical — every finding id counts as
     /// one of each), kept once rather than in two parallel sets.
@@ -519,16 +594,7 @@ impl MemberAccumulator {
     /// each window's `par_iter` collect is index-ordered.
     fn fold(&mut self, result: MemberAnalysisResult) {
         if let Some(source) = result.go_source {
-            if source.is_empty() {
-                self.go_incomplete = true;
-            }
-            if self.go_source_bytes + source.len() <= 8 * 1024 * 1024 && self.go_sources.len() < 512
-            {
-                self.go_source_bytes += source.len();
-                self.go_sources.push((result.entry_path, source));
-            } else {
-                self.go_incomplete = true;
-            }
+            self.go.push(result.entry_path, source);
         }
         let _aggregate = crate::mem_profile::phase(crate::mem_profile::Phase::Aggregate);
         self.collected_archive_entries.push(result.entry_metadata);
@@ -579,16 +645,7 @@ impl MemberAccumulator {
     /// fallback, or a fully inline run) to the consumer's aggregate, with the
     /// same per-id max-crit/conf and YARA dedup rules as [`Self::fold`].
     fn absorb(&mut self, other: MemberAccumulator) {
-        self.go_incomplete |= other.go_incomplete;
-        for (path, source) in other.go_sources {
-            if self.go_source_bytes + source.len() <= 8 * 1024 * 1024 && self.go_sources.len() < 512
-            {
-                self.go_source_bytes += source.len();
-                self.go_sources.push((path, source));
-            } else {
-                self.go_incomplete = true;
-            }
-        }
+        self.go.absorb(other.go);
         self.distinct_finding_ids.extend(other.distinct_finding_ids);
         for ym in other.collected_yara {
             if self.collected_yara.len() >= 1_000 {
@@ -635,7 +692,8 @@ impl MemberAccumulator {
     /// tallies each archive type folds into its own summary line. Writes no
     /// metadata — callers append their format-specific summary and tools after.
     fn merge_into(self, report: &mut AnalysisReport) -> MemberCounts {
-        super::source_context::attach_go(report, &self.go_sources, self.go_incomplete);
+        let go_context = self.go_context.unwrap_or_else(|| self.go.context());
+        super::source_context::attach_go(report, &go_context);
         let distinct = self.distinct_finding_ids.len();
         let counts = MemberCounts {
             files_analyzed: self.files_analyzed,
@@ -957,24 +1015,48 @@ struct RollingState {
     folded: Vec<((usize, bool), MemberAccumulator)>,
 }
 
+impl RollingState {
+    /// Whether a window of `bytes` may begin beside what is in flight: no
+    /// more than `low` members are, and the bytes of both fit in `budget`.
+    /// A window alone always may, whatever it holds.
+    fn has_room(&self, bytes: usize, low: usize, budget: usize) -> bool {
+        self.members <= low && (self.members == 0 || self.bytes + bytes <= budget)
+    }
+}
+
 impl RollingWindows {
     /// Wait until `ready`, running this thread's own pool jobs meanwhile: a
     /// window nobody has stolen is analyzed here, as it was before windows
     /// rolled. A pool worker must not sleep on work that only a pool worker
     /// can do: with an archive in flight on every worker, each would wait on
     /// the others for good.
+    ///
+    /// A window is first left for an idle worker to take. Taken here, it
+    /// holds the producer until its slowest member ends, with the archive
+    /// unread meanwhile: a nested bundle's reader that took its own first
+    /// window stood 1.1 s behind one script of it, the pool idle and 6,000
+    /// members still to read.
     fn wait(&self, ready: impl Fn(&RollingState) -> bool) {
+        const TICK: std::time::Duration = std::time::Duration::from_millis(2);
+        // Longer than an idle worker takes to wake and steal, under load too.
+        let patience = std::time::Instant::now() + 5 * TICK;
         loop {
-            if ready(&self.state.lock()) {
-                return;
+            {
+                let mut state = self.state.lock();
+                if ready(&state) {
+                    return;
+                }
+                if std::time::Instant::now() < patience {
+                    self.changed.wait_for(&mut state, TICK);
+                    continue;
+                }
             }
             if rayon::yield_local() != Some(rayon::Yield::Executed) {
                 let mut state = self.state.lock();
                 if ready(&state) {
                     return;
                 }
-                self.changed
-                    .wait_for(&mut state, std::time::Duration::from_millis(2));
+                self.changed.wait_for(&mut state, TICK);
             }
         }
     }
@@ -1052,6 +1134,9 @@ struct MemberWindow<'a, 's, 'scope> {
     slow_log_label: &'static str,
     scope: Option<&'s rayon::Scope<'scope>>,
     rolling: std::sync::Arc<RollingWindows>,
+    /// The Go members as they were read: what the package context is read
+    /// from, whichever windows analyzed them.
+    go: GoSources,
 }
 
 impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
@@ -1069,6 +1154,7 @@ impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
             slow_log_label,
             scope: None,
             rolling: std::sync::Arc::default(),
+            go: GoSources::default(),
         }
     }
 
@@ -1087,12 +1173,52 @@ impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
         this
     }
 
-    /// Add a member, flushing the window first if it is already full.
+    /// Add a member, handing the window over once it is full, or once the
+    /// pool has room for what it holds.
     fn push(&mut self, member: MemoryArchiveMember) {
         self.total += 1;
         self.window_bytes += member.data.len();
+        if let Some(source) = GoSources::source_of(&member) {
+            let entry_path = self.analyzer.format_entry_path(&member.relative_path);
+            self.go.push(entry_path, source);
+        }
         self.window.push(member);
-        if self.window_bytes >= self.budget_bytes || self.window.len() >= self.max_count {
+        if self.window_bytes >= self.budget_bytes
+            || self.window.len() >= self.max_count
+            || self.pool_has_room()
+        {
+            self.flush(false);
+        }
+    }
+
+    /// Whether the members held here would begin on the pool now, without
+    /// the wait a full window makes for the ones before it.
+    ///
+    /// A window that only left when full kept a 751-member APK's pool idle
+    /// until its last member was read, 0.5 s of a 6.4 s scan, with the
+    /// 1.7 s decode of a bundle among its first hundred members not begun.
+    /// Fewer members than the pool has idle threads, or than a nested
+    /// archive fans out for, are worth no window of their own.
+    fn pool_has_room(&self) -> bool {
+        let low = (rayon::current_num_threads() / 2).max(1);
+        let count = self.window.len();
+        self.scope.is_some()
+            && count >= low.max(NESTED_PARALLEL_MIN_MEMBERS)
+            && self.analyzer.members_run_parallel(count)
+            && !crate::mem_pressure::under_pressure()
+            && self
+                .rolling
+                .state
+                .lock()
+                .has_room(self.window_bytes, low, self.budget_bytes)
+    }
+
+    /// Hand what is held here to the pool before the producer turns to
+    /// something long that reads no further member, so the pool is not
+    /// idle beside it. Members that would not fan out stay for the next
+    /// flush, which analyzes them here.
+    fn release(&mut self) {
+        if self.scope.is_some() && self.analyzer.members_run_parallel(self.window.len()) {
             self.flush(false);
         }
     }
@@ -1120,8 +1246,10 @@ impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
             par_filter_fold_owned_members(
                 batch,
                 parallel,
+                analyzer.current_depth,
                 member_priority,
-                |member| analyzer.analyze_one_member(member, label),
+                |member| member.data.len(),
+                |member| analyzer.analyze_member(member, label),
                 |result| acc.fold(result),
             );
             return;
@@ -1130,9 +1258,8 @@ impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
         // the pool has threads, so some of them are already idle.
         let low = (rayon::current_num_threads() / 2).max(1);
         let budget = self.budget_bytes;
-        self.rolling.wait(|state| {
-            state.members <= low && (state.members == 0 || state.bytes + bytes <= budget)
-        });
+        self.rolling
+            .wait(|state| state.has_room(bytes, low, budget));
         let window = RolledWindow {
             rolling: std::sync::Arc::clone(&self.rolling),
             members: std::sync::atomic::AtomicUsize::new(batch.len()),
@@ -1152,9 +1279,11 @@ impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
             par_filter_fold_owned_members(
                 batch,
                 true,
+                analyzer.current_depth,
                 member_priority,
+                |member| member.data.len(),
                 |member| {
-                    let result = analyzer.analyze_one_member(member, label);
+                    let result = analyzer.analyze_member(member, label);
                     window.finished(member.data.len());
                     result
                 },
@@ -1177,8 +1306,28 @@ impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
         archive_label: &'static str,
         tools_used: Vec<String>,
     ) {
-        self.flush(true);
-        self.rolling.wait(|state| state.windows == 0);
+        let go = std::mem::take(&mut self.go);
+        // The package context reads the Go sources and nothing a member's
+        // analysis finds, and every one of them is in hand: read after the
+        // members, a bundle's 357 Go files were 0.4 s between its last
+        // member and its report.
+        let go_context = std::thread::scope(|threads| {
+            let beside = (!go.sources.is_empty() && crate::rayon_nest::inner_work_parallel())
+                .then(|| {
+                    std::thread::Builder::new()
+                        .name("go-context".into())
+                        .spawn_scoped(threads, || go.context())
+                        .ok()
+                })
+                .flatten();
+            self.flush(true);
+            self.rolling.wait(|state| state.windows == 0);
+            beside.map(|context| {
+                context
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        });
         let mut folded = std::mem::take(&mut self.rolling.state.lock().folded);
         folded.push(((self.acc_from, false), self.acc));
         // In archive order: what was folded here before a window on the
@@ -1189,6 +1338,8 @@ impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
         for window in folded {
             acc.absorb(window);
         }
+        acc.go = go;
+        acc.go_context = go_context;
         acc.finalize(report, start, archive_label, tools_used, self.total);
     }
 }

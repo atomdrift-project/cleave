@@ -718,10 +718,7 @@ impl RequiredNodes {
                     // One lease of the regex's scratch for every value.
                     NodePredicateValue::Regex(regex) => {
                         with_batch_cache(regex.id, &regex.re, |cache| {
-                            values.iter().any(|v| {
-                                let input = regex_automata::Input::new(v.as_bytes()).earliest(true);
-                                regex.re.search_half_with(cache, &input).is_some()
-                            })
+                            values.iter().any(|v| regex.has_match(cache, v.as_bytes()))
                         })
                     }
                 }

@@ -22,7 +22,7 @@ fn payload_past_the_depth_limit_records_a_gap() {
         original_offset: 14,
     };
     super::process_encoded_payloads(
-        vec![payload],
+        &[payload],
         &mut report,
         std::path::Path::new("layer.py"),
         source,

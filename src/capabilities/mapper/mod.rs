@@ -128,7 +128,9 @@ impl TextIndexes {
 #[derive(Debug, Default)]
 pub(super) struct TextIndexSlots {
     all: OnceLock<Arc<TextIndexes>>,
-    by_type: parking_lot::RwLock<rustc_hash::FxHashMap<RuleFileType, Arc<TextIndexes>>>,
+    /// A type's slot is claimed under the lock and filled outside it.
+    by_type:
+        parking_lot::RwLock<rustc_hash::FxHashMap<RuleFileType, Arc<OnceLock<Arc<TextIndexes>>>>>,
     /// The types [`CapabilityMapper::warm_text_indexes`] has been asked for.
     warmed: parking_lot::Mutex<rustc_hash::FxHashSet<RuleFileType>>,
 }

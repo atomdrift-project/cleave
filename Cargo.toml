@@ -433,6 +433,13 @@ regex-syntax = { git = "https://github.com/tstromberg/regex" }
 tree-sitter-bash = { git = "https://github.com/tstromberg/tree-sitter-bash" }
 tree-sitter = { git = "https://github.com/tstromberg/tree-sitter" }
 tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
+# Every `xz2` user (cleave, filefacts, unpack, fletch, apple-xar) gets the
+# maintained `liblzma` crate and its bundled xz 5.8, whose decoder is twice
+# as fast as the xz 5.2 that `xz2` 0.1.7 bundles: filefacts' `vendor/xz2`
+# re-exports it under the old name. One build links one liblzma, so they
+# move together. A git URL, not a path, so that update-deps can copy this
+# line into every sibling.
+xz2 = { git = "https://github.com/atomdrift-project/filefacts.git" }
 # Thread CPU clock for the per-query AST budgets (`ast_walker::thread_cpu_time`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }

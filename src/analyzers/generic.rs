@@ -266,27 +266,19 @@ impl GenericAnalyzer {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("data");
-            for image in
-                crate::analyzers::embedded_images::EmbeddedImage::from_values(ctx.parsed.values())
-            {
-                if cancellation.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                    break;
-                }
-                let Some(bytes) = image.bytes(eval_bytes) else {
-                    continue;
-                };
-                if let Some(files) = crate::analyzers::utils::analyze_embedded_as_child(
-                    &bytes,
-                    host,
-                    self.file_type,
-                    &image,
-                    self.engine.clone(),
-                    None,
-                    &report.analysis_gaps,
-                ) {
-                    report.files.extend(files);
-                }
-            }
+            let images =
+                crate::analyzers::embedded_images::EmbeddedImage::from_values(ctx.parsed.values());
+            let files = crate::analyzers::utils::analyze_embedded_children(
+                eval_bytes,
+                host,
+                self.file_type,
+                &images,
+                &self.engine,
+                None,
+                &report.analysis_gaps,
+                &|| cancellation.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)),
+            );
+            report.files.extend(files);
         }
 
         // A template's Perl blocks, which its markup or text hides from the

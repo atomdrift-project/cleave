@@ -729,7 +729,39 @@ impl ArchiveAnalyzer {
             // reuses this parse (`with_parsed_ctx`) rather than opening the
             // member again.
             let _nested_parallel;
-            let (mut report, payloads) = {
+            // Run the SAME encoded-payload analysis the standalone path runs
+            // (`process_encoded_payloads` in lib.rs): emit the
+            // `metadata/encoded-payload/*` finding for each payload and
+            // recursively analyze the decoded bytes, merging decoded
+            // traits/findings back. Without this an obfuscated payload inside an
+            // archive member (npm tarball, zip, jar) silently lost its
+            // encoded-payload finding and every trait derived from the decoded
+            // content — detection that the same file gets when scanned
+            // standalone. An archive built without explicit options decodes
+            // under the defaults it is cached under, never not at all.
+            let decode = |payloads: &[crate::types::ExtractedPayload],
+                          report: &mut AnalysisReport| {
+                if !payloads.is_empty() {
+                    crate::process_encoded_payloads(
+                        payloads,
+                        report,
+                        logical_path,
+                        data,
+                        *file_type,
+                        (self.current_depth + 1) as u32,
+                        &self.options_or_default(),
+                        &self.engine,
+                    );
+                }
+            };
+            let yara_ran = |report: &AnalysisReport| {
+                report
+                    .metadata
+                    .tools_used
+                    .iter()
+                    .any(|tool| tool == "yara-x")
+            };
+            let (mut report, undecoded) = {
                 let open = || {
                     let options = crate::engine::filefacts_options(self.engine.settings());
                     // The reader identified the member's own bytes, which
@@ -867,55 +899,48 @@ impl ArchiveAnalyzer {
                     }
                 }
 
-                (report, payloads)
+                // Dedicated analyzers use the shared engine stage. Only an
+                // analyzer that has not run YARA needs this fallback; it must
+                // evaluate inline traits as well as materialize regular hits.
+                // It follows the payloads, and reads the member's own parse:
+                // given none, the stage opened the member again to read its
+                // facts and extracted every string of it a second time, 16%
+                // of the scan of an archive of Markdown, whose analyzer
+                // leaves YARA to this fallback. A member whose analyzer ran
+                // YARA lets go of its parse before its payloads are decoded.
+                if !yara_ran(&report)
+                    && self.yara_engine.is_some()
+                    && Self::archive_member_yara_skip_reason(relative_path, file_type, data.len())
+                        .is_none()
+                {
+                    decode(&payloads, &mut report);
+                    if !yara_ran(&report) {
+                        self.engine.evaluate_and_merge_findings_with_precomputed(
+                            &mut report,
+                            data,
+                            crate::capabilities::AnalysisBorrow::with_filefacts(
+                                None,
+                                Some(&member_ctx),
+                            ),
+                            None,
+                            None,
+                            None,
+                            self.cancelled.as_deref(),
+                        );
+                        self.engine
+                            .rules()
+                            .apply_retroactive_unless_suppression_to_findings(
+                                &mut report.findings,
+                                None,
+                            );
+                    }
+                    (report, None)
+                } else {
+                    (report, Some(payloads))
+                }
             };
-            // Run the SAME encoded-payload analysis the standalone path runs
-            // (`process_encoded_payloads` in lib.rs): emit the
-            // `metadata/encoded-payload/*` finding for each payload and
-            // recursively analyze the decoded bytes, merging decoded
-            // traits/findings back. Without this an obfuscated payload inside an
-            // archive member (npm tarball, zip, jar) silently lost its
-            // encoded-payload finding and every trait derived from the decoded
-            // content — detection that the same file gets when scanned
-            // standalone. An archive built without explicit options decodes
-            // under the defaults it is cached under, never not at all.
-            if !payloads.is_empty() {
-                crate::process_encoded_payloads(
-                    payloads,
-                    &mut report,
-                    logical_path,
-                    data,
-                    *file_type,
-                    (self.current_depth + 1) as u32,
-                    &self.options_or_default(),
-                    &self.engine,
-                );
-            }
-
-            // Dedicated analyzers use the shared engine stage. Only an
-            // analyzer that has not run YARA needs this fallback; it must
-            // evaluate inline traits as well as materialize regular hits.
-            if !report
-                .metadata
-                .tools_used
-                .iter()
-                .any(|tool| tool == "yara-x")
-                && self.yara_engine.is_some()
-                && Self::archive_member_yara_skip_reason(relative_path, file_type, data.len())
-                    .is_none()
-            {
-                self.engine.evaluate_and_merge_findings_with_precomputed(
-                    &mut report,
-                    data,
-                    crate::capabilities::AnalysisBorrow::new(None),
-                    None,
-                    None,
-                    None,
-                    self.cancelled.as_deref(),
-                );
-                self.engine
-                    .rules()
-                    .apply_retroactive_unless_suppression_to_findings(&mut report.findings, None);
+            if let Some(payloads) = undecoded {
+                decode(&payloads, &mut report);
             }
 
             // Capture this member's context windows from its OWN bytes, mirroring

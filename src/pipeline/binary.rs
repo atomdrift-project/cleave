@@ -29,6 +29,22 @@ fn set_phase(options: &AnalysisOptions, phase: &str) {
     }
 }
 
+/// The raw-content gate of a binary: the one its evaluation computes for a
+/// small file, else the presence-only sweep the pipeline made beside the
+/// parse of a large one (see `analyze_file_with_resources_at_depth`), else
+/// none, and every raw pattern sweeps the file.
+fn raw_gate(
+    rules: &crate::capabilities::CapabilityMapper,
+    data: &[u8],
+    label: &str,
+    ctx: Option<&crate::analysis_context::AnalysisContext<'_>>,
+) -> Option<crate::capabilities::indexes::RawGateHits> {
+    let file_type = rules.detect_file_type(label);
+    rules
+        .precompute_raw_regex_matches(data, &file_type, false)
+        .or_else(|| ctx?.take_raw_gate(data, &file_type))
+}
+
 /// Mach-O: structure comes from a fat file's primary slice; strings, raw
 /// matching and YARA cover the whole file. One parse of the file gives both.
 pub(super) fn analyze_macho<'d>(
@@ -78,8 +94,7 @@ pub(super) fn analyze_macho<'d>(
     let is_fat = labeled_ranges.len() > 1;
     let mut report =
         analyzer.analyze_structural_with_ctx(path, arch_data, Some(sha256.to_owned()), ctx);
-    let raw_regex =
-        rules.precompute_raw_regex_matches(file_data, &rules.detect_file_type("macho"), false);
+    let raw_regex = raw_gate(rules, file_data, "macho", Some(ctx));
     report.filefacts = Some(crate::types::FilefactsView::of(
         ctx,
         engine.compact_members(),
@@ -131,6 +146,21 @@ pub(super) fn analyze_macho<'d>(
 /// ELF: the full-file context supplies both structure and strings. When
 /// filefacts could not open the bytes, the analyzer's bytes-only entry point
 /// still surfaces the malformed signal.
+/// The analyzer of a top-level ELF under `options` and `engine`: the one
+/// that drafts its analysis beside the parse and the one that completes it.
+pub(super) fn elf_analyzer(
+    options: &crate::AnalysisOptions,
+    engine: &crate::Engine,
+) -> analyzers::elf::ElfAnalyzer {
+    let mut analyzer = analyzers::elf::ElfAnalyzer::new()
+        .with_cancellation(options.cancellation.clone())
+        .with_engine(engine.clone());
+    if let Some(yara) = engine.yara() {
+        analyzer = analyzer.with_yara_arc(yara);
+    }
+    analyzer
+}
+
 pub(super) fn analyze_elf(b: BinaryInput<'_, '_>, analysis_depth: u32) -> AnalysisReport {
     let BinaryInput {
         path,
@@ -149,18 +179,12 @@ pub(super) fn analyze_elf(b: BinaryInput<'_, '_>, analysis_depth: u32) -> Analys
         "ELF: entering structural analysis (YARA already prefetched)"
     );
     let rules = engine.rules();
-    let mut analyzer = analyzers::elf::ElfAnalyzer::new()
-        .with_cancellation(options.cancellation.clone())
-        .with_engine(engine.clone());
-    if let Some(yara) = engine.yara() {
-        analyzer = analyzer.with_yara_arc(yara);
-    }
+    let analyzer = elf_analyzer(options, engine);
     let mut report = match file_ctx {
         Some(ctx) => analyzer.analyze_structural_with_ctx(path, file_data, Some(sha256), ctx),
         None => analyzer.analyze_structural(path, file_data, Some(sha256)),
     };
-    let raw_regex =
-        rules.precompute_raw_regex_matches(file_data, &rules.detect_file_type("elf"), false);
+    let raw_regex = raw_gate(rules, file_data, "elf", file_ctx);
     report.filefacts =
         file_ctx.map(|ctx| crate::types::FilefactsView::of(ctx, engine.compact_members()));
     report.identity = file_ctx.and_then(crate::analysis_context::AnalysisContext::identity);
@@ -228,8 +252,7 @@ pub(super) fn analyze_pe(b: BinaryInput<'_, '_>) -> Result<AnalysisReport> {
         analyzer = analyzer.with_yara_arc(yara.clone());
     }
     let mut report = analyzer.analyze_structural_with_ctx(path, file_data, Some(sha256), ctx);
-    let raw_regex =
-        rules.precompute_raw_regex_matches(file_data, &rules.detect_file_type("pe"), false);
+    let raw_regex = raw_gate(rules, file_data, "pe", Some(ctx));
     report.filefacts = Some(crate::types::FilefactsView::of(
         ctx,
         engine.compact_members(),

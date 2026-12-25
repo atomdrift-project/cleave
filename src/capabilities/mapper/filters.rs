@@ -115,19 +115,101 @@ impl super::CapabilityMapper {
         };
         let mut total = 0;
         loop {
-            let citations = Citations::of(self, report);
+            // Only a low-value wrapper can go, and most reports list none:
+            // the tiers and citations below are then never read.
+            let wrapper = |f: &Finding| self.is_low_value_any_rule(&f.id);
+            let parallel = report.files.len() >= 32 && crate::rayon_nest::inner_work_parallel();
+            let top = report.findings.iter().any(wrapper);
+            let lists_wrapper =
+                |file: &&crate::types::FileAnalysis| file.findings.iter().any(wrapper);
+            let holders: FxHashSet<&str> = if parallel {
+                use rayon::prelude::*;
+                report
+                    .files
+                    .par_iter()
+                    .filter(lists_wrapper)
+                    .map(|file| file.path.as_str())
+                    .collect()
+            } else {
+                report
+                    .files
+                    .iter()
+                    .filter(lists_wrapper)
+                    .map(|file| file.path.as_str())
+                    .collect()
+            };
+            if !top && holders.is_empty() {
+                return total;
+            }
+            // A wrapper's legs and citations are read from where it is
+            // listed, and nothing else reads either (`drops_as_low_value`):
+            // a file that lists no wrapper needs neither worked out, unless
+            // the top level lists one, whose legs are every file's. Working
+            // them out for each of an APK's 10,400 members, most of which
+            // list none, held its report for 0.2 s.
+            let citations = if top {
+                Citations::of(self, report)
+            } else {
+                let vouching: FxHashSet<&str> = holders
+                    .iter()
+                    .flat_map(|path| Citations::holders_for(path))
+                    .collect();
+                Citations::among(self, report, Some(&vouching))
+            };
+            let own_tiers = |file: &&crate::types::FileAnalysis| {
+                let mut own = FxHashMap::default();
+                for f in &file.findings {
+                    raise(&mut own, f);
+                }
+                own
+            };
+            let read: Vec<&crate::types::FileAnalysis> = report
+                .files
+                .iter()
+                .filter(|file| top || holders.contains(file.path.as_str()))
+                .collect();
+            let tiers: Vec<FxHashMap<Istr, Criticality>> = if parallel && read.len() >= 32 {
+                use rayon::prelude::*;
+                read.par_iter().map(own_tiers).collect()
+            } else {
+                read.iter().map(own_tiers).collect()
+            };
             let mut everywhere = FxHashMap::default();
             let mut by_file: FxHashMap<String, FxHashMap<Istr, Criticality>> = FxHashMap::default();
-            for f in &report.findings {
-                raise(&mut everywhere, f);
-            }
-            for file in &report.files {
-                let own = by_file.entry(file.path.clone()).or_default();
-                for f in &file.findings {
-                    raise(own, f);
+            if top {
+                for f in &report.findings {
                     raise(&mut everywhere, f);
                 }
             }
+            for (file, own) in read.iter().zip(tiers) {
+                if top {
+                    for (id, &crit) in &own {
+                        everywhere
+                            .entry(id.clone())
+                            .and_modify(|c: &mut Criticality| *c = (*c).max(crit))
+                            .or_insert(crit);
+                    }
+                }
+                if !holders.contains(file.path.as_str()) {
+                    continue;
+                }
+                // An archive may list one path twice; both entries hold for it.
+                match by_file.entry(file.path.clone()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(own);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        for (id, crit) in own {
+                            slot.get_mut()
+                                .entry(id)
+                                .and_modify(|c| *c = (*c).max(crit))
+                                .or_insert(crit);
+                        }
+                    }
+                }
+            }
+            drop(read);
+            drop(holders);
             let none = FxHashMap::default();
             let removed = report.filter_findings_by_file(|path: Option<&str>| {
                 let legs = path.map_or(&everywhere, |p| by_file.get(p).unwrap_or(&none));
@@ -268,31 +350,83 @@ impl Held {
 
 impl Citations {
     pub(crate) fn of(mapper: &super::CapabilityMapper, report: &AnalysisReport) -> Self {
+        Self::among(mapper, report, None)
+    }
+
+    /// The paths whose composites can vouch for a finding listed at `path`:
+    /// its own and every file it is carved from or packed in
+    /// ([`Self::for_path`]).
+    pub(crate) fn holders_for(path: &str) -> impl Iterator<Item = &str> {
+        use crate::types::{ARCHIVE_DELIMITER, ENCODING_DELIMITER};
+        path.match_indices(ARCHIVE_DELIMITER)
+            .chain(path.match_indices(ENCODING_DELIMITER))
+            .filter_map(|(at, _)| path.get(..at))
+            .chain(std::iter::once(path))
+    }
+
+    /// [`Self::of`], reading only the files `only` names, and the top level:
+    /// enough to answer [`Self::for_path`] for a path whose
+    /// [`Self::holders_for`] are all named, and for no other.
+    pub(crate) fn among(
+        mapper: &super::CapabilityMapper,
+        report: &AnalysisReport,
+        only: Option<&FxHashSet<&str>>,
+    ) -> Self {
         // Before `finalize` the top level is the target's own findings, and
         // archive members are listed relative to it; after, it is the depth-0
         // entry and the top level is empty. An archive may list one path
         // twice; both entries hold for it.
         let root = (!report.findings.is_empty() && !report.target.path.is_empty())
             .then(|| report.target.path.clone());
-        let mut by_holder: FxHashMap<String, Held> = FxHashMap::default();
-        let lists = report
+        let lists: Vec<(&String, &[Finding])> = report
             .files
             .iter()
-            .map(|f| (&f.path, &f.findings))
-            .chain(root.as_ref().map(|root| (root, &report.findings)));
-        for (path, findings) in lists {
-            let held = by_holder.entry(path.clone()).or_default();
+            .filter(|f| only.is_none_or(|only| only.contains(f.path.as_str())))
+            .map(|f| (&f.path, f.findings.as_slice()))
+            .chain(root.as_ref().map(|root| (root, report.findings.as_slice())))
+            .collect();
+        // What a list's composites cite is its own to gather, so the lists
+        // of a large archive are read side by side (see `filter_low_value`).
+        let held_of = |&(_, findings): &(&String, &[Finding])| {
+            let mut held = Held::default();
             for f in findings {
                 held.add(mapper, f);
             }
-        }
-        Self {
-            everywhere: report
+            held
+        };
+        let held: Vec<Held> = if lists.len() >= 32 && crate::rayon_nest::inner_work_parallel() {
+            use rayon::prelude::*;
+            lists.par_iter().map(held_of).collect()
+        } else {
+            lists.iter().map(held_of).collect()
+        };
+        // A top level with no path to place it under is still cited from.
+        let mut everywhere: FxHashSet<Istr> = if root.is_none() {
+            report
                 .findings
                 .iter()
-                .chain(report.files.iter().flat_map(|f| f.findings.iter()))
                 .flat_map(|f| f.trait_refs.iter().cloned())
-                .collect(),
+                .collect()
+        } else {
+            FxHashSet::default()
+        };
+        let mut by_holder: FxHashMap<String, Held> = FxHashMap::default();
+        for (&(path, _), held) in lists.iter().zip(held) {
+            everywhere.extend(held.own.iter().cloned());
+            match by_holder.entry(path.clone()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(held);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let both = slot.get_mut();
+                    both.own.extend(held.own);
+                    both.layers.extend(held.layers);
+                    both.members.extend(held.members);
+                }
+            }
+        }
+        Self {
+            everywhere,
             by_holder,
             root,
             none: FxHashSet::default(),

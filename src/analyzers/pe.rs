@@ -228,26 +228,17 @@ impl PEAnalyzer {
         pe_data: &[u8],
         embedded: &[crate::analyzers::embedded_images::EmbeddedImage],
     ) {
-        let host_path = report.target.path.clone();
-        for image in embedded {
-            if self.is_cancelled() {
-                break;
-            }
-            let Some(bytes) = image.bytes(pe_data) else {
-                continue;
-            };
-            if let Some(files) = crate::analyzers::utils::analyze_embedded_as_child(
-                &bytes,
-                &host_path,
-                crate::analyzers::FileType::Pe,
-                image,
-                self.engine.clone(),
-                self.yara_engine.clone(),
-                &report.analysis_gaps,
-            ) {
-                report.files.extend(files);
-            }
-        }
+        let files = crate::analyzers::utils::analyze_embedded_children(
+            pe_data,
+            &report.target.path,
+            crate::analyzers::FileType::Pe,
+            embedded,
+            &self.engine,
+            self.yara_engine.as_ref(),
+            &report.analysis_gaps,
+            &|| self.is_cancelled(),
+        );
+        report.files.extend(files);
     }
 
     pub(crate) fn analyze_structural_with_ctx<'a>(
@@ -749,16 +740,26 @@ impl PEAnalyzer {
             crate::analyzers::sfx_detector::installer_from_values(ctx.parsed.values(), prefix)
         {
             let inno_password = crate::analyzers::sfx_detector::inno_password(ctx.parsed.values());
-            let sfx_result = crate::analyzers::sfx_detector::analyze_sfx(
-                analysis_path,
-                sfx_kind,
-                marker_offset,
-                inno_password.as_deref(),
-                pe_data,
-                &self.engine,
-                self.yara_engine.clone(),
-                Some(&self.archive_config),
-            );
+            // The installer analyzed beside the extraction is this one,
+            // when the parse names what the forecast did.
+            let sfx_result = ctx
+                .take_sfx(pe_data, analysis_path, sfx_kind, marker_offset)
+                .unwrap_or_else(|| {
+                    crate::analyzers::sfx_detector::analyze_sfx(
+                        analysis_path,
+                        sfx_kind,
+                        marker_offset,
+                        inno_password.as_deref(),
+                        pe_data,
+                        // The file's digest is the image's when nothing
+                        // precedes its `MZ`.
+                        (pe_data.len() == original_data.len())
+                            .then_some(report.target.sha256.as_str()),
+                        &self.engine,
+                        self.yara_engine.clone(),
+                        Some(&self.archive_config),
+                    )
+                });
             report.findings.extend(sfx_result.extraction_findings);
             if sfx_result.tool_missing {
                 report
@@ -843,7 +844,7 @@ impl Analyzer for PEAnalyzer {
         let ctx = match input.parsed_ctx {
             Some(ctx) => ctx,
             None => {
-                opened = input.open_ctx_with(self.engine.filefacts_options());
+                opened = input.open_ctx_beside_raw_gate(&self.engine, "pe");
                 &opened
             }
         };

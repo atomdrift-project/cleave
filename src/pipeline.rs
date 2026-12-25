@@ -286,7 +286,7 @@ mod nesting_limit_tests;
 /// content. Detection must not depend on whether a file was scanned standalone
 /// or as an archive member.
 pub(crate) fn process_encoded_payloads(
-    encoded_payloads: Vec<types::ExtractedPayload>,
+    encoded_payloads: &[types::ExtractedPayload],
     report: &mut types::AnalysisReport,
     path: &std::path::Path,
     source: &[u8],
@@ -303,7 +303,7 @@ pub(crate) fn process_encoded_payloads(
         {
             break;
         }
-        if let Some(reason) = payload_filter::skip_reason(file_type, &payload, source, report) {
+        if let Some(reason) = payload_filter::skip_reason(file_type, payload, source, report) {
             tracing::debug!(reason, preview = %payload.preview, "skipping decoded payload");
             continue;
         }
@@ -907,6 +907,11 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
         file_type,
         path.display()
     );
+    // A caller that readies something per type hears of this file's as it
+    // does of each member's: what scores an archive scores the file it is.
+    if let Some(seen) = &options.member_types {
+        (seen.0)(&crate::analyzers::FileTypeExt::report_file_type(&file_type));
+    }
 
     // Explicit file analysis should still run for unknown top-level inputs so callers can
     // inspect ad hoc files directly. Directory scans keep their own pre-filtering logic.
@@ -1107,7 +1112,54 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             facts_options.clone()
         };
         let ctx = crate::analysis_context::AnalysisContext::open_with(opts, path, file_data);
-        let _ = ctx.text_rows();
+        // An ELF's embedded images are analyzed as children beside its
+        // extraction, where this analysis may fan out: they read the bytes
+        // alone, and on a large binary would otherwise wait seconds for the
+        // function recovery that the parse finishes with.
+        if file_type == FileType::Elf && crate::rayon_nest::inner_work_parallel() {
+            let cancelled = || {
+                options
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            };
+            rayon::join(
+                || {
+                    let _ = ctx.text_rows();
+                    // What the analysis makes of the parse alone, made
+                    // while the children are still on their way.
+                    binary::elf_analyzer(options, engine).draft_ahead(
+                        path,
+                        file_data,
+                        Some(sha256_hex.as_str()),
+                        &ctx,
+                    );
+                },
+                || {
+                    analyzers::utils::analyze_embedded_children_ahead(
+                        &ctx, engine, &cancelled, true,
+                    );
+                },
+            );
+        } else if file_type == FileType::Pe && crate::rayon_nest::inner_work_parallel() {
+            // A PE's PyInstaller archive is unpacked and analyzed beside
+            // its extraction likewise.
+            rayon::join(
+                || {
+                    let _ = ctx.text_rows();
+                },
+                || {
+                    analyzers::sfx_detector::analyze_sfx_ahead(
+                        &ctx,
+                        sha256_hex.as_str(),
+                        engine,
+                        &analyzers::archive::ArchiveAnalyzerConfig::from_analysis_options(options),
+                    );
+                },
+            );
+        } else {
+            let _ = ctx.text_rows();
+        }
         (Some(ctx), t.elapsed().as_millis() as u64)
     };
     // Release the parsed file before analyzing decoded children. The report now
@@ -1123,7 +1175,40 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             // uruk-hai drove 111/128 cores while completing fewer files than 24).
             // Keep the overlap only on the single-analysis fast path.
             if crate::rayon_nest::inner_work_parallel() {
-                let ((ctx, ms), yara) = rayon::join(open_ctx_strings, || yara_prefetch(ftypes));
+                // A native binary above `RAW_GATE_MAX_BYTES` gets no
+                // raw-content gate within its evaluation, so every raw regex
+                // that applies to its type sweeps the whole file: on a 148 MB
+                // Go library ~140 such traits were 12 of the evaluation's 30
+                // CPU-seconds, and the type's string and symbol indexes were
+                // then built for ~0.7 s with the pool idle. Both read only
+                // the bytes and the rules, and the parse beside them spends
+                // seconds on one thread (function recovery): swept and built
+                // here, as an archive's large members already are, they cost
+                // the evaluation nothing. Presence only, exactly the gate the
+                // member path holds; the arm takes it from the context.
+                let gate_label = match file_type {
+                    FileType::Elf => Some("elf"),
+                    FileType::Pe => Some("pe"),
+                    FileType::MachO => Some("macho"),
+                    _ => None,
+                }
+                .filter(|_| file_data.len() > crate::capabilities::RAW_GATE_MAX_BYTES);
+                let gate_ahead = || {
+                    let label = gate_label?;
+                    let rules = engine.rules();
+                    let gate_type = rules.detect_file_type(label);
+                    let ((), hits) = rayon::join(
+                        || rules.warm_text_indexes(label),
+                        || rules.sweep_raw_gate(file_data, &gate_type),
+                    );
+                    hits.map(|hits| (gate_type, hits))
+                };
+                let ((ctx, ms), (yara, gate)) = rayon::join(open_ctx_strings, || {
+                    rayon::join(|| yara_prefetch(ftypes), gate_ahead)
+                });
+                if let (Some(ctx), Some((gate_type, hits))) = (ctx.as_ref(), gate) {
+                    ctx.hold_raw_gate(gate_type, hits);
+                }
                 (ctx, ms, yara)
             } else {
                 let (ctx, ms) = open_ctx_strings();
@@ -1351,7 +1436,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
         set_phase("payloads");
     }
     process_encoded_payloads(
-        encoded_payloads,
+        &encoded_payloads,
         &mut report,
         path,
         rule_data,
@@ -1360,6 +1445,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
         options,
         engine,
     );
+    drop(encoded_payloads);
     let stage_payloads_ms = payloads_start.elapsed().as_millis() as u64;
 
     // Bail early if cancelled — skip YARA and remaining phases

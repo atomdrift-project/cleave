@@ -237,7 +237,7 @@ pub(crate) fn pick_analyzer(
 /// - Nested files the sub-analyzer produced (archive members,
 ///   sub-sub-files) come along with their depths bumped by
 ///   `child_depth` so the lineage stays correct.
-fn flatten_subreport(
+pub(super) fn flatten_subreport(
     report: crate::types::AnalysisReport,
     bytes: &[u8],
     virtual_path: &str,

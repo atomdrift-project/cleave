@@ -49,7 +49,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
 
-mod dispatch;
+pub(super) mod dispatch;
 use dispatch::{
     FLIGHT_WAIT_MIN_BYTES, MEMBER_ANALYSIS_DEPTH, NextBatch, disk_member_priority,
     for_each_priority_member, member_priority, par_filter_fold_members,
@@ -1654,7 +1654,7 @@ impl ArchiveAnalyzer {
     /// Work-stealing joins on the shared pool cannot deadlock, the `stacker`
     /// red zone absorbs stolen-frame stack growth, and the member window
     /// bounds in-flight bytes.
-    fn members_run_parallel(&self, member_count: usize) -> bool {
+    pub(super) fn members_run_parallel(&self, member_count: usize) -> bool {
         // When sibling top-level files are already occupying independent
         // blocking workers, keep each archive's member walk on that worker.
         // Letting every one of 24 top-level archives enqueue an ordered member

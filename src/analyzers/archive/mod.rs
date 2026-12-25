@@ -10,6 +10,9 @@ mod guards_test;
 mod iso;
 mod member_data;
 mod passwords;
+mod patches;
+#[cfg(test)]
+mod patches_tests;
 mod read_ahead;
 mod rpa;
 mod source_context;
@@ -306,6 +309,8 @@ pub(crate) struct ArchiveAnalyzer {
     /// The type of the archive this analyzer reads, set when it begins: the
     /// `parent.type` of each of its members. An analyzer reads one archive.
     archive_type: std::sync::OnceLock<FileType>,
+    /// Archives beside this one that may hold what its patches change.
+    originals: Vec<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -389,6 +394,7 @@ impl ArchiveAnalyzer {
             analysis_options: None,
             budget: Arc::default(),
             archive_type: std::sync::OnceLock::new(),
+            originals: Vec::new(),
         }
     }
 
@@ -404,6 +410,13 @@ impl ArchiveAnalyzer {
     #[must_use]
     pub(crate) fn with_max_memory_file_size(mut self, size_bytes: u64) -> Self {
         self.max_memory_file_size = size_bytes;
+        self
+    }
+
+    /// Set the archives that may hold what this one's patches change.
+    #[must_use]
+    pub(crate) fn with_originals(mut self, originals: Vec<std::path::PathBuf>) -> Self {
+        self.originals = originals;
         self
     }
 
@@ -553,6 +566,7 @@ impl ArchiveAnalyzer {
             analysis_options: self.analysis_options.clone(),
             budget: self.budget.clone(),
             archive_type: self.archive_type.clone(),
+            originals: self.originals.clone(),
         }
     }
 
@@ -719,6 +733,7 @@ impl ArchiveAnalyzer {
             scan: ahead.scan.into_inner(),
             sweeps: ahead.sweeps.into_inner().flatten(),
         };
+        self.apply_patches(&mut report, data, archive_path);
         self.evaluate_container_findings(&mut report, data, file_type, ahead);
         Ok(report)
     }

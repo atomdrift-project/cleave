@@ -511,7 +511,7 @@ pub(super) fn with_nested_archive_stack<T>(work: impl FnOnce() -> Result<T>) -> 
 /// a parallel member task, so a second fan-out level only deepens rayon nesting
 /// — extra deadlock pressure on small pools (an embedding host runs 4-thread slots sized
 /// precisely for the recursion chain) — without exposing usable parallelism.
-pub(super) fn par_filter_map_members<T, U, F>(items: &[T], parallel: bool, f: F) -> Vec<U>
+pub(in super::super) fn par_filter_map_members<T, U, F>(items: &[T], parallel: bool, f: F) -> Vec<U>
 where
     T: Sync,
     U: Send,

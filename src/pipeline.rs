@@ -951,8 +951,22 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
         }));
     }
 
+    // A patch is read with the files it was made for when they lie beside it.
+    // That result is about more than these bytes, so no cache holds it.
+    let neighbors = if analysis_depth == 0 {
+        analyzers::patched_files::originals::Neighbors::of(path, file_type, file_data)
+    } else {
+        Default::default()
+    };
+    let cached = || {
+        neighbors
+            .is_empty()
+            .then(|| cached_report(&sha256_hex, file_type_key, options, engine, path))
+            .flatten()
+    };
+
     set_phase("cleave:cache_lookup");
-    if let Some(report) = cached_report(&sha256_hex, file_type_key, options, engine, path) {
+    if let Some(report) = cached() {
         memory_tracker::log_after_file_processing(path_label, file_size, analysis_start.elapsed());
         return Ok(report);
     }
@@ -961,6 +975,9 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     // the same SHA256 at the same time. The persistent cache cannot prevent
     // that first-wave race, so single-flight identical analyses in-process.
     let (flight, archive_walk) = loop {
+        if !neighbors.is_empty() {
+            break (None, None);
+        }
         // A root's name can change its findings, even for identical archives.
         // Share the walk before evaluating the container under each name.
         if analysis_depth == 0 && analyzers::archive::shareable_walk(file_type) {
@@ -1014,7 +1031,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
 
     // Recheck persistent caches after becoming owner. A non-overlapping
     // caller may have completed between the first lookup and acquisition.
-    if let Some(report) = cached_report(&sha256_hex, file_type_key, options, engine, path) {
+    if let Some(report) = cached() {
         if let Some(flight) = flight {
             flight.complete(None);
         }
@@ -1248,6 +1265,7 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
             file_type,
         )
         .with_sha256(sha256_hex.clone());
+        input.trees = &neighbors.trees;
         input.cancellation = options.cancellation.clone();
         input.lineage = lineage.cloned();
 
@@ -1329,7 +1347,8 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
                     .with_engine(engine.clone())
                     .with_zip_passwords(options.zip_passwords.clone())
                     .with_max_memory_file_size(options.max_memory_file_size)
-                    .with_analysis_options(Arc::new(options.clone()));
+                    .with_analysis_options(Arc::new(options.clone()))
+                    .with_originals(neighbors.archives.clone());
                 if let Some(engine) = yara_engine {
                     analyzer = analyzer.with_yara_arc(engine.clone());
                 }
@@ -1606,7 +1625,9 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
     // `mapper::store`): nothing it computed is kept until it has finished
     // complete, so a nested analysis inside it keeps nothing at all.
     let rules = engine.rules();
-    let keep = !rules.subset_incomplete() && (analysis_depth == 0 || !rules.is_subset());
+    let keep = neighbors.is_empty()
+        && !rules.subset_incomplete()
+        && (analysis_depth == 0 || !rules.is_subset());
 
     // Store result in per-file cache (cross-context: shared with archive member analysis)
     if keep {

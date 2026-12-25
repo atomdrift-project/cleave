@@ -65,6 +65,7 @@ pub(crate) mod unified;
 pub(crate) mod ci_secret_file_flow;
 mod declared_sources;
 pub(crate) mod generic;
+pub(crate) mod patched_files;
 
 // Embedded code detector (analyzes code found in strings)
 pub mod embedded_code_detector;

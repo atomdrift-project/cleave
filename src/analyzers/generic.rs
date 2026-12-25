@@ -932,6 +932,12 @@ impl Analyzer for GenericAnalyzer {
         if self.detect_embedded && self.file_type == FileType::StaticLib {
             self.attach_static_library_members(input, &mut report);
         }
+        if this.detect_embedded
+            && this.file_type == FileType::Text
+            && let Some(ctx) = source_ctx
+        {
+            super::patched_files::append(input, &ctx.parsed, &this.engine, &mut report);
+        }
         Ok(report)
     }
 }

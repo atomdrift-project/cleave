@@ -104,6 +104,20 @@ impl ArchiveMembers {
         Ok(Some(Self(store)))
     }
 
+    /// The members' paths, in no order. A tar too large to hold lists none.
+    pub(crate) fn names(&self) -> Vec<String> {
+        match &self.0 {
+            Store::Tar(held) => held.keys().cloned().collect(),
+            Store::Zip(zip) => zip
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .file_names()
+                .filter_map(|name| Some(name.ok()?.into_owned()))
+                .collect(),
+            Store::Stream(_) => Vec::new(),
+        }
+    }
+
     /// Read one member.
     ///
     /// # Errors

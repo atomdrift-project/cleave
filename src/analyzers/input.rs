@@ -60,6 +60,11 @@ pub struct AnalysisInput<'a> {
 
     /// Where the input sits when it is a leaf of another file.
     pub lineage: Option<Lineage>,
+
+    /// Directories that may hold the originals of the files a patch changes.
+    /// Set only for the file a scan was asked for: a member's path names
+    /// nothing on disk.
+    pub(crate) trees: &'a [std::path::PathBuf],
 }
 
 /// Where a file inside another sits: the type of the file it is part of,
@@ -141,6 +146,7 @@ impl<'a> AnalysisInput<'a> {
             cancellation: None,
             parsed_ctx: None,
             lineage: None,
+            trees: &[],
         }
     }
 
@@ -164,6 +170,7 @@ impl<'a> AnalysisInput<'a> {
             cancellation: None,
             parsed_ctx: None,
             lineage: None,
+            trees: &[],
         }
     }
 
@@ -188,6 +195,7 @@ impl<'a> AnalysisInput<'a> {
             cancellation: None,
             parsed_ctx: None,
             lineage: None,
+            trees: &[],
         }
     }
 

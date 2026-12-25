@@ -419,8 +419,6 @@ opt-level = 3
 opt-level = 3
 
 [patch.crates-io]
-# Inherited from a sibling by update-deps: [patch] applies only in the root.
-xz2 = { git = "https://github.com/atomdrift-project/filefacts.git" }
 # Avoid allocating placeholder objects for undefined YARA-X lookups.
 yara-x = { git = "https://github.com/tstromberg/yara-x", branch = "perf" }
 # Fold Unicode ranges by visiting only mapped code points.
@@ -440,6 +438,7 @@ tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
 # move together. A git URL, not a path, so that update-deps can copy this
 # line into every sibling.
 xz2 = { git = "https://github.com/atomdrift-project/filefacts.git" }
+
 # Thread CPU clock for the per-query AST budgets (`ast_walker::thread_cpu_time`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }

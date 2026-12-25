@@ -77,8 +77,11 @@ impl super::CapabilityMapper {
         if let Some(inputs) = cached {
             return inputs.iter().all(|i| i.same_under(a, b));
         }
+        // Only rules for `rule_ft` matter, so a one-type rule subset can answer
+        // for the types it covers; for any other, its run is discarded.
+        self.rules.note_file_type(rule_ft);
         let mut out = Vec::new();
-        for t in self.rules.all_traits() {
+        for (_, t) in self.rules.loaded_traits() {
             if !t.r#for.is_empty() && !RuleFileType::rule_applies_to(&t.r#for, rule_ft) {
                 continue;
             }
@@ -92,7 +95,7 @@ impl super::CapabilityMapper {
                 }
             }
         }
-        for r in self.rules.all_composites() {
+        for (_, r) in self.rules.loaded_composites() {
             if !r.r#for.is_empty() && !RuleFileType::rule_applies_to(&r.r#for, rule_ft) {
                 continue;
             }

@@ -1,0 +1,344 @@
+use super::*;
+use crate::capabilities::CapabilityMapper;
+use crate::composite_rules::{FileType, Platform};
+use crate::types::{AnalysisReport, TargetInfo};
+
+/// Ordinary traits on both sides of every test: two HTTP clients in one
+/// directory, a launch, and an obfuscation.
+const ORDINARY: &str = r#"
+defaults: {for: [javascript], platforms: [all], crit: notable}
+traits:
+  - id: fetch
+    desc: Calls fetch
+    if: {type: text, substr: "fetch("}
+  - id: axios
+    desc: Calls axios
+    if: {type: text, substr: "axios("}
+"#;
+
+fn mapper(rules: &str) -> (tempfile::TempDir, CapabilityMapper) {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("micro-behaviors/net/http/client.yaml", ORDINARY),
+        ("objectives/release/test.yaml", rules),
+    ] {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let mapper = CapabilityMapper::from_directory_exact(
+        dir.path(),
+        crate::LoadOptions {
+            full_validation: false,
+            ..crate::LoadOptions::default()
+        },
+    )
+    .unwrap();
+    (dir, mapper)
+}
+
+fn finding(id: &str) -> Finding {
+    Finding {
+        id: id.into(),
+        crit: Criticality::Notable,
+        ..Finding::default()
+    }
+}
+
+/// What `rules` find when a file goes from the findings `old` to `new`.
+fn judged(rules: &str, old: &[&str], new: &[&str], delta: &serde_json::Value) -> Vec<String> {
+    let (_dir, mapper) = mapper(rules);
+    let side = |ids: &[&str]| ids.iter().map(|id| finding(id)).collect::<Vec<_>>();
+    let mut report = AnalysisReport::new(TargetInfo::default());
+    report.values_tree = Some(Box::new(serde_json::json!({ "delta": delta })));
+    let (old, new) = (side(old), side(new));
+    let (old, new) = (visible(&old), visible(&new));
+    let ctx = context(&report, FileType::JavaScript, &[Platform::All], &old, &new);
+    mapper
+        .rules
+        .drift()
+        .evaluate(&ctx)
+        .into_iter()
+        .map(|f| format!("{}={:?}", f.id.rsplit_once("::").unwrap().1, f.crit))
+        .collect()
+}
+
+const FETCH: &str = "micro-behaviors/net/http::fetch";
+const AXIOS: &str = "micro-behaviors/net/http::axios";
+
+const GAINS: &str = r#"
+defaults: {for: [javascript], platforms: [all]}
+composite_rules:
+  - id: gains-client
+    desc: File gains an HTTP client
+    crit: suspicious
+    all: [{gained: micro-behaviors/net/http}]
+  - id: gains-fetch
+    desc: File gains fetch
+    crit: suspicious
+    all: [{gained: "micro-behaviors/net/http::fetch"}]
+  - id: loses-client
+    desc: File loses its HTTP client
+    crit: notable
+    all: [{lost: micro-behaviors/net/http}]
+"#;
+
+#[test]
+fn a_file_gains_what_only_its_new_side_matches() {
+    let none = serde_json::json!({});
+    assert_eq!(
+        judged(GAINS, &[], &[FETCH], &none),
+        ["gains-client=Suspicious", "gains-fetch=Suspicious"]
+    );
+    assert_eq!(
+        judged(GAINS, &[FETCH], &[], &none),
+        ["loses-client=Notable"]
+    );
+    assert!(judged(GAINS, &[FETCH], &[FETCH], &none).is_empty());
+}
+
+/// Swapping one client for another brings no new capability, so a directory
+/// gains nothing, though the rule itself is new.
+#[test]
+fn a_directory_is_gained_only_when_nothing_in_it_was_there() {
+    assert_eq!(
+        judged(GAINS, &[AXIOS], &[FETCH], &serde_json::json!({})),
+        ["gains-fetch=Suspicious"]
+    );
+}
+
+/// Without an old side to compare with, nothing is gained or lost.
+#[test]
+fn an_ordinary_context_gains_nothing() {
+    let report = AnalysisReport::new(TargetInfo::default());
+    let findings = [finding(FETCH)];
+    let findings = visible(&findings);
+    let mut ctx = context(
+        &report,
+        FileType::JavaScript,
+        &[Platform::All],
+        &[],
+        &findings,
+    );
+    ctx.old_findings = None;
+    let (_dir, mapper) = mapper(GAINS);
+    assert!(mapper.rules.drift().evaluate(&ctx).is_empty());
+}
+
+/// `z-context` sorts after the rules that name it, so evaluating in load
+/// order would miss it: `unless:` and `downgrade:` must see what they cite.
+#[test]
+fn a_rule_is_evaluated_after_everything_it_cites() {
+    const RULES: &str = r#"
+defaults: {for: [javascript], platforms: [all]}
+traits:
+  - id: minor
+    desc: Change is a minor release
+    crit: component
+    if: {type: value, path: delta.unit, exact: minor}
+composite_rules:
+  - id: a-lowered
+    desc: File gains fetch
+    crit: hostile
+    all: [{gained: "micro-behaviors/net/http::fetch"}]
+    downgrade: {any: [{id: z-context}]}
+  - id: b-withheld
+    desc: File gains fetch
+    crit: suspicious
+    all: [{gained: "micro-behaviors/net/http::fetch"}]
+    unless: [{id: z-context}]
+  - id: z-context
+    desc: Release promises features
+    crit: component
+    all: [{id: minor}]
+"#;
+    let unit = |unit: &str| serde_json::json!({ "unit": unit });
+    assert_eq!(
+        judged(RULES, &[], &[FETCH], &unit("minor")),
+        ["a-lowered=Suspicious"]
+    );
+    assert_eq!(
+        judged(RULES, &[], &[FETCH], &unit("patch")),
+        ["a-lowered=Hostile", "b-withheld=Suspicious"]
+    );
+}
+
+/// What a rule reads makes it a drift rule, or citing one by id does. Naming
+/// a directory that holds one does not.
+#[test]
+fn the_loader_sets_drift_rules_apart_by_what_they_read() {
+    const RULES: &str = r#"
+defaults: {for: [javascript], platforms: [all]}
+traits:
+  - id: small
+    desc: Change touches one file
+    crit: notable
+    if: {type: metrics, field: delta.files_touched, max: 1}
+composite_rules:
+  - id: cites-small
+    desc: Small change with fetch
+    crit: notable
+    all: [{id: small}, {id: "micro-behaviors/net/http::fetch"}]
+  - id: ordinary
+    desc: Names the directory only
+    crit: notable
+    all: [{id: objectives/release}, {id: "micro-behaviors/net/http::fetch"}]
+"#;
+    let (_dir, mapper) = mapper(RULES);
+    let drift = mapper.rules.drift();
+    let ids = |rules: &[CompositeTrait]| rules.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    assert_eq!(drift.traits[0].id, "objectives/release::small");
+    assert_eq!(ids(&drift.composites), ["objectives/release::cites-small"]);
+    assert_eq!(
+        ids(mapper.rules.all_composites()),
+        ["objectives/release::ordinary"]
+    );
+    assert!(
+        mapper
+            .rules
+            .all_traits()
+            .iter()
+            .all(|t| !t.id.ends_with("::small"))
+    );
+}
+
+#[test]
+fn a_drift_rule_is_told_what_it_cannot_read() {
+    fn problems_of(rules: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let mappings: crate::capabilities::models::TraitMappings =
+            crate::yaml::from_str(rules).unwrap();
+        drop(dir);
+        let traits: Vec<TraitDefinition> = mappings
+            .traits
+            .into_iter()
+            .map(|raw| TraitDefinition {
+                id: raw.id,
+                crit: Criticality::Baseline,
+                r#if: raw.condition.unwrap(),
+                ..Default::default()
+            })
+            .collect();
+        let composites: Vec<CompositeTrait> = mappings
+            .composite_rules
+            .into_iter()
+            .map(|raw| CompositeTrait {
+                id: raw.id,
+                all: raw.all,
+                near_lines: raw.near_lines,
+                ..Default::default()
+            })
+            .collect();
+        problems(&traits, &composites, |field| field == "text.lines")
+            .into_iter()
+            .map(|(id, problem)| format!("{id}: {problem}\n"))
+            .collect()
+    }
+    let clean = "traits:\n  - {id: a, desc: d, if: {type: metrics, field: delta.growth.text.lines, min: 2}}\n";
+    assert_eq!(problems_of(clean), "");
+    for (rules, says) in [
+        (
+            "traits:\n  - {id: a, desc: d, if: {type: metrics, field: delta.nonsense, min: 2}}\n",
+            "no such measurement",
+        ),
+        (
+            "traits:\n  - {id: a, desc: d, if: {type: metrics, field: delta.old.nonsense, min: 2}}\n",
+            "no such measurement",
+        ),
+        (
+            "traits:\n  - {id: a, desc: d, if: {type: value, path: delta.bump, exact: x}}\n",
+            "no such value",
+        ),
+        (
+            "composite_rules:\n  - {id: c, desc: d, near_lines: 3, all: [{gained: x/y}]}\n",
+            "takes no `near_lines:`",
+        ),
+        (
+            "composite_rules:\n  - {id: c, desc: d, all: [{gained: x/y}, {type: text, substr: abc}]}\n",
+            "no file to search",
+        ),
+        (
+            "traits:\n  - {id: b, desc: d, if: {type: text, substr: abc}}\ncomposite_rules:\n  - {id: c, desc: d, all: [{gained: b}]}\n",
+            "below notable",
+        ),
+        (
+            "traits:\n  - {id: b, desc: d, if: {type: value, path: delta.unit, exact: x}}\ncomposite_rules:\n  - {id: c, desc: d, all: [{gained: b}]}\n",
+            "already about a change",
+        ),
+    ] {
+        let found = problems_of(rules);
+        assert!(found.contains(says), "{rules}\nsaid: {found}");
+    }
+}
+
+/// The compiled form carries the rules, their order and their files.
+#[test]
+fn compiled_rules_keep_drift_rules() {
+    let (dir, loaded) = mapper(GAINS);
+    let set = CapabilityMapper::compile(dir.path()).unwrap();
+    let file = dir.path().join("rules.compiled");
+    crate::compiled_rules::write(&file, dir.path(), &set, "", None, None, None, 1).unwrap();
+    let back = crate::compiled_rules::CompiledRules::open(&file)
+        .unwrap()
+        .load(dir.path(), |_| true)
+        .unwrap();
+    let shape = |rules: &DriftRules| {
+        rules
+            .composites
+            .iter()
+            .map(|r| (r.id.clone(), r.defined_in.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(back.drift.composites.len(), 3);
+    assert_eq!(shape(&back.drift), shape(&set.drift));
+    assert_eq!(back.drift.rounds, loaded.rules.drift().rounds);
+}
+
+/// The trace says of each condition whether it held, and if not, why.
+#[test]
+fn a_trace_says_why_a_rule_did_not_fire() {
+    const RULES: &str = r#"
+defaults: {for: [javascript], platforms: [all]}
+traits:
+  - id: patch
+    desc: Change is a patch
+    crit: notable
+    if: {type: value, path: delta.unit, exact: patch}
+composite_rules:
+  - id: patch-gains-client
+    desc: Patch gains an HTTP client
+    crit: suspicious
+    all: [{id: patch}, {gained: micro-behaviors/net/http}]
+"#;
+    let (_dir, mapper) = mapper(RULES);
+    let mut report = AnalysisReport::new(TargetInfo::default());
+    report.values_tree = Some(Box::new(serde_json::json!({"delta": {"unit": "minor"}})));
+    let (old, new) = ([finding(AXIOS)], [finding(FETCH)]);
+    let (old, new) = (visible(&old), visible(&new));
+    let ctx = context(&report, FileType::JavaScript, &[Platform::All], &old, &new);
+    let said: String = mapper
+        .rules
+        .drift()
+        .trace(&ctx, "objectives/release")
+        .iter()
+        .map(|trace| trace.render("a.js"))
+        .collect();
+    assert!(
+        said.contains("✗ if: delta.unit patch (it is \"minor\")"),
+        "{said}"
+    );
+    assert!(said.contains("(the new file lacks it)"), "{said}");
+    assert!(said.contains("(the old file has it too)"), "{said}");
+}
+
+/// A weak finding may or may not have survived its report, so neither side is
+/// judged by one.
+#[test]
+fn findings_below_notable_are_not_seen() {
+    let weak = Finding {
+        crit: Criticality::Baseline,
+        ..finding(FETCH)
+    };
+    assert!(visible(std::slice::from_ref(&weak)).is_empty());
+    assert_eq!(visible(&[weak, finding(AXIOS)]).len(), 1);
+}

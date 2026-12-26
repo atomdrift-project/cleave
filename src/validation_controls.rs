@@ -69,6 +69,8 @@ const HARD_VALIDATOR_IDS: &[&str] = &[
     "score-caps",
     // A trait or composite that references itself never fires.
     "self-reference",
+    // A rule about a change that reads something no change records never fires.
+    "drift-rule",
     // A suppression that trusts an unverified signature lets whoever made the
     // certificate excuse the rule.
     "unverified-signature-suppressor",
@@ -996,6 +998,13 @@ pub(crate) const VALIDATOR_SPECS: &[ValidatorSpec] = &[
         display_id: "unknown-metric",
         description: "Trait references a metric field this engine does not define.",
         fix: "Use a known metric field; a newer field degrades gracefully on older engines.",
+    },
+    ValidatorSpec {
+        id: "drift-rule",
+        category: ValidatorCategory::Policy,
+        display_id: "drift-rule",
+        description: "Rule about a change reads something a change does not record.",
+        fix: "Use `id:`, `gained:`, `lost:` and `delta.` facts; put every other matcher in an ordinary rule and cite it.",
     },
     ValidatorSpec {
         id: "composite-inline-primitive",

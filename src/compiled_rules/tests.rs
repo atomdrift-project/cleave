@@ -80,6 +80,7 @@ fn defined_in_is_stored_relative_and_joined_to_the_readers_root() {
             defined_in: "/traits/objectives/impact/msdos.yaml".into(),
             ..Default::default()
         }],
+        drift: Default::default(),
         parse_errors: vec!["objectives/broken.yaml: bad".into()],
     };
     let (_dir, path) = write_tmp(&set, Path::new("/traits"));
@@ -126,6 +127,7 @@ fn loading_restores_yara_runtime_state() {
     let set = RuleSet {
         traits: vec![atomic],
         composites: vec![composite],
+        drift: Default::default(),
         parse_errors: Vec::new(),
     };
     let (_dir, path) = write_tmp(&set, Path::new("/traits"));

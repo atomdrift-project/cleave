@@ -12,6 +12,10 @@ pub(crate) fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
+pub(crate) fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 pub(crate) fn is_zero_f32(n: &f32) -> bool {
     *n == 0.0
 }
@@ -28,6 +32,7 @@ pub(crate) mod code_structure;
 pub mod compact;
 pub(crate) mod core;
 pub(crate) mod diff;
+pub(crate) mod drift;
 pub mod field_paths;
 pub(crate) mod file_analysis;
 pub mod filefacts_view;
@@ -77,6 +82,8 @@ pub use binary::{
     AnalysisMetadata, Export, Function, Import, MatchedString, Section, StringInfo, StringType,
     SyscallInfo, YaraMatch,
 };
+
+pub use drift::{Drift, FileDrift, Release, Unit};
 
 pub use diff::{
     Changed, DiffReportV1, DiffSummary, FileDiffEntry, FileStatus, IdentityDiff, KvChange,

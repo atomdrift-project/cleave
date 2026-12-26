@@ -40,9 +40,52 @@ pub fn format_terminal(report: &AnalysisReport) -> String {
     };
     let mut out = String::new();
     header::write(&mut out, diff);
+    if let Some(drift) = &report.drift {
+        write_drift(&mut out, drift);
+    }
     panes::write(&mut out, diff);
     ledger::write_jitter(&mut out, diff);
     crate::output::sanitize_terminal_output(&out).into_owned()
+}
+
+/// What the drift rules made of the change, ahead of the change itself:
+/// worst first, each finding once, with the files it is about.
+fn write_drift(out: &mut String, drift: &crate::types::Drift) {
+    use std::fmt::Write as _;
+    let mut findings: Vec<(&crate::types::Finding, Vec<&str>)> = Vec::new();
+    for file in &drift.files {
+        for finding in &file.findings {
+            match findings.iter_mut().find(|(seen, _)| seen.id == finding.id) {
+                Some((_, files)) => files.push(&file.path),
+                None => findings.push((finding, vec![&file.path])),
+            }
+        }
+    }
+    if findings.is_empty() {
+        return;
+    }
+    findings.sort_by_key(|(finding, _)| std::cmp::Reverse(crit_rank(finding.crit)));
+    let _ = writeln!(
+        out,
+        "\n{}  {}",
+        "drift".bold(),
+        drift.release.unit.to_string().dimmed()
+    );
+    for (finding, files) in findings {
+        let more = match files.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        let _ = writeln!(
+            out,
+            "  {} {}  {}\n      {}{}",
+            crit_dots(finding.crit),
+            finding.desc,
+            short_id(&finding.id).dimmed(),
+            files[0],
+            more
+        );
+    }
 }
 
 // =============================================================================

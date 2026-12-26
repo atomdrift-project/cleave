@@ -457,7 +457,7 @@ fn score_condition(condition: &Condition) -> f32 {
             }
             score *= RAW_MATCH_MULTIPLIER;
         }
-        Condition::Trait { id } => {
+        Condition::Trait { id } | Condition::Gained { id } | Condition::Lost { id } => {
             score += score_string_value(id);
         }
         Condition::TreeSitter(TreeSitterQuery {
@@ -872,14 +872,16 @@ fn calculate_composite_precision_indexed(
             let mut all_scores = Vec::new();
             for cond in conditions {
                 let score = match cond {
-                    Condition::Trait { id } => referenced_precision(
-                        id,
-                        composite_lookup,
-                        trait_lookup,
-                        reference_index,
-                        cache,
-                        visiting,
-                    ),
+                    Condition::Trait { id } | Condition::Gained { id } | Condition::Lost { id } => {
+                        referenced_precision(
+                            id,
+                            composite_lookup,
+                            trait_lookup,
+                            reference_index,
+                            cache,
+                            visiting,
+                        )
+                    }
                     _ => score_condition(cond),
                 };
                 all_scores.push(score);
@@ -892,14 +894,16 @@ fn calculate_composite_precision_indexed(
             let branch_scores: Vec<f32> = conditions
                 .iter()
                 .map(|cond| match cond {
-                    Condition::Trait { id } => referenced_precision(
-                        id,
-                        composite_lookup,
-                        trait_lookup,
-                        reference_index,
-                        cache,
-                        visiting,
-                    ),
+                    Condition::Trait { id } | Condition::Gained { id } | Condition::Lost { id } => {
+                        referenced_precision(
+                            id,
+                            composite_lookup,
+                            trait_lookup,
+                            reference_index,
+                            cache,
+                            visiting,
+                        )
+                    }
                     _ => score_condition(cond),
                 })
                 .collect();
@@ -917,14 +921,16 @@ fn calculate_composite_precision_indexed(
             let scores: Vec<f32> = unless_conds
                 .iter()
                 .map(|cond| match cond {
-                    Condition::Trait { id } => referenced_precision(
-                        id,
-                        composite_lookup,
-                        trait_lookup,
-                        reference_index,
-                        cache,
-                        visiting,
-                    ),
+                    Condition::Trait { id } | Condition::Gained { id } | Condition::Lost { id } => {
+                        referenced_precision(
+                            id,
+                            composite_lookup,
+                            trait_lookup,
+                            reference_index,
+                            cache,
+                            visiting,
+                        )
+                    }
                     _ => score_condition(cond),
                 })
                 .collect();

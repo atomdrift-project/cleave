@@ -244,6 +244,7 @@ const VALIDATORS: &[(&str, Check)] = &[
     ("retired-internal-refs", references::retired_internal_refs),
     ("invalid-overrides", references::invalid_overrides),
     ("third-party-config", references::third_party_config),
+    ("drift-rule", references::drift_rules),
 
     // Tier boundaries and the `crit: exception` contract.
     ("cap-obj-violations", tiers::cap_obj_violations),

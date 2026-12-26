@@ -844,6 +844,39 @@ fn short_reference_target(id: &str) -> Option<&str> {
         .then_some(leaf)
 }
 
+/// Rules about a change between two versions, held to what one can read (see
+/// `capabilities::drift`).
+pub(super) fn drift_rules<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
+    const VALIDATOR: &str = "drift-rule";
+    let valid_metric_fields: rustc_hash::FxHashSet<String> =
+        crate::types::field_paths::all_valid_metric_paths()
+            .into_iter()
+            .collect();
+    let problems = if super::enabled(VALIDATOR) {
+        crate::capabilities::drift::problems(
+            input.trait_definitions,
+            input.composite_rules,
+            |field| valid_metric_fields.contains(field) || is_open_filefacts_metric_path(field),
+        )
+    } else {
+        Vec::new()
+    };
+    report(move |warnings| {
+        for (id, problem) in problems {
+            let file = input
+                .rule_source_files
+                .get(&id)
+                .map_or("unknown", String::as_str);
+            let message = format!("Rule '{id}': {problem}");
+            eprintln!("❌ ERROR: {file}: {message}");
+            let mut issue = crate::validation_controls::ValidationIssue::new(VALIDATOR, message)
+                .with_location(file, find_line_number(file, trait_local_id(&id)));
+            issue.rule_id = Some(id);
+            warnings.push_issue(issue);
+        }
+    })
+}
+
 /// Validate metric field references
 pub(super) fn unknown_metric_fields<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
     report(move |warnings| {
@@ -856,6 +889,7 @@ pub(super) fn unknown_metric_fields<'a>(input: &'a ValidationInput<'a>) -> Repor
         for trait_def in input.trait_definitions {
             if let crate::composite_rules::Condition::Metrics(MetricsQuery { field, .. }) =
                 &trait_def.r#if
+                && !field.starts_with(crate::capabilities::drift::PREFIX)
                 && !valid_metric_fields.contains(field)
                 && !is_open_filefacts_metric_path(field)
             {

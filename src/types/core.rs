@@ -384,6 +384,11 @@ pub struct AnalysisReport {
     /// per-file analysis from one document. See [`DiffReportV1`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub diff: Option<DiffReportV1>,
+
+    /// What the drift rules made of [`Self::diff`], present with it when any
+    /// drift rules are loaded. Never part of a scan's own findings.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub drift: Option<super::Drift>,
 }
 
 /// Convenience writes / reads into the flat `metrics` map. Cast-from-f64
@@ -507,6 +512,7 @@ impl AnalysisReport {
             summary: None,
             metadata: AnalysisMetadata::default(),
             diff: None,
+            drift: None,
         }
     }
 
@@ -775,6 +781,7 @@ impl AnalysisReport {
             summary: _,
             metadata: _,
             diff: _,
+            drift: _,
         } = self;
         Self::project_file(
             id,
@@ -900,6 +907,7 @@ impl AnalysisReport {
             summary: _,
             metadata: _,
             diff: _,
+            drift: _,
         } = self;
         let mut file = FileAnalysis::from_report_parts(
             id,

@@ -620,7 +620,6 @@ impl TraitDefinition {
     }
 
     /// Evaluate this trait definition against the analysis context
-    #[cfg(any(test, feature = "lint"))]
     pub(crate) fn evaluate<'a>(&self, ctx: &EvaluationContext<'a>) -> Option<Finding> {
         self.evaluate_with_gates(ctx, false)
     }

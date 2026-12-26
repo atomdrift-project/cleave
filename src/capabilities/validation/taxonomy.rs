@@ -852,7 +852,10 @@ fn filetype_cap_for_condition(cond: &Condition) -> usize {
         | Condition::Path(PathQuery { dirname: true, .. }) => BROAD_FILETYPE_THRESHOLD_BASENAME,
         // References inherit the underlying matcher's cap. Full paths are
         // evaluated independently of the carrier format.
-        Condition::Trait { .. } | Condition::Path(_) => usize::MAX,
+        Condition::Trait { .. }
+        | Condition::Gained { .. }
+        | Condition::Lost { .. }
+        | Condition::Path(_) => usize::MAX,
         Condition::Raw(RawQuery { .. }) => BROAD_FILETYPE_THRESHOLD_RAW,
         Condition::Encoded(EncodedQuery { .. }) => BROAD_FILETYPE_THRESHOLD_ENCODED,
         Condition::Section(SectionQuery { .. }) => BROAD_FILETYPE_THRESHOLD_SECTION,

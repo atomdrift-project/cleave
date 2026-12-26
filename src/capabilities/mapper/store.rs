@@ -18,6 +18,7 @@
 //! [`RuleStore::incomplete`]; whoever ran on it discards that run and runs
 //! again on every rule.
 
+use crate::capabilities::drift::DriftRules;
 use crate::composite_rules::{CompositeTrait, FileType, TraitDefinition};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -112,6 +113,10 @@ impl<T> Rules<T> {
 pub(crate) struct RuleStore {
     traits: Rules<TraitDefinition>,
     composites: Rules<CompositeTrait>,
+    /// The rules about a change between two versions, which nothing here
+    /// evaluates (see `capabilities::drift`). Empty in a subset: a subset
+    /// serves the scan of one file.
+    drift: Arc<DriftRules>,
     /// For a subset: the file types it holds every rule of.
     covers: Option<Vec<FileType>>,
     /// Set by a read the subset could not serve; shared by clones, which
@@ -133,6 +138,7 @@ impl RuleStore {
         Self {
             traits: Rules::all(traits),
             composites: Rules::all(composites),
+            drift: Arc::default(),
             covers: None,
             incomplete: Arc::default(),
         }
@@ -150,9 +156,21 @@ impl RuleStore {
         Self {
             traits: Rules::some(traits, trait_index, trait_count),
             composites: Rules::some(composites, composite_index, composite_count),
+            drift: Arc::default(),
             covers: Some(covers),
             incomplete,
         }
+    }
+
+    /// This store, holding `drift` too.
+    pub(crate) fn with_drift(mut self, drift: DriftRules) -> Self {
+        self.drift = Arc::new(drift);
+        self
+    }
+
+    /// The rules about a change between two versions.
+    pub(crate) fn drift(&self) -> &DriftRules {
+        &self.drift
     }
 
     /// Whether this store holds one file type's rules only.

@@ -215,6 +215,7 @@ pub use types::diff::{
     ScopeDiff, ScopeDiffs, ScopeRocs, SectionChange, StringChange, SymbolChange, SymbolKind,
     TraitChange,
 };
+pub use types::drift::{Drift, FileDrift, Release, Unit};
 pub use types::traits_findings::{Evidence, Finding, FindingKind, Trait, TraitKind};
 
 // Re-export cache management functions

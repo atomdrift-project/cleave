@@ -18,6 +18,8 @@
 //! Performance comes from the SQLite-backed analysis cache: re-running a diff
 //! after an analyze is essentially free per file.
 
+mod drift;
+mod release;
 mod scopes;
 
 pub mod format;
@@ -209,6 +211,124 @@ pub fn diff_paths(
     scope_mask: ScopeMask,
     limit_changes: usize,
 ) -> Result<AnalysisReport> {
+    let mapper = crate::shared_resources::capability_mapper()?;
+    let Compared {
+        pairs,
+        entries,
+        summary,
+        scopes,
+        release,
+    } = compare(
+        old,
+        new,
+        &|path| crate::analyze_file(path, options),
+        scope_mask,
+        limit_changes,
+    )?;
+    let drift = drift::judge(mapper.rules.drift(), &pairs, &entries, &summary, release);
+    drop(pairs);
+
+    let visible_files: Vec<FileDiffEntry> = entries
+        .into_iter()
+        // Normally unchanged files are pure noise. Preserve the narrow case
+        // where both sides carry a hostile behavioral formula: persistent
+        // attack infrastructure is important differential context (for
+        // example, an unchanged loader beside a refreshed payload carrier).
+        .filter(visible_diff_file)
+        .collect();
+
+    let old_root = old.display().to_string();
+    let new_root = new.display().to_string();
+    let mut report = build_envelope(
+        &old_root,
+        &new_root,
+        DiffReportV1 {
+            old_root: old_root.clone(),
+            new_root: new_root.clone(),
+            summary,
+            scopes,
+            files: visible_files,
+        },
+    );
+    report.drift = drift;
+    Ok(report)
+}
+
+/// Why each of the drift rules `ids` does or does not fire between two paths:
+/// what `cleave test-rules --rules IDS OLD NEW` prints. An id may name a
+/// directory of rules.
+///
+/// # Errors
+///
+/// As [`diff_paths`], and when no drift rule has one of `ids`.
+pub fn explain_rules(
+    old: &Path,
+    new: &Path,
+    options: &AnalysisOptions,
+    ids: &[String],
+) -> Result<String> {
+    let mapper = crate::shared_resources::capability_mapper()?;
+    let compared = compare(
+        old,
+        new,
+        &|path| crate::analyze_file(path, options),
+        ScopeMask::all(),
+        0,
+    )?;
+    drift::explain(mapper.rules.drift(), &compared, ids)
+}
+
+/// What the drift rules of a pre-loaded [`CapabilityMapper`] find between two
+/// paths, for a caller that holds its own rules: nothing when it has no drift
+/// rules.
+///
+/// [`CapabilityMapper`]: crate::CapabilityMapper
+///
+/// # Errors
+///
+/// As [`diff_paths`].
+pub fn drift_with_mapper(
+    old: &Path,
+    new: &Path,
+    options: &AnalysisOptions,
+    mapper: &std::sync::Arc<crate::CapabilityMapper>,
+) -> Result<crate::types::Drift> {
+    let compared = compare(
+        old,
+        new,
+        &|path| crate::analyze_file_with_mapper(path, options, mapper),
+        ScopeMask::all(),
+        0,
+    )?;
+    Ok(drift::judge(
+        mapper.rules.drift(),
+        &compared.pairs,
+        &compared.entries,
+        &compared.summary,
+        compared.release,
+    )
+    .unwrap_or_default())
+}
+
+/// How a side's files are analyzed.
+type Analyze<'a> = &'a (dyn Fn(&Path) -> Result<AnalysisReport> + Sync);
+
+/// Two paths compared: every pair of files, and what differs, in one order.
+struct Compared {
+    pairs: Vec<UnitPair>,
+    entries: Vec<FileDiffEntry>,
+    summary: DiffSummary,
+    scopes: ScopeDiffs,
+    release: crate::types::Release,
+}
+
+fn compare(
+    old: &Path,
+    new: &Path,
+    analyze: Analyze<'_>,
+    scope_mask: ScopeMask,
+    limit_changes: usize,
+) -> Result<Compared> {
     if !old.exists() {
         return Err(anyhow!("old path does not exist: {}", old.display()));
     }
@@ -234,13 +354,13 @@ pub fn diff_paths(
         && crate::analyzers::detect_file_type(new).is_ok_and(|kind| kind.is_archive());
     let (mut old_units, mut new_units) = if archive_pair {
         (
-            collect_units(old, options, canonical_root)?,
-            collect_units(new, options, canonical_root)?,
+            collect_units(old, analyze, canonical_root)?,
+            collect_units(new, analyze, canonical_root)?,
         )
     } else {
         let (old_units, new_units) = rayon::join(
-            || collect_units(old, options, canonical_root),
-            || collect_units(new, options, canonical_root),
+            || collect_units(old, analyze, canonical_root),
+            || collect_units(new, analyze, canonical_root),
         );
         (old_units?, new_units?)
     };
@@ -259,7 +379,7 @@ pub fn diff_paths(
     let pairs = pair_units(old_units, new_units);
 
     let file_diffs: Vec<FileDiffEntry> = pairs
-        .into_par_iter()
+        .par_iter()
         .map(|pair| diff_pair(pair, scope_mask, limit_changes))
         .collect();
 
@@ -279,30 +399,36 @@ pub fn diff_paths(
     }
     summary.overall_roc = mean_nonempty_rocs(&summary.scope_roc, &scopes);
 
-    let visible_files: Vec<FileDiffEntry> = file_diffs
-        .into_iter()
-        // Normally unchanged files are pure noise. Preserve the narrow case
-        // where both sides carry a hostile behavioral formula: persistent
-        // attack infrastructure is important differential context (for
-        // example, an unchanged loader beside a refreshed payload carrier).
-        .filter(visible_diff_file)
-        .collect();
-
-    let old_root = old.display().to_string();
-    let new_root = new.display().to_string();
-    let report = build_envelope(
-        &old_root,
-        &new_root,
-        DiffReportV1 {
-            old_root: old_root.clone(),
-            new_root: new_root.clone(),
-            summary,
-            scopes,
-            files: visible_files,
-        },
-    );
-    Ok(report)
+    let release = declared_release(&pairs, old, new);
+    Ok(Compared {
+        pairs,
+        entries: file_diffs,
+        summary,
+        scopes,
+        release,
+    })
 }
+
+/// How large a change the two sides say this is: by the version each one's
+/// own manifest claims, or else the one in its file name.
+fn declared_release(pairs: &[UnitPair], old: &Path, new: &Path) -> crate::types::Release {
+    fn claimed(unit: Option<&DiffUnit>) -> Option<&str> {
+        let version = unit?.identity.as_ref()?.version.as_ref()?;
+        Some(version.value.as_str())
+    }
+    let root = pairs
+        .iter()
+        .find(|pair| pair.path == ROOT)
+        .map(|pair| (claimed(pair.old.as_ref()), claimed(pair.new.as_ref())));
+    if let Some((Some(old), Some(new))) = root {
+        return release::between(Some(old), Some(new));
+    }
+    let (old, new) = (file_name_string(old), file_name_string(new));
+    release::between(version_token(&old), version_token(&new))
+}
+
+/// The path both sides of a file-against-file diff share.
+const ROOT: &str = "<root>";
 
 /// Normalize one-to-one version-bearing top-level roots shared by two archives.
 ///
@@ -391,6 +517,27 @@ fn normalize_archive_member_root(
 /// digits and dots are candidates, and at least two numeric components are
 /// required. The remaining non-version text is the package identity.
 fn stable_versioned_name(name: &str) -> Option<String> {
+    let token = version_token(name)?;
+    let start = name.find(token)?;
+    let rest = &name[start + token.len()..];
+    // `pkg-1.4.0.dev34` and `pkg-1.4.1` are one package: a pre- or
+    // post-release qualifier ending the name belongs to the version.
+    let rest = if is_release_qualifier(rest) { "" } else { rest };
+    let mut stable = String::with_capacity(name.len().saturating_sub(token.len()));
+    stable.push_str(&name[..start]);
+    stable.push_str(rest);
+    while stable.contains("--") {
+        stable = stable.replace("--", "-");
+    }
+    while stable.contains("..") {
+        stable = stable.replace("..", ".");
+    }
+    let stable = stable.trim_matches(['-', '.', '_', ' ']);
+    (!stable.is_empty()).then(|| stable.to_string())
+}
+
+/// The most complete `major.minor[.patch…]` token in a name.
+fn version_token(name: &str) -> Option<&str> {
     let mut best: Option<&str> = None;
     let mut best_parts = 0usize;
     for run in name.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
@@ -408,23 +555,7 @@ fn stable_versioned_name(name: &str) -> Option<String> {
             best_parts = parts.len();
         }
     }
-    let token = best?;
-    let start = name.find(token)?;
-    let rest = &name[start + token.len()..];
-    // `pkg-1.4.0.dev34` and `pkg-1.4.1` are one package: a pre- or
-    // post-release qualifier ending the name belongs to the version.
-    let rest = if is_release_qualifier(rest) { "" } else { rest };
-    let mut stable = String::with_capacity(name.len().saturating_sub(token.len()));
-    stable.push_str(&name[..start]);
-    stable.push_str(rest);
-    while stable.contains("--") {
-        stable = stable.replace("--", "-");
-    }
-    while stable.contains("..") {
-        stable = stable.replace("..", ".");
-    }
-    let stable = stable.trim_matches(['-', '.', '_', ' ']);
-    (!stable.is_empty()).then(|| stable.to_string())
+    best
 }
 
 /// A PEP 440 or semver release qualifier: `.dev34`, `rc1`, `a2`, `.post1`,
@@ -451,26 +582,22 @@ fn is_release_qualifier(rest: &str) -> bool {
 /// `canonical_root` collapses the root file's name to a fixed `<root>` key
 /// so two single-file inputs with different filenames still pair. Directory
 /// inputs always use the side-relative path.
-fn collect_units(
-    root: &Path,
-    options: &AnalysisOptions,
-    canonical_root: bool,
-) -> Result<Vec<DiffUnit>> {
+fn collect_units(root: &Path, analyze: Analyze<'_>, canonical_root: bool) -> Result<Vec<DiffUnit>> {
     if root.is_file() {
         let root_rel = if canonical_root {
-            "<root>".to_string()
+            ROOT.to_string()
         } else {
             file_name_string(root)
         };
-        let report = crate::analyze_file(root, options)
-            .with_context(|| format!("failed to analyze {}", root.display()))?;
+        let report =
+            analyze(root).with_context(|| format!("failed to analyze {}", root.display()))?;
         Ok(units_from_report(&report, &root_rel))
     } else if root.is_dir() {
         let files = walk_files(root)?;
         let mut units = files
             .par_iter()
             .map(|(path, rel)| -> Result<Vec<DiffUnit>> {
-                let report = crate::analyze_file(path, options)
+                let report = analyze(path)
                     .with_context(|| format!("failed to analyze {}", path.display()))?;
                 Ok(units_from_report(&report, rel))
             })
@@ -610,7 +737,7 @@ fn pair_units(old: Vec<DiffUnit>, new: Vec<DiffUnit>) -> Vec<UnitPair> {
 /// Diff one paired unit. Adds, removes, and changes are fully populated when
 /// a side is missing — the missing side contributes an empty unit, so every
 /// item on the other side becomes an "added" or "removed" entry.
-fn diff_pair(pair: UnitPair, mask: ScopeMask, limit: usize) -> FileDiffEntry {
+fn diff_pair(pair: &UnitPair, mask: ScopeMask, limit: usize) -> FileDiffEntry {
     let UnitPair { path, old, new } = pair;
     let file_type = new
         .as_ref()
@@ -637,34 +764,29 @@ fn diff_pair(pair: UnitPair, mask: ScopeMask, limit: usize) -> FileDiffEntry {
         .as_ref()
         .zip(new.as_ref())
         .is_some_and(|(o, n)| !o.sha.is_empty() && o.sha == n.sha);
-    let old = old.unwrap_or_else(|| DiffUnit::empty(path.clone()));
-    let new = new.unwrap_or_else(|| DiffUnit::empty(path.clone()));
+    let absent = DiffUnit::empty(path.clone());
+    let old = old.as_ref().unwrap_or(&absent);
+    let new = new.as_ref().unwrap_or(&absent);
 
     let scopes = if identical {
         ScopeDiffs::default()
     } else {
         ScopeDiffs {
-            traits: mask.traits.then(|| scopes::diff_traits(&old, &new, limit)),
-            metrics: mask
-                .metrics
-                .then(|| scopes::diff_metrics(&old, &new, limit)),
-            kv: mask.kv.then(|| scopes::diff_kv(&old, &new, limit)),
-            symbols: mask
-                .symbols
-                .then(|| scopes::diff_symbols(&old, &new, limit)),
-            strings: mask
-                .strings
-                .then(|| scopes::diff_strings(&old, &new, limit)),
+            traits: mask.traits.then(|| scopes::diff_traits(old, new, limit)),
+            metrics: mask.metrics.then(|| scopes::diff_metrics(old, new, limit)),
+            kv: mask.kv.then(|| scopes::diff_kv(old, new, limit)),
+            symbols: mask.symbols.then(|| scopes::diff_symbols(old, new, limit)),
+            strings: mask.strings.then(|| scopes::diff_strings(old, new, limit)),
             sections: mask
                 .sections
-                .then(|| scopes::diff_sections(&old, &new, limit)),
+                .then(|| scopes::diff_sections(old, new, limit)),
         }
     };
 
     // Identity is compared whole. A drift here (signer, trust tier,
     // publisher, build user, …) is the highest-signal change a file can
     // carry, so it forces `Changed` on its own — even if no scope moved.
-    let identity = identity_diff(&old, &new);
+    let identity = identity_diff(old, new);
     let identity_changed = identity.as_ref().is_some_and(|d| d.changed);
 
     let resolved = match initial_status {
@@ -703,7 +825,7 @@ fn diff_pair(pair: UnitPair, mask: ScopeMask, limit: usize) -> FileDiffEntry {
     };
 
     FileDiffEntry {
-        path,
+        path: path.clone(),
         file_type,
         status: resolved,
         identity,

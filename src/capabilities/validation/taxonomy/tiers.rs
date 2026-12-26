@@ -668,6 +668,8 @@ pub(super) fn composite_condition_lists(
 pub(super) fn condition_kind(cond: &Condition) -> &'static str {
     match cond {
         Condition::Trait { .. } => "trait",
+        Condition::Gained { .. } => "gained",
+        Condition::Lost { .. } => "lost",
         Condition::Symbol(_) => "symbol",
         Condition::Text(_) => "text",
         Condition::Comment(_) => "comment",

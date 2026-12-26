@@ -597,6 +597,7 @@ impl<'a> RuleDebugger<'a> {
             literal_candidate_strings: None,
             cached_source_utf8,
             parent_is_exception: false,
+            old_findings: None,
             cancellation: None,
         };
 
@@ -755,6 +756,7 @@ impl<'a> RuleDebugger<'a> {
             literal_candidate_strings: None,
             cached_source_utf8: None,
             parent_is_exception: false,
+            old_findings: None,
             cancellation: None,
         };
 

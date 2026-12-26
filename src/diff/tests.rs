@@ -13,7 +13,7 @@ fn versioned_archive_roots_pair_before_scope_diffing() {
     assert_eq!(old[0].path, new[0].path);
     let pairs = pair_units(old, new);
     assert_eq!(pairs.len(), 1);
-    let entry = diff_pair(pairs.into_iter().next().unwrap(), ScopeMask::all(), 100);
+    let entry = diff_pair(&pairs.into_iter().next().unwrap(), ScopeMask::all(), 100);
     assert_eq!(entry.status, FileStatus::Unchanged);
 }
 
@@ -167,7 +167,7 @@ fn unchanged_hostile_file_retains_formula_and_visibility() {
     new.findings.push(hostile);
 
     let entry = diff_pair(
-        UnitPair {
+        &UnitPair {
             path: "m4/loader.m4".into(),
             old: Some(old),
             new: Some(new),
@@ -204,7 +204,7 @@ fn aggregate_trait_cap_keeps_high_signal_from_later_files() {
 
     let entries = vec![
         diff_pair(
-            UnitPair {
+            &UnitPair {
                 path: noisy.path.clone(),
                 old: None,
                 new: Some(noisy),
@@ -213,7 +213,7 @@ fn aggregate_trait_cap_keeps_high_signal_from_later_files() {
             DEFAULT_LIMIT_CHANGES,
         ),
         diff_pair(
-            UnitPair {
+            &UnitPair {
                 path: hostile.path.clone(),
                 old: None,
                 new: Some(hostile),
@@ -239,7 +239,7 @@ fn aggregate_trait_cap_keeps_high_signal_from_later_files() {
 #[test]
 fn ordinary_unchanged_file_stays_hidden() {
     let entry = diff_pair(
-        UnitPair {
+        &UnitPair {
             path: "README".into(),
             old: Some(DiffUnit::empty("README".into())),
             new: Some(DiffUnit::empty("README".into())),
@@ -262,7 +262,7 @@ fn diff_entry_keeps_content_detected_file_type() {
     });
 
     let entry = diff_pair(
-        UnitPair {
+        &UnitPair {
             path: new.path.clone(),
             old: None,
             new: Some(new),

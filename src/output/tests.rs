@@ -1077,6 +1077,7 @@ fn create_test_report(findings: Vec<Finding>, yara_matches: Vec<YaraMatch>) -> A
             errors: vec![],
         },
         diff: None,
+        drift: None,
     };
     // Finalize to populate files array
     report.finalize();

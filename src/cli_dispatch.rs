@@ -278,9 +278,26 @@ pub(crate) fn dispatch_command(
             extract_kv_command(&target, path.as_deref(), ctx.format, ctx.disabled)?
         }
         #[cfg(feature = "lint")]
-        Some(cli::Command::TestRules { target, rules }) => {
-            run_test_rules_command(&target, &rules, ctx.disabled, ctx.analyze.platforms)?
+        Some(cli::Command::TestRules {
+            target,
+            new: Some(new),
+            rules,
+        }) => {
+            let ids: Vec<String> = rules.split(',').map(|id| id.trim().to_owned()).collect();
+            let options = cleave::commands::analysis_options(&analyze_config(&ctx.analyze, ""));
+            cleave::diff::explain_rules(
+                std::path::Path::new(&target),
+                std::path::Path::new(&new),
+                &options,
+                &ids,
+            )?
         }
+        #[cfg(feature = "lint")]
+        Some(cli::Command::TestRules {
+            target,
+            new: None,
+            rules,
+        }) => run_test_rules_command(&target, &rules, ctx.disabled, ctx.analyze.platforms)?,
         #[cfg(feature = "lint")]
         Some(cli::Command::TestMatch {
             target,

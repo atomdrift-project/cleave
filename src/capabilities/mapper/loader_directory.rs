@@ -661,6 +661,7 @@ fn save_mapper_cache(
         crate::compiled_rules::RuleParts {
             traits,
             composites,
+            drift: mapper.rules.drift(),
             parse_errors,
         },
         "",
@@ -1178,7 +1179,7 @@ impl super::CapabilityMapper {
         )?;
 
         let parse_errors = set.parse_errors;
-        let mapper = Self::from_loaded_rules(set.traits, set.composites, dir_path);
+        let mapper = Self::from_loaded_rules(set.traits, set.composites, set.drift, dir_path);
         // Save to cache for future runs (only if not in validation mode)
         if use_cache && let Ok(cache_path) = crate::cache::mapper_cache_path_for(dir_path) {
             save_mapper_cache(&cache_path, dir_path, &mapper, &parse_errors);
@@ -1294,15 +1295,20 @@ impl super::CapabilityMapper {
 
         let MergedRules {
             mut trait_definitions,
-            composite_rules,
+            mut composite_rules,
             ..
         } = rules;
         // Pruned before the snapshot is saved, so a cache hit need not prune.
         super::drop_unreferenced_support_rules(&mut trait_definitions, &composite_rules);
+        let drift = crate::capabilities::drift::DriftRules::take(
+            &mut trait_definitions,
+            &mut composite_rules,
+        );
 
         Ok(crate::compiled_rules::RuleSet {
             traits: trait_definitions,
             composites: composite_rules,
+            drift,
             parse_errors,
         })
     }
@@ -1389,7 +1395,7 @@ impl super::CapabilityMapper {
         }
         let _ = crate::cache::save_rule_stats(set.traits.len(), set.composites.len());
         let assembled = std::time::Instant::now();
-        let mapper = Self::from_loaded_rules(set.traits, set.composites, dir_path);
+        let mapper = Self::from_loaded_rules(set.traits, set.composites, set.drift, dir_path);
         match tables {
             Ok(Some(tables)) => {
                 let seeding = std::time::Instant::now();
@@ -1414,7 +1420,7 @@ impl super::CapabilityMapper {
 
     /// A mapper over `set`, as a load of compiled rules builds it.
     pub(crate) fn from_rule_set(set: crate::compiled_rules::RuleSet, dir_path: &Path) -> Self {
-        Self::from_loaded_rules(set.traits, set.composites, dir_path)
+        Self::from_loaded_rules(set.traits, set.composites, set.drift, dir_path)
     }
 
     /// Build the mapper over a finished rule set. The match indexes build
@@ -1423,6 +1429,7 @@ impl super::CapabilityMapper {
     fn from_loaded_rules(
         trait_definitions: Vec<TraitDefinition>,
         mut composite_rules: Vec<CompositeTrait>,
+        drift: crate::capabilities::drift::DriftRules,
         dir_path: &Path,
     ) -> Self {
         let trait_id_map: super::TraitIdMap = trait_definitions
@@ -1432,7 +1439,7 @@ impl super::CapabilityMapper {
             .collect();
         link_composites(&mut composite_rules, &trait_id_map);
         Self::from_store(
-            super::store::RuleStore::new(trait_definitions, composite_rules),
+            super::store::RuleStore::new(trait_definitions, composite_rules).with_drift(drift),
             trait_id_map,
             dir_path,
         )

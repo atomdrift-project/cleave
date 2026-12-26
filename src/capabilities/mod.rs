@@ -25,6 +25,7 @@
 //! - `mapper.evaluate_composite_rules()` - Evaluate composite rules
 
 pub(crate) mod derivation_memo;
+pub(crate) mod drift;
 mod error_formatting;
 pub(crate) mod indexes;
 pub(crate) mod keyed_text;

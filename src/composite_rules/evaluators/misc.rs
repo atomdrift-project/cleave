@@ -168,6 +168,42 @@ pub(crate) fn eval_trait<'a>(id: &str, ctx: &EvaluationContext<'a>) -> Condition
     }
 }
 
+/// `gained:`: the new file matches the reference and the old one does not.
+/// Nothing is gained where there is no old file to compare with.
+#[must_use]
+pub(crate) fn eval_gained(id: &str, ctx: &EvaluationContext<'_>) -> ConditionResult {
+    let new = eval_trait(id, ctx);
+    if !new.matched || old_side(id, ctx).is_none_or(|old| old.matched) {
+        return ConditionResult::no_match();
+    }
+    new
+}
+
+/// `lost:`: the old file matches the reference and the new one does not. The
+/// evidence keeps what matched but not where: it was in the old file.
+#[must_use]
+pub(crate) fn eval_lost(id: &str, ctx: &EvaluationContext<'_>) -> ConditionResult {
+    let Some(mut old) = old_side(id, ctx).filter(|old| old.matched) else {
+        return ConditionResult::no_match();
+    };
+    if eval_trait(id, ctx).matched {
+        return ConditionResult::no_match();
+    }
+    for evidence in &mut old.evidence {
+        evidence.location = None;
+        evidence.offsets.clear();
+    }
+    old
+}
+
+/// [`eval_trait`] over the old file's findings, when a diff is being judged.
+fn old_side(id: &str, ctx: &EvaluationContext<'_>) -> Option<ConditionResult> {
+    let old = ctx.old_findings.clone()?;
+    let mut old_ctx = ctx.clone();
+    old_ctx.findings = old;
+    Some(eval_trait(id, &old_ctx))
+}
+
 /// Test-only alias: `basename` is now a filename-scoped `path` match. The real
 /// implementation lives in [`eval_path`]; this shim keeps the basename tests.
 #[cfg(test)]

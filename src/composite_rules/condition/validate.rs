@@ -5,10 +5,11 @@
 use super::*;
 
 impl Condition {
-    /// Returns true if this condition is a trait reference
+    /// Returns true if this condition names other rules: `id:`, `gained:` or
+    /// `lost:`
     #[must_use]
     pub(crate) fn is_trait_reference(&self) -> bool {
-        matches!(self, Condition::Trait { .. })
+        !self.trait_references().is_empty()
     }
 
     /// Check if this condition can possibly match for a given file type.
@@ -74,6 +75,8 @@ impl Condition {
             Condition::Comment(CommentQuery { .. }) => "comment",
             Condition::Literal(LiteralQuery { .. }) => "literal",
             Condition::Trait { .. } => "trait",
+            Condition::Gained { .. } => "gained",
+            Condition::Lost { .. } => "lost",
             Condition::TreeSitter(TreeSitterQuery { .. }) => "tree-sitter",
             Condition::Yara { .. } => "yara",
             Condition::Syscall { .. } => "syscall",

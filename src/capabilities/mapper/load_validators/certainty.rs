@@ -151,7 +151,9 @@ impl<'a> Audit<'a> {
 
     fn condition(&mut self, owner: &'a str, condition: &'a Condition) -> Vec<Kinds<'a>> {
         let kinds = match condition {
-            Condition::Trait { id } => return self.ways(id),
+            Condition::Trait { id } | Condition::Gained { id } | Condition::Lost { id } => {
+                return self.ways(id);
+            }
             Condition::Path(_) => Kinds::new(),
             Condition::Text(query) if query.encoding != Some(TextEncodingScope::None) => {
                 Kinds::from([Evidence::AnyLayer])

@@ -11,10 +11,11 @@
 //! ```text
 //! MAGIC ‖ u32 header length ‖ mask(header JSON) ‖ sections
 //! header  = version · commit · content_sha256 · parse_errors · groups · sources
-//!           · tables · derivations
+//!           · tables · derivations · drift
 //! group   = mask(zstd(JSON lines [seq, defined_in, rule]))
 //! sources = mask(a rules.source holding only what is read without parsing)
 //! tables  = mask(zstd(bincode: the whole-set structures, `mapper::tables`))
+//! drift   = mask(zstd(JSON [rules, trait defined_in, composite defined_in]))
 //! ```
 //!
 //! There is one group per exact `for:` set, so every rule is stored once and
@@ -26,6 +27,7 @@
 //! `rules.source` at all. Every byte after the magic is masked with
 //! [`crate::source_pack::mask`] at its file offset.
 
+use crate::capabilities::drift::DriftRules;
 use crate::composite_rules::{CompositeTrait, Condition, FileType, TraitDefinition};
 use crate::source_pack::{Masking, mask};
 use anyhow::{Context, Result, bail};
@@ -58,6 +60,8 @@ const MAX_HEADER_BYTES: u32 = 64 << 20;
 pub(crate) struct RuleSet {
     pub traits: Vec<TraitDefinition>,
     pub composites: Vec<CompositeTrait>,
+    /// The rules about a change between two versions, in neither list above.
+    pub drift: DriftRules,
     /// Files the loader could not parse, rendered for display. Their rules are
     /// missing from the set, and a reader must keep saying so.
     pub parse_errors: Vec<String>,
@@ -86,6 +90,11 @@ struct Header {
     /// read only by a build whose derivations carry the same version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     derivations: Option<Derivations>,
+    /// The drift rules, whole. Absent when there are none, and from any file
+    /// written before they existed; a build that predates them ignores it, and
+    /// scans exactly as it did, so adding it changed no [`COMPILED_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drift: Option<Range>,
 }
 
 /// A derivations section: zstd over the memo's own encoding, and the memo
@@ -176,6 +185,7 @@ pub(crate) fn write(
 pub(crate) struct RuleParts<'a> {
     pub traits: &'a [TraitDefinition],
     pub composites: &'a [CompositeTrait],
+    pub drift: &'a DriftRules,
     pub parse_errors: &'a [String],
 }
 
@@ -184,6 +194,7 @@ impl RuleSet {
         RuleParts {
             traits: &self.traits,
             composites: &self.composites,
+            drift: &self.drift,
             parse_errors: &self.parse_errors,
         }
     }
@@ -282,6 +293,28 @@ fn encode(
         content.update((tables.len() as u64).to_le_bytes());
         content.update(tables);
     }
+    let drift = (!set.drift.is_empty())
+        .then(|| {
+            serde_json::to_vec(&(
+                set.drift,
+                set.drift
+                    .traits
+                    .iter()
+                    .map(|rule| rel(&rule.defined_in))
+                    .collect::<Vec<_>>(),
+                set.drift
+                    .composites
+                    .iter()
+                    .map(|rule| rel(&rule.defined_in))
+                    .collect::<Vec<_>>(),
+            ))
+        })
+        .transpose()?;
+    if let Some(drift) = &drift {
+        content.update(b"drift");
+        content.update((drift.len() as u64).to_le_bytes());
+        content.update(drift);
+    }
     let content_sha256 = hex::encode(content.finalize());
 
     let mut compressed: Vec<Vec<u8>> = payloads
@@ -347,6 +380,19 @@ fn encode(
         }
         None => None,
     };
+    let drift = match drift {
+        Some(bytes) => {
+            let packed = zstd::bulk::compress(&bytes, level)?;
+            let range = Range {
+                offset,
+                len: packed.len() as u64,
+            };
+            offset += range.len;
+            compressed.push(packed);
+            Some(range)
+        }
+        None => None,
+    };
     let header = serde_json::to_vec(&Header {
         version: COMPILED_VERSION,
         commit: commit.to_string(),
@@ -356,6 +402,7 @@ fn encode(
         sources,
         tables,
         derivations,
+        drift,
     })?;
     let header_len = u32::try_from(header.len()).context("compiled rules header too large")?;
 
@@ -538,12 +585,33 @@ impl CompiledRules {
         root: &Path,
         select: impl Fn(&[FileType]) -> bool,
     ) -> Result<RuleSet> {
-        self.load_selected(root, select)
-            .map(|selected| selected.set)
+        let mut set = self.load_selected(root, select)?.set;
+        set.drift = self.drift(root)?;
+        Ok(set)
+    }
+
+    /// The drift rules, their files joined to `root`.
+    fn drift(&self, root: &Path) -> Result<DriftRules> {
+        let Some(range) = self.header.drift else {
+            return Ok(DriftRules::default());
+        };
+        let mut file = std::fs::File::open(&self.path)
+            .with_context(|| format!("opening {}", self.path.display()))?;
+        let bytes = crate::cache::decode_cached_zstd(&self.section(&mut file, range)?[..])?;
+        let (mut rules, traits, composites): (DriftRules, Vec<PathBuf>, Vec<PathBuf>) =
+            serde_json::from_slice(&bytes)
+                .with_context(|| format!("reading the drift rules of {}", self.path.display()))?;
+        for (rule, file) in rules.traits.iter_mut().zip(&traits) {
+            rule.defined_in = joined(root, file);
+        }
+        for (rule, file) in rules.composites.iter_mut().zip(&composites) {
+            rule.defined_in = joined(root, file);
+        }
+        Ok(rules)
     }
 
     /// [`Self::load`], with each loaded rule's load-order index and how many
-    /// rules the file holds in all.
+    /// rules the file holds in all, and without the drift rules.
     pub(crate) fn load_selected(
         &self,
         root: &Path,
@@ -655,6 +723,7 @@ impl CompiledRules {
             set: RuleSet {
                 traits,
                 composites,
+                drift: DriftRules::default(),
                 parse_errors: self.header.parse_errors.clone(),
             },
             trait_index,

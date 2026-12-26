@@ -299,11 +299,25 @@ struct TraitShorthandInner {
     id: String,
 }
 
+/// `gained: <reference>`, alone.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GainedShorthandInner {
+    gained: String,
+}
+
+/// `lost: <reference>`, alone.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LostShorthandInner {
+    lost: String,
+}
+
 /// Intermediate type for deserializing conditions with shorthand support.
 /// Converts `{ id: my-trait }` to `Condition::Trait { id: "my-trait" }`.
 ///
-/// The two variants never both accept a map -- one requires `type`, the
-/// other allows nothing but `id` -- so their order changes only which one
+/// No two variants accept the same map -- one requires `type`, each other
+/// allows nothing but its own key -- so their order changes only which one
 /// serde tries, and fails, first. Tagged comes first: the mapper cache stores
 /// every condition tagged (`into = "ConditionTagged"`), and trying the
 /// shorthand first built and discarded an error for each one on every load.
@@ -315,6 +329,12 @@ enum ConditionDeser {
 
     /// Shorthand for trait reference - just `id` field, no `type` needed
     TraitShorthand(TraitShorthandInner),
+
+    /// A reference the release gained - just `gained`, no `type` needed
+    GainedShorthand(GainedShorthandInner),
+
+    /// A reference the release lost - just `lost`, no `type` needed
+    LostShorthand(LostShorthandInner),
 }
 
 /// High-fidelity validation checks for string matches.
@@ -662,6 +682,12 @@ enum ConditionTagged {
     Trait {
         id: String,
     },
+    Gained {
+        id: String,
+    },
+    Lost {
+        id: String,
+    },
     #[serde(rename = "tree-sitter")]
     TreeSitter(TreeSitterQuery),
     Yara {
@@ -692,6 +718,8 @@ impl From<ConditionDeser> for Condition {
     fn from(deser: ConditionDeser) -> Self {
         let mut condition = match deser {
             ConditionDeser::TraitShorthand(inner) => Condition::Trait { id: inner.id },
+            ConditionDeser::GainedShorthand(inner) => Condition::Gained { id: inner.gained },
+            ConditionDeser::LostShorthand(inner) => Condition::Lost { id: inner.lost },
             ConditionDeser::Tagged(tagged) => match *tagged {
                 ConditionTagged::Symbol(query) => Condition::Symbol(query),
                 ConditionTagged::Text(query) => Condition::Text(query),
@@ -724,6 +752,8 @@ impl From<ConditionDeser> for Condition {
                     dirname: false,
                 }),
                 ConditionTagged::Trait { id } => Condition::Trait { id },
+                ConditionTagged::Gained { id } => Condition::Gained { id },
+                ConditionTagged::Lost { id } => Condition::Lost { id },
                 ConditionTagged::Yara { source } => Condition::Yara {
                     source,
                     compiled: None,
@@ -790,6 +820,8 @@ impl From<Condition> for ConditionTagged {
             Condition::Path(query) => ConditionTagged::Path(query),
             Condition::Kv(query) => ConditionTagged::Kv(query),
             Condition::Trait { id } => ConditionTagged::Trait { id },
+            Condition::Gained { id } => ConditionTagged::Gained { id },
+            Condition::Lost { id } => ConditionTagged::Lost { id },
             Condition::Yara {
                 source,
                 compiled: _,
@@ -848,6 +880,21 @@ pub(crate) enum Condition {
     /// Reference a previously-defined trait by ID
     Trait {
         /// The ID of the trait to reference
+        id: String,
+    },
+
+    /// What a release brought: the new file matches the reference and the
+    /// old one does not. Read only while judging a diff (see
+    /// `crate::capabilities::drift`).
+    Gained {
+        /// A rule id or a directory, as [`Condition::Trait`] takes
+        id: String,
+    },
+
+    /// What a release removed: the old file matches the reference and the
+    /// new one does not. Read only while judging a diff.
+    Lost {
+        /// A rule id or a directory, as [`Condition::Trait`] takes
         id: String,
     },
 
@@ -1104,7 +1151,7 @@ impl Condition {
     }
 
     pub(crate) fn collect_trait_refs(&self, out: &mut std::collections::BTreeSet<String>) {
-        if let Self::Trait { id } = self {
+        for id in self.trait_references() {
             out.insert(id.trim_end_matches('/').to_string());
         }
     }
@@ -1112,7 +1159,9 @@ impl Condition {
     /// Reference selector for conditions that name one trait.
     pub(crate) fn trait_references(&self) -> &[String] {
         match self {
-            Self::Trait { id } => std::slice::from_ref(id),
+            Self::Trait { id } | Self::Gained { id } | Self::Lost { id } => {
+                std::slice::from_ref(id)
+            }
             _ => &[],
         }
     }
@@ -1120,7 +1169,9 @@ impl Condition {
     /// Mutable selector for resolving local names during loading.
     pub(crate) fn trait_references_mut(&mut self) -> &mut [String] {
         match self {
-            Self::Trait { id } => std::slice::from_mut(id),
+            Self::Trait { id } | Self::Gained { id } | Self::Lost { id } => {
+                std::slice::from_mut(id)
+            }
             _ => &mut [],
         }
     }

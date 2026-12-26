@@ -609,6 +609,10 @@ pub(crate) struct EvaluationContext<'a> {
     /// an exception composite is allowed to assemble a directory of exceptions, so
     /// this re-includes them for that case. See [`super::evaluators::misc::eval_trait`].
     pub parent_is_exception: bool,
+    /// The old file's findings, while a diff is being judged: what `gained:`
+    /// and `lost:` compare [`Self::findings`] with. `None` everywhere else,
+    /// where neither matches.
+    pub old_findings: Option<FindingScope<'a>>,
 }
 
 impl<'a> EvaluationContext<'a> {
@@ -715,6 +719,7 @@ impl<'a> EvaluationContext<'a> {
             literal_candidate_strings: None,
             cached_source_utf8,
             parent_is_exception: false,
+            old_findings: None,
         }
     }
 
@@ -1213,6 +1218,7 @@ impl<'a> EvaluationContext<'a> {
             literal_candidate_strings: None,
             cached_source_utf8: None,
             parent_is_exception: false,
+            old_findings: None,
         }
     }
 

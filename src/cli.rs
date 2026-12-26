@@ -461,6 +461,10 @@ pub enum Command {
         #[arg(required = true)]
         target: String,
 
+        /// A newer version of TARGET: debug rules about the change between
+        /// the two (`gained:`, `lost:`, `delta.`)
+        new: Option<String>,
+
         /// Comma-separated list of rule/trait IDs to debug
         /// (e.g., "lateral-movement/supply-chain/npm/obfuscated-trojan,anti-static/obfuscation/code-metrics")
         #[arg(short, long, value_name = "RULE_IDS")]

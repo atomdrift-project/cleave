@@ -11,8 +11,8 @@ use super::condition::{
 use super::context::{ConditionResult, EvaluationContext, StringParams};
 use super::evaluators::{
     ContentLocationParams, MatchCountGuard, MatchLocationsGuard, SectionParams, TextPattern,
-    eval_ast, eval_encoded, eval_hex, eval_metrics, eval_path, eval_raw, eval_section, eval_symbol,
-    eval_syscall, eval_text, eval_trait, eval_yara_inline,
+    eval_ast, eval_encoded, eval_gained, eval_hex, eval_lost, eval_metrics, eval_path, eval_raw,
+    eval_section, eval_symbol, eval_syscall, eval_text, eval_trait, eval_yara_inline,
 };
 use super::types::{
     Arch, FileType, Platform, TypeMask, default_architectures, default_file_types,
@@ -430,6 +430,8 @@ fn eval_condition(
             }
         }
         Condition::Trait { id } => timed_eval!("trait", eval_trait(id, ctx)),
+        Condition::Gained { id } => timed_eval!("gained", eval_gained(id, ctx)),
+        Condition::Lost { id } => timed_eval!("lost", eval_lost(id, ctx)),
         Condition::TreeSitter(TreeSitterQuery {
             kind,
             node,

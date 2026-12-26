@@ -136,6 +136,37 @@ fn clear_unserialized_member_fields_drops_strings_after_matching() {
     );
 }
 
+/// Moving the root's filefacts view into `files[0]` leaves the files as
+/// copying it does, and the report without a view of its own.
+#[test]
+fn finalize_moving_filefacts_yields_the_files_finalize_does() {
+    let report = || {
+        let mut report = AnalysisReport::new(TargetInfo {
+            path: "/samples/a.bin".to_string(),
+            file_type: "elf".to_string(),
+            size_bytes: 1,
+            sha256: String::new(),
+            architectures: None,
+        });
+        report.filefacts = Some(crate::types::FilefactsView {
+            symbols: vec![filefacts::Symbol::Member {
+                path: "window.localStorage".to_string(),
+                offset: Some(3),
+            }],
+            ..Default::default()
+        });
+        report
+    };
+    let (mut copied, mut moved) = (report(), report());
+    copied.finalize();
+    moved.finalize_moving_filefacts();
+    assert!(copied.filefacts.is_some());
+    assert!(moved.filefacts.is_none());
+    let json = |report: &AnalysisReport| serde_json::to_string(&report.files).unwrap();
+    assert!(json(&moved).contains("window.localStorage"));
+    assert_eq!(json(&moved), json(&copied));
+}
+
 /// Analysis appends findings as its producers finish; the output order must
 /// not depend on that (the compact `uses` indexes into it).
 #[test]
@@ -795,6 +826,164 @@ fn attach_composite_sources_ties_composite_to_members_with_locations() {
         Some(0x1234),
         "binary component carries its offset"
     );
+}
+
+/// A list long enough to be merged an id to a thread comes out as it does
+/// merged in turn.
+#[test]
+fn a_long_finding_list_merges_as_a_short_one_does() {
+    let crits = [
+        Criticality::Component,
+        Criticality::Notable,
+        Criticality::Suspicious,
+        Criticality::Hostile,
+    ];
+    let list: Vec<Finding> = (0..5000usize)
+        .map(|i| {
+            let mut finding = test_finding(&format!("m/t::id{}", i % 37), crits[i % 4]);
+            finding.match_count = 1 + i % 3;
+            finding.trait_refs = vec![format!("ref/{}", i % 5).into()];
+            finding.evidence = vec![Evidence {
+                method: "string".to_string(),
+                source: format!("member{}", i % 11),
+                value: format!("value{}", i % 53),
+                location: Some(format!("archive:member{}:0x{:x}", i % 11, i % 97)),
+                ..Default::default()
+            }];
+            if i % 9 == 0 {
+                finding.precomputed_spans = Some(vec![[i as u64, 4]]);
+            }
+            finding
+        })
+        .collect();
+    let (mut apart, mut in_turn) = (list.clone(), list);
+    dedupe_finding_list(&mut apart, true);
+    dedupe_finding_list(&mut in_turn, false);
+    assert_eq!(apart.len(), 37);
+    assert_eq!(
+        serde_json::to_string(&apart).unwrap(),
+        serde_json::to_string(&in_turn).unwrap()
+    );
+}
+
+/// Archives listed side by side, enough of them to be resolved across the
+/// pool, each tie their composites to their own members as one alone does.
+#[test]
+fn attach_composite_sources_resolves_many_archives_as_it_does_one() {
+    use super::super::file_analysis::ARCHIVE_DELIMITER;
+
+    let archive = |k: u32| -> Vec<FileAnalysis> {
+        let root = format!("/x{k}.tgz");
+        let mut container = FileAnalysis::new(3 * k, root.clone(), "tar.gz".into(), "s".into(), 1);
+        container.findings = (0..70)
+            .map(|n| {
+                let mut composite =
+                    test_finding(&format!("objectives/x::composite{n}"), Criticality::Hostile);
+                composite.trait_refs = match n % 3 {
+                    0 => vec!["comp/manifest".into(), "comp/payload".into()],
+                    1 => vec!["comp/payload".into()],
+                    _ => vec!["comp/absent".into()],
+                };
+                composite
+            })
+            .collect();
+        let mut manifest = FileAnalysis::new(
+            3 * k + 1,
+            format!("{root}{ARCHIVE_DELIMITER}pkg/manifest.json"),
+            "json".into(),
+            "s".into(),
+            1,
+        );
+        manifest.depth = 1;
+        manifest.findings = vec![test_finding("comp/manifest", Criticality::Component)];
+        manifest.findings[0].precomputed_spans = Some(vec![[40 + u64::from(k), 5]]);
+        let mut payload = FileAnalysis::new(
+            3 * k + 2,
+            format!("{root}{ARCHIVE_DELIMITER}pkg/bin"),
+            "elf".into(),
+            "s".into(),
+            1,
+        );
+        payload.depth = 1;
+        payload.findings = vec![test_finding("comp/payload", Criticality::Suspicious)];
+        payload.findings[0].precomputed_spans = Some(vec![[0x1234, 4]]);
+        vec![container, manifest, payload]
+    };
+
+    let mut together: Vec<FileAnalysis> = (0..12).flat_map(archive).collect();
+    AnalysisReport::attach_composite_sources(&mut together);
+    for k in 0..12u32 {
+        let mut alone = archive(k);
+        AnalysisReport::attach_composite_sources(&mut alone);
+        let expected = &alone[0].composite_sources;
+        assert_eq!(expected.len(), 47, "two in three composites cite a member");
+        assert_eq!(&together[3 * k as usize].composite_sources, expected);
+    }
+}
+
+/// A root with enough members for its files to be worked through across the
+/// pool still names the member each rolled-up finding came from, and sums
+/// what it inherits.
+#[test]
+fn finalize_attributes_and_sums_a_large_archives_findings() {
+    let mut report = AnalysisReport::new(TargetInfo {
+        path: "/samples/big.zip".to_string(),
+        file_type: "zip".to_string(),
+        size_bytes: 100,
+        sha256: "big-sha".to_string(),
+        architectures: None,
+    });
+    for n in 0..40u32 {
+        let name = format!("dir/member{n}.bin");
+        let rolled = format!("m/rolled::from-member{n}");
+        let mut rolled_up = test_finding(&rolled, Criticality::Notable);
+        rolled_up.evidence.push(Evidence {
+            method: "value".to_string(),
+            source: name.clone(),
+            value: "v".to_string(),
+            location: Some(format!("archive:{name}:value:k[0]")),
+            ..Default::default()
+        });
+        report.findings.push(rolled_up);
+        let mut member = FileAnalysis::new(0, name, "elf".to_string(), format!("sha{n}"), 1);
+        member.depth = 1;
+        member.findings = vec![
+            test_finding(&rolled, Criticality::Notable),
+            test_finding(&format!("m/own::of-member{n}"), Criticality::Suspicious),
+        ];
+        report.files.push(member);
+    }
+
+    report.finalize();
+
+    assert_eq!(report.files.len(), 41);
+    let root = &report.files[0];
+    for n in 0..40u32 {
+        let member = report
+            .files
+            .iter()
+            .find(|file| file.path.ends_with(&format!("dir/member{n}.bin")))
+            .expect("member listed");
+        let source_of = |id: String| {
+            root.findings
+                .iter()
+                .find(|f| f.id == id)
+                .and_then(|f| f.src)
+        };
+        assert_eq!(
+            source_of(format!("m/rolled::from-member{n}")),
+            Some(member.id)
+        );
+        assert_eq!(source_of(format!("m/own::of-member{n}")), Some(member.id));
+    }
+    let mut summed_again = root.clone();
+    summed_again.compute_summary();
+    assert_eq!(summed_again.score, root.score);
+    assert_eq!(
+        serde_json::to_string(&summed_again.counts).unwrap(),
+        serde_json::to_string(&root.counts).unwrap()
+    );
+    assert!(root.counts.is_some());
 }
 
 #[test]

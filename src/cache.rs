@@ -866,31 +866,53 @@ pub(crate) fn invalidate_traits_scan() {
 /// mapper loaded from one tree under keys derived from another would be cached,
 /// and served, as the other.
 ///
-/// Built with no lock held. [`scan_traits_dir`] reads files with rayon, and a
-/// rayon worker can steal an unrelated analysis task that re-enters here, so any
-/// lock held across the build would deadlock against itself. Concurrent first
-/// callers may each build a copy; the first writer wins and the rest are dropped.
+/// A tree is scanned with no lock held. [`scan_traits_dir`] reads files with
+/// rayon, and a rayon worker can steal an unrelated analysis task that re-enters
+/// here, so any lock held across that build would deadlock against itself.
+/// Concurrent first callers may each scan a tree; the first writer wins and the
+/// rest are dropped.
 fn traits_scan_for(traits_dir: &Path) -> Arc<TraitsScan> {
     let key = fs::canonicalize(traits_dir).unwrap_or_else(|_| traits_dir.to_path_buf());
-    // Scoped so the read guard is released before the build below, which
-    // re-enters this function through rayon.
-    {
-        if let Some((_, scan)) = TRAITS_SCANS.read().iter().find(|(dir, _)| *dir == key) {
-            return Arc::clone(scan);
+    // The read guard is released before any build below: a tree's re-enters
+    // this function through rayon.
+    let remembered = || {
+        TRAITS_SCANS
+            .read()
+            .iter()
+            .find(|(dir, _)| *dir == key)
+            .map(|(_, scan)| Arc::clone(scan))
+    };
+    if let Some(scan) = remembered() {
+        return scan;
+    }
+    // A packed root is one file, read and hashed on this thread with nothing
+    // handed to a pool, so its first callers take turns and the rest find
+    // the first one's scan. The rules, their version and YARA all ask as a
+    // process starts, and each read and hashed the same 18 MB.
+    if crate::source_pack::is_packed_root(traits_dir) {
+        static TURN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _turn = TURN.lock();
+        if let Some(scan) = remembered() {
+            return scan;
+        }
+        if let Some(scan) = pack_scan(traits_dir) {
+            return remember_traits_scan(key, scan);
         }
     }
-    let scan = Arc::new(
-        pack_scan(traits_dir)
-            .or_else(|| indexed_scan(traits_dir, &key))
-            .unwrap_or_else(|| {
-                let sources = crate::rule_sources::shared(traits_dir).ok();
-                let scan = scan_traits_dir_with_sources(traits_dir, sources.as_deref());
-                if let Some(stamp) = sources.as_deref().and_then(|s| s.tree_stamp()) {
-                    store_tree_index(traits_dir, stamp, &scan);
-                }
-                scan
-            }),
-    );
+    let scan = indexed_scan(traits_dir, &key).unwrap_or_else(|| {
+        let sources = crate::rule_sources::shared(traits_dir).ok();
+        let scan = scan_traits_dir_with_sources(traits_dir, sources.as_deref());
+        if let Some(stamp) = sources.as_deref().and_then(|s| s.tree_stamp()) {
+            store_tree_index(traits_dir, stamp, &scan);
+        }
+        scan
+    });
+    remember_traits_scan(key, scan)
+}
+
+/// Keep `scan` as the scan of `key`, unless another caller's is kept already,
+/// and return the one kept.
+fn remember_traits_scan(key: PathBuf, scan: TraitsScan) -> Arc<TraitsScan> {
     let mut scans = TRAITS_SCANS.write();
     if let Some((_, existing)) = scans.iter().find(|(dir, _)| *dir == key) {
         return Arc::clone(existing);
@@ -898,6 +920,7 @@ fn traits_scan_for(traits_dir: &Path) -> Arc<TraitsScan> {
     if scans.len() >= MAX_TRAITS_SCANS {
         scans.remove(0);
     }
+    let scan = Arc::new(scan);
     scans.push((key, Arc::clone(&scan)));
     scan
 }

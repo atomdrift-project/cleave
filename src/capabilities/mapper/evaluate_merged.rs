@@ -1424,28 +1424,25 @@ fn reference_matches(id: &str, finding_id: &str) -> bool {
 /// Each composite finding re-checks its legs against every id every round.
 /// Scanning the set per reference made that findings × references × ids: on a
 /// 10,400-member APK, 15% of everything the thread carrying the archive did
-/// after its members were analyzed. The directory and name tables are built
-/// only when a reference needs them; most rounds ask for exact ids alone.
+/// after its members were analyzed. The directory table and the name table
+/// are each built only when a reference needs it; most rounds ask for exact
+/// ids alone.
 struct ReferencedIds<'a> {
     ids: FxHashSet<&'a str>,
-    tables: std::cell::OnceCell<ReferenceTables<'a>>,
-}
-
-#[derive(Default)]
-struct ReferenceTables<'a> {
     /// Ids under each directory: for every prefix of an id whose rest is
     /// empty or starts with `::` or `/`, how many ids have it.
-    under: rustc_hash::FxHashMap<&'a str, usize>,
+    under: std::cell::OnceCell<rustc_hash::FxHashMap<&'a str, usize>>,
     /// Ids with each short name: for every suffix of an id that follows `::`
     /// or `/`, how many ids have it.
-    named: rustc_hash::FxHashMap<&'a str, usize>,
+    named: std::cell::OnceCell<rustc_hash::FxHashMap<&'a str, usize>>,
 }
 
 impl<'a> ReferencedIds<'a> {
     fn new(ids: FxHashSet<&'a str>) -> Self {
         Self {
             ids,
-            tables: std::cell::OnceCell::new(),
+            under: std::cell::OnceCell::new(),
+            named: std::cell::OnceCell::new(),
         }
     }
 
@@ -1455,34 +1452,38 @@ impl<'a> ReferencedIds<'a> {
         if reference.contains("::") {
             return usize::from(self.ids.contains(reference));
         }
-        let tables = self.tables.get_or_init(|| self.build());
         let table = if reference.contains('/') {
-            &tables.under
+            self.under.get_or_init(|| self.cuts(true))
         } else {
-            &tables.named
+            self.named.get_or_init(|| self.cuts(false))
         };
         table.get(reference).copied().unwrap_or(0)
     }
 
-    fn build(&self) -> ReferenceTables<'a> {
-        let mut tables = ReferenceTables::default();
+    /// How many ids have each part an id is cut into: what comes before a
+    /// cut for the directories (`under`), what comes after for the names.
+    fn cuts(&self, under: bool) -> rustc_hash::FxHashMap<&'a str, usize> {
+        let mut table = rustc_hash::FxHashMap::default();
         for &id in &self.ids {
             let bytes = id.as_bytes();
             // Every cut is beside an ASCII separator or at an end, so each
             // is a character boundary, and each cut of one id has its own
             // length: an id is counted once per table entry.
             for cut in 0..=bytes.len() {
-                let rest = &bytes[cut..];
-                if rest.is_empty() || rest[0] == b'/' || rest.starts_with(b"::") {
-                    *tables.under.entry(&id[..cut]).or_default() += 1;
-                }
-                let before = &bytes[..cut];
-                if before.ends_with(b"/") || before.ends_with(b"::") {
-                    *tables.named.entry(&id[cut..]).or_default() += 1;
+                if under {
+                    let rest = &bytes[cut..];
+                    if rest.is_empty() || rest[0] == b'/' || rest.starts_with(b"::") {
+                        *table.entry(&id[..cut]).or_default() += 1;
+                    }
+                } else {
+                    let before = &bytes[..cut];
+                    if before.ends_with(b"/") || before.ends_with(b"::") {
+                        *table.entry(&id[cut..]).or_default() += 1;
+                    }
                 }
             }
         }
-        tables
+        table
     }
 }
 

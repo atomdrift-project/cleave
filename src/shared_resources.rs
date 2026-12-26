@@ -297,6 +297,23 @@ pub fn preload_rules(options: &crate::AnalysisOptions) {
     drop(CAPABILITY_MAPPER.start_or_join(true, WarmMode::Analysis, CapabilityMapper::try_new));
 }
 
+/// [`preload_rules`] for a scan of many files: the loader also builds the
+/// indexes a fan-out shares ([`CapabilityMapper::warm_indexes`]) before any
+/// analysis is given the rules, so every worker reads the same indexes it
+/// would had they been built before the scan began.
+///
+/// The scan that follows walks, reads, hashes and parses beside the load,
+/// and each worker waits at its first use of the rules.
+pub fn preload_rules_for_scan(options: &crate::AnalysisOptions) {
+    if loaded_capability_mapper().is_some() || skip_traits_requested() || !default_load(options) {
+        return;
+    }
+    if let Err(error) = crate::traits_repo::resolve_and_ensure() {
+        tracing::debug!(%error, "rules not ensured before loading; the loaders report it");
+    }
+    drop(CAPABILITY_MAPPER.start_or_join(true, WarmMode::FanOut, CapabilityMapper::try_new));
+}
+
 /// Start or join the process-wide single-flight load of the default mapper so
 /// concurrent analyses share one loader thread, one rayon pool, and one build
 /// instead of racing N copies in parallel.
@@ -316,8 +333,51 @@ fn start_shared_loading(
             crate::Engine::new(rules, yara, settings)
         }
         LoadHandle::InFlight(load) => {
-            crate::Engine::loading(crate::engine::RulesLoad::Shared(load), yara, settings)
+            let reload = options.rules_repair.clone().map(|repair| {
+                let warm = load.warm;
+                let reload: crate::engine::Reload = Box::new(move |error| {
+                    reload_repaired(&repair, error, || {
+                        CAPABILITY_MAPPER.start_or_join(true, warm, CapabilityMapper::try_new)
+                    })
+                });
+                reload
+            });
+            crate::Engine::loading(
+                crate::engine::RulesLoad::Shared(load, reload),
+                yara,
+                settings,
+            )
         }
+    }
+}
+
+/// The rules `load` loads, once `repair` says it mended those whose load
+/// failed with `error`.
+///
+/// The repair runs on a thread of its own. The caller may be a pool worker
+/// whose peers wait behind it for these rules, and fetching and compiling
+/// rules fans out: a worker that waits for work it fanned out takes up
+/// other work of its pool meanwhile, which may be an analysis that waits
+/// for these same rules.
+fn reload_repaired(
+    repair: &crate::RulesRepair,
+    error: &anyhow::Error,
+    load: impl FnOnce() -> LoadHandle,
+) -> Option<Arc<CapabilityMapper>> {
+    let error = format!("{error:#}");
+    let repaired = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("rules-repair".into())
+            .spawn_scoped(scope, || (repair.0)(&error))
+            .ok()
+            .and_then(|thread| thread.join().ok())
+    });
+    if repaired != Some(true) {
+        return None;
+    }
+    match load() {
+        LoadHandle::Ready(rules) => Some(rules),
+        LoadHandle::InFlight(load) => load.wait().ok(),
     }
 }
 
@@ -528,7 +588,7 @@ pub(crate) fn engine_for_cached(options: &crate::AnalysisOptions) -> crate::Engi
         ) {
             LoadHandle::Ready(rules) => crate::Engine::new(rules, None, settings),
             LoadHandle::InFlight(load) => {
-                crate::Engine::loading(crate::engine::RulesLoad::Shared(load), None, settings)
+                crate::Engine::loading(crate::engine::RulesLoad::Shared(load, None), None, settings)
             }
         };
     }
@@ -585,6 +645,8 @@ enum WarmMode {
     None,
     Analysis,
     File(crate::composite_rules::FileType),
+    /// The indexes the workers of a scan share, then the rule text released.
+    FanOut,
 }
 
 /// Handle to a single-flight build of a [`MapperSlot`].
@@ -595,13 +657,16 @@ enum WarmMode {
 pub(crate) struct SharedMapperLoad {
     state: parking_lot::Mutex<Option<Result<Arc<CapabilityMapper>, String>>>,
     ready: parking_lot::Condvar,
+    /// What the load warms before it hands the rules to its waiters.
+    warm: WarmMode,
 }
 
 impl SharedMapperLoad {
-    fn new() -> Self {
+    fn new(warm: WarmMode) -> Self {
         Self {
             state: parking_lot::Mutex::new(None),
             ready: parking_lot::Condvar::new(),
+            warm,
         }
     }
 
@@ -704,7 +769,7 @@ impl MapperSlot {
             if let Some(ref in_flight) = state.in_flight {
                 return LoadHandle::InFlight(Arc::clone(in_flight));
             }
-            let load = Arc::new(SharedMapperLoad::new());
+            let load = Arc::new(SharedMapperLoad::new(warm));
             state.in_flight = Some(Arc::clone(&load));
             (load, state.generation)
         };
@@ -762,6 +827,10 @@ impl MapperSlot {
                             WarmMode::None => {}
                             WarmMode::Analysis => mapper.warm_for_analysis(),
                             WarmMode::File(ft) => mapper.warm_for_file(ft),
+                            WarmMode::FanOut => {
+                                mapper.warm_indexes();
+                                crate::rule_sources::release_idle();
+                            }
                         }
                         mapper
                     })
@@ -1235,6 +1304,57 @@ traits:
             &recovered,
             &slot.get().expect("installed after retry")
         ));
+    }
+
+    /// An engine over a shared load that fails, whose host answers `repaired`
+    /// when asked to repair the rules; and how often it was asked.
+    #[allow(clippy::panic)]
+    fn engine_over_failed_load(
+        repaired: bool,
+    ) -> (crate::Engine, Arc<std::sync::atomic::AtomicUsize>) {
+        let slot = Arc::new(MapperSlot::new());
+        let handle = slot.start_or_join(false, WarmMode::None, || Err(anyhow::anyhow!("boom")));
+        let LoadHandle::InFlight(load) = handle else {
+            panic!("an empty slot starts a load");
+        };
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let repair = crate::RulesRepair(Arc::new({
+            let asked = Arc::clone(&asked);
+            move |error: &str| {
+                assert!(error.contains("boom"), "the repair is told what failed");
+                asked.fetch_add(1, Ordering::SeqCst);
+                repaired
+            }
+        }));
+        let reload: crate::engine::Reload = Box::new(move |error| {
+            reload_repaired(&repair, error, || {
+                slot.start_or_join(false, WarmMode::None, || Ok(CapabilityMapper::empty()))
+            })
+        });
+        let engine = crate::Engine::loading(
+            crate::engine::RulesLoad::Shared(load, Some(reload)),
+            None,
+            crate::engine::Settings::default(),
+        );
+        (engine, asked)
+    }
+
+    /// Rules that fail to load beside an analysis are repaired where the
+    /// analysis waits for them, once, and loaded again.
+    #[test]
+    fn a_failed_shared_load_is_repaired_and_loaded_again() {
+        let (engine, asked) = engine_over_failed_load(true);
+        assert_eq!(engine.rules_error(), None);
+        assert_eq!(engine.rules_error(), None, "the second use asks nothing");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// Rules the host cannot repair fail the engine with the first error.
+    #[test]
+    fn a_failed_shared_load_left_unrepaired_fails_its_engine() {
+        let (engine, asked) = engine_over_failed_load(false);
+        assert_eq!(engine.rules_error(), Some("boom"));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// Invalidation while a single-flight load is running prevents the stale

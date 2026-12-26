@@ -76,6 +76,26 @@ impl CompositeRefGate {
         gate
     }
 
+    /// [`Self::add`] for the id of every finding, once for each id.
+    ///
+    /// An id is one interned string, shared by every finding that carries
+    /// it, so its address tells a repeat. A container's pooled findings
+    /// repeat a few thousand ids hundreds of thousands of times, and each
+    /// `add` looks up the id, its every directory prefix and its leaf: over
+    /// a 10,400-member APK that was 44 ms of its two container passes.
+    pub(super) fn add_all<'f>(
+        &self,
+        findings: impl IntoIterator<Item = &'f crate::types::Finding>,
+        candidates: &mut TraitBitSet,
+    ) {
+        let mut added: rustc_hash::FxHashSet<*const u8> = rustc_hash::FxHashSet::default();
+        for finding in findings {
+            if added.insert(finding.id.as_ptr()) {
+                self.add(&finding.id, candidates);
+            }
+        }
+    }
+
     pub(super) fn add(&self, id: &str, candidates: &mut TraitBitSet) {
         let mut nominate = |reference: &str| {
             if let Some(rules) = self.by_reference.get(reference) {

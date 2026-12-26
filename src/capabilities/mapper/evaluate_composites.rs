@@ -178,20 +178,35 @@ impl super::CapabilityMapper {
         // evaluating every archive member just to discover there is nothing
         // to re-evaluate. Retain parent-before-child order
         // for the affected files so descendants see any parent downgrades.
-        let mut order: Vec<usize> = report
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| {
-                let anonymous = super::embedded_scope::is_anonymous_leaf(&file.path);
-                file.depth > 0
-                    && file
-                        .findings
-                        .iter()
-                        .any(|f| self.parent_scope_of(f, anonymous).is_some())
-            })
-            .map(|(idx, _)| idx)
-            .collect();
+        let affected = |file: &crate::types::FileAnalysis| {
+            let anonymous = super::embedded_scope::is_anonymous_leaf(&file.path);
+            file.depth > 0
+                && file
+                    .findings
+                    .iter()
+                    .any(|f| self.parent_scope_of(f, anonymous).is_some())
+        };
+        // Asking is a read of each file's own findings: a large archive's
+        // files are asked side by side, and answer in the order they stand.
+        let mut order: Vec<usize> =
+            if report.files.len() >= 32 && crate::rayon_nest::inner_work_parallel() {
+                use rayon::prelude::*;
+                report
+                    .files
+                    .par_iter()
+                    .enumerate()
+                    .filter(|(_, file)| affected(file))
+                    .map(|(idx, _)| idx)
+                    .collect()
+            } else {
+                report
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, file)| affected(file))
+                    .map(|(idx, _)| idx)
+                    .collect()
+            };
         if order.is_empty() {
             return;
         }
@@ -1278,11 +1293,16 @@ impl super::CapabilityMapper {
             None,
             None, // No AST for container
         );
-        parent_trait_ctx.findings = crate::composite_rules::FindingScope::with_pooled(
+        // The report's findings and the pooled ones are the same for the
+        // atomic pass and every round below; only what the rounds add
+        // changes. Indexed anew for each, a 10,400-member APK's pooled
+        // findings were a third of this pass.
+        let pooled_scope = crate::composite_rules::FindingScope::with_pooled(
             &container_report.findings,
             &nested_findings,
             &[],
         );
+        parent_trait_ctx.findings = pooled_scope.clone();
         parent_trait_ctx.member_files = member_files;
         // The index already encodes the same file-type and platform gates as
         // evaluate(). Reuse its cached bitset instead of walking every loaded
@@ -1392,6 +1412,14 @@ impl super::CapabilityMapper {
             seen_ids.insert(finding.id.to_string());
         }
 
+        // What every round of the container's own `scope: file` composites
+        // reads beside its own output, indexed once for all of them.
+        let self_scope = crate::composite_rules::FindingScope::with_pooled(
+            &container_report.findings,
+            &embedded,
+            &[],
+        )
+        .with_mid_findings(&container_report.findings);
         // The container's own `scope: file` composites (see
         // `evaluate_container_self_scope`) run first, so that a pooling
         // composite below can use one as a leg: `scope: outer` over an
@@ -1400,6 +1428,7 @@ impl super::CapabilityMapper {
             container_report,
             member_files,
             &embedded,
+            &self_scope,
             container_bytes,
             rule_file_type,
             &mut container_findings,
@@ -1442,14 +1471,14 @@ impl super::CapabilityMapper {
             .composite_ref_gate
             .get_or_init(|| CompositeRefGate::build(self.rules.all_composites()));
         let mut candidates = gate.unconditional.clone();
-        for finding in container_report
-            .findings
-            .iter()
-            .chain(nested_findings.iter().copied())
-            .chain(&container_findings)
-        {
-            gate.add(&finding.id, &mut candidates);
-        }
+        gate.add_all(
+            container_report
+                .findings
+                .iter()
+                .chain(nested_findings.iter().copied())
+                .chain(&container_findings),
+            &mut candidates,
+        );
         for _ in 0..=self.rules.composite_count() {
             let mut ctx = EvaluationContext::new(
                 container_report,
@@ -1459,11 +1488,7 @@ impl super::CapabilityMapper {
                 None,
                 None, // No AST for container
             );
-            ctx.findings = crate::composite_rules::FindingScope::with_pooled(
-                &container_report.findings,
-                &nested_findings,
-                &container_findings,
-            );
+            ctx.findings = pooled_scope.with_extra(&container_findings);
             ctx.member_files = member_files;
             ctx.finding_origins = origins.as_ref();
             // Rules are evaluated one at a time so `for_mask` can be set per
@@ -1500,6 +1525,7 @@ impl super::CapabilityMapper {
                     container_report,
                     member_files,
                     &embedded,
+                    &self_scope,
                     container_bytes,
                     rule_file_type,
                     &mut container_findings,
@@ -1574,6 +1600,7 @@ impl super::CapabilityMapper {
             container_report,
             member_files,
             &embedded,
+            &self_scope,
             container_bytes,
             rule_file_type,
             &mut container_findings,
@@ -1623,6 +1650,7 @@ impl super::CapabilityMapper {
         container_report: &'a AnalysisReport,
         member_files: Option<&'a [&'a crate::types::FileAnalysis]>,
         embedded: &[&Finding],
+        own_scope: &FindingScope<'_>,
         container_bytes: &[u8],
         rule_file_type: RuleFileType,
         container_findings: &mut Vec<Finding>,
@@ -1639,23 +1667,22 @@ impl super::CapabilityMapper {
             .composite_ref_gate
             .get_or_init(|| CompositeRefGate::build(self.rules.all_composites()));
         let mut candidates = gate.unconditional.clone();
-        for finding in container_report
-            .findings
-            .iter()
-            .chain(embedded.iter().copied())
-            .chain(container_findings.iter())
-        {
-            gate.add(&finding.id, &mut candidates);
-        }
+        gate.add_all(
+            container_report
+                .findings
+                .iter()
+                .chain(embedded.iter().copied())
+                .chain(container_findings.iter()),
+            &mut candidates,
+        );
         // Each productive round adds at least one unseen rule id, so the rule
         // count bounds the rounds; the last round proves stability.
         for _ in 0..=self_rules.len() {
             // The old concatenation included the report's findings a second
-            // time in the additional scope. Preserve its order and duplicate
-            // semantics while borrowing every slice.
-            let findings =
-                FindingScope::with_pooled(&container_report.findings, embedded, container_findings)
-                    .with_mid_findings(&container_report.findings);
+            // time in the additional scope. `own_scope` preserves its order
+            // and duplicate semantics while borrowing every slice: the
+            // report's findings, the same again, then `embedded`.
+            let findings = own_scope.with_extra(container_findings);
             let mut self_ctx = EvaluationContext::new_with_findings(
                 container_report,
                 container_bytes,

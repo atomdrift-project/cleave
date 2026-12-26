@@ -48,6 +48,12 @@ pub(crate) fn stamp_child_origins<'a>(
             .find(|file| file.path == host)
             .map(|file| FileType::from_str(&file.file_type).type_bit())
     };
+    // An id is one interned string, shared by every finding that carries
+    // it, so what an id has been stamped with is remembered by its address:
+    // a member repeats ids its siblings already stamped with the same bits,
+    // and looking each up by its text, in a copy made to look it up with,
+    // was 45 ms of a 10,400-member APK's two container passes.
+    let mut stamped: FxHashMap<*const u8, TypeMask> = FxHashMap::default();
     for child in children {
         let mut bits = FileType::from_str(&child.file_type).type_bit();
         let host = named_host(&child.path);
@@ -57,7 +63,18 @@ pub(crate) fn stamp_child_origins<'a>(
             bits |= host_bits;
         }
         for finding in &child.findings {
-            *origins.entry(finding.id.to_string()).or_default() |= bits;
+            let seen = stamped.entry(finding.id.as_ptr()).or_default();
+            let with = *seen | bits;
+            if with == *seen {
+                continue;
+            }
+            *seen = with;
+            match origins.get_mut(finding.id.as_str()) {
+                Some(mask) => *mask |= bits,
+                None => {
+                    origins.insert(finding.id.to_string(), bits);
+                }
+            }
         }
     }
 }

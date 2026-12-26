@@ -1527,23 +1527,17 @@ fn deep_merge_objects(
 /// [`super::traits_findings::deduplicate_evidence`]; `trait_refs` is unioned.
 /// First appearance order is preserved.
 /// Collapse the findings of one list that share an id, in order of first
-/// appearance. `parallel` lets a long list's evidence be deduplicated across
-/// the pool: each finding's is its own.
+/// appearance. `parallel` lets a long list be merged and its evidence
+/// deduplicated across the pool: each id's findings are its own.
 fn dedupe_finding_list(findings: &mut Vec<Finding>, parallel: bool) {
     use rustc_hash::FxHashMap;
+    /// Findings from which a list is merged an id to a thread. An archive's
+    /// root inherits its members' tens of thousands under a few hundred ids;
+    /// merged in turn, each brought its evidence in from memory no cache
+    /// held, on the one thread the scan's end waited for.
+    const MERGE_APART: usize = 4096;
     if findings.len() <= 1 {
         return;
-    }
-    let original = std::mem::take(findings);
-    let mut id_to_index: FxHashMap<String, usize> = FxHashMap::default();
-    for f in original {
-        match id_to_index.get(f.id.as_str()) {
-            None => {
-                id_to_index.insert(f.id.clone().to_string(), findings.len());
-                findings.push(f);
-            }
-            Some(&idx) => merge_finding(&mut findings[idx], f),
-        }
     }
     // After concatenation each surviving finding may carry redundant evidence;
     // run the existing evidence dedup pass once.
@@ -1557,6 +1551,47 @@ fn dedupe_finding_list(findings: &mut Vec<Finding>, parallel: bool) {
             }
         }
     };
+    let original = std::mem::take(findings);
+    let mut id_to_index: FxHashMap<String, usize> = FxHashMap::default();
+    if parallel && original.len() >= MERGE_APART {
+        use rayon::prelude::*;
+        // The same merges in the same order, id by id: only the ids are
+        // taken side by side.
+        let mut later: Vec<Vec<Finding>> = Vec::new();
+        for f in original {
+            match id_to_index.get(f.id.as_str()) {
+                None => {
+                    id_to_index.insert(f.id.clone().to_string(), findings.len());
+                    findings.push(f);
+                    later.push(Vec::new());
+                }
+                Some(&idx) => {
+                    if let Some(same) = later.get_mut(idx) {
+                        same.push(f);
+                    }
+                }
+            }
+        }
+        findings
+            .par_iter_mut()
+            .zip(later)
+            .for_each(|(first, same)| {
+                for f in same {
+                    merge_finding(first, f);
+                }
+                settle(first);
+            });
+        return;
+    }
+    for f in original {
+        match id_to_index.get(f.id.as_str()) {
+            None => {
+                id_to_index.insert(f.id.clone().to_string(), findings.len());
+                findings.push(f);
+            }
+            Some(&idx) => merge_finding(&mut findings[idx], f),
+        }
+    }
     if parallel && findings.len() >= 64 {
         use rayon::prelude::*;
         findings.par_iter_mut().for_each(settle);

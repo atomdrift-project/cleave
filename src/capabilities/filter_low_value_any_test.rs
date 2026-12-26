@@ -804,5 +804,61 @@ mod tests {
             assert!(kept(&report, VIEW), "the host's composite read its layer");
             assert!(!kept(&report, MEMBER));
         }
+
+        /// An archive with enough members to be read across the pool: each
+        /// member's wrapper is judged by that member's own leg, and the top
+        /// level's by the strongest leg any file lists.
+        #[test]
+        fn a_large_archives_wrappers_are_judged_as_a_small_ones() {
+            let large = |strongest: Criticality| {
+                let mut report = archive(vec![]);
+                report.findings = vec![fired(
+                    "request-access",
+                    Criticality::Suspicious,
+                    &["request-dup"],
+                )];
+                report.files = (0..97)
+                    .map(|i| {
+                        let leg = match i {
+                            40 => strongest,
+                            _ if i % 2 == 0 => Criticality::Notable,
+                            _ => Criticality::Component,
+                        };
+                        file(
+                            &format!("pkg.zip!!m{i}.php"),
+                            vec![
+                                fired("request-access", Criticality::Notable, &["request-dup"]),
+                                fired("request-dup", leg, &[]),
+                            ],
+                        )
+                    })
+                    .collect();
+                report
+            };
+            let wrapped = |report: &AnalysisReport| -> Vec<bool> {
+                (0..97)
+                    .map(|i| kept(report, &format!("pkg.zip!!m{i}.php")))
+                    .collect()
+            };
+            let top = |report: &AnalysisReport| {
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.id.as_str() == "request-access")
+            };
+
+            // No leg anywhere reaches the top wrapper's tier: it says more.
+            let mut report = large(Criticality::Notable);
+            assert_eq!(mapper().filter_low_value(&mut report), 49);
+            assert!(top(&report));
+            let expected: Vec<bool> = (0..97).map(|i| i % 2 == 1).collect();
+            assert_eq!(wrapped(&report), expected);
+
+            // One member's leg does: the top wrapper restates it, and goes.
+            let mut report = large(Criticality::Hostile);
+            assert_eq!(mapper().filter_low_value(&mut report), 50);
+            assert!(!top(&report));
+            assert_eq!(wrapped(&report), expected);
+        }
     }
 }

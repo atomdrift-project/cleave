@@ -1168,6 +1168,228 @@ pub(crate) fn process_all_strings(
     )
 }
 
+/// Candidates read side by side in one round of
+/// [`process_all_strings_with_host`], once it has kept
+/// [`READ_AHEAD_AFTER`] pieces of code one at a time.
+const READ_AHEAD: usize = 32;
+
+/// Pieces of code a file must hold before its candidates are read ahead.
+/// Most files hold none or one, and their candidates are strings the
+/// detectors turn down in microseconds: not worth a second thread.
+const READ_AHEAD_AFTER: usize = 4;
+
+/// What the detectors make of one candidate, read apart from the others.
+enum Detected<'a> {
+    /// A PowerShell `-EncodedCommand` blob, decoded and analyzed.
+    PowerShell(FileAnalysis),
+    /// A base64-encoded binary: its carrier layer, then the files in it.
+    Binary(Vec<FileAnalysis>),
+    /// Interpreter invocations in a shell host's text, each still to analyze.
+    HostSnippets(Vec<(FileType, usize, &'a str)>),
+    /// Code in a language, analyzed, or why it is not.
+    Code(Result<FileAnalysis>),
+}
+
+/// The detectors of [`process_all_strings_with_host`], and what they are
+/// told of the file the candidates come from.
+struct Detector<'c> {
+    parent_path: &'c str,
+    engine: &'c crate::Engine,
+    current_depth: usize,
+    host_file_type: Option<&'c FileType>,
+    skip_powershell_encoded_command: bool,
+}
+
+impl Detector<'_> {
+    /// [`Self::detect`] for each of `round`, `crew` of them at a time, each
+    /// on a pool of its own; `None` for one no thread was to be had for.
+    ///
+    /// On pools of their own because the caller is the thread its file's
+    /// analysis waits on. Waiting in a `join` of its own pool it would take
+    /// whatever job is at hand, an embedded binary's analysis among them,
+    /// and could not return until that job ends (see
+    /// `rayon_nest::SoloPools`).
+    fn read_ahead<'a>(
+        &self,
+        round: &[EmbedCand<'a>],
+        leaves: &FxHashMap<String, (usize, usize)>,
+        crew: usize,
+    ) -> Vec<Option<Option<Detected<'a>>>> {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Mutex, PoisonError};
+        let read: Vec<Mutex<Option<Option<Detected<'a>>>>> =
+            round.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let depth = self.current_depth + 1;
+        std::thread::scope(|scope| {
+            for _ in 0..crew {
+                let hand_over = || {
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let (Some(cand), Some(slot)) = (round.get(at), read.get(at)) else {
+                            break;
+                        };
+                        let detected =
+                            crate::rayon_nest::on_solo_pool(depth, || self.detect(cand, leaves));
+                        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(detected);
+                    }
+                };
+                let spawned = std::thread::Builder::new()
+                    .name("snippet-crew".into())
+                    .spawn_scoped(scope, hand_over);
+                if let Err(error) = spawned {
+                    tracing::debug!(%error, "no thread for a snippet crew");
+                    break;
+                }
+            }
+        });
+        read.into_iter()
+            .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
+            .collect()
+    }
+
+    /// What `cand` is, or `None` for one no detector is tried on. `leaves`
+    /// are the leaf paths kept so far, as [`analyze_embedded_haystack`]
+    /// takes them: it only saves the analysis of a string the caller would
+    /// drop, so a list that is behind changes nothing that is kept.
+    fn detect<'a>(
+        &self,
+        cand: &EmbedCand<'a>,
+        leaves: &FxHashMap<String, (usize, usize)>,
+    ) -> Option<Detected<'a>> {
+        let Self {
+            parent_path,
+            engine,
+            current_depth,
+            host_file_type,
+            skip_powershell_encoded_command,
+        } = *self;
+        let value = cand.value();
+        let offset = cand.offset();
+
+        // Strings over 1 MB are a performance trap for the heavyweight
+        // detectors (full base64 decode + magic walk + recursive
+        // analysis). But they're *also* the exact shape a packed
+        // dropper takes — Kong-ingress-controller 2024 carried an
+        // 11 MB base64-encoded ELF in a single string. Skip
+        // unconditionally only when a cheap head-magic check on the
+        // string's first ~256 base64 chars rules out a packed binary;
+        // otherwise let the full pipeline run.
+        const MAX_STRING_SIZE_FOR_DETECTION: usize = 1024 * 1024; // 1MB
+        if value.len() > MAX_STRING_SIZE_FOR_DETECTION {
+            let magic = match cand.extracted() {
+                Some((_, info)) => head_decodes_to_known_magic(info),
+                None => head_decodes_to_known_magic_text(value),
+            };
+            if !magic {
+                return None;
+            }
+        }
+
+        // Benign XML/HTML/SVG template literals often contain namespace URLs and tags that
+        // confuse generic code classifiers. Skip passive markup here before any deeper analysis.
+        if cand.encoding_chain_empty() && looks_like_passive_markup(value) {
+            return None;
+        }
+
+        // Component single-file formats (.svelte/.vue/.astro) are parsed by the
+        // source analyzer as JS/TS-like hosts, but their own active markup can
+        // look like an embedded second language to string classification. Do not
+        // promote plain component markup to an embedded-code layer; encoded
+        // content inside the component still flows through the payload checks.
+        if match cand.extracted() {
+            Some((_, info)) => {
+                should_skip_component_source_markup(parent_path, info, host_file_type)
+            }
+            None => {
+                is_component_source_host(parent_path, host_file_type)
+                    && looks_like_component_source_markup(value)
+            }
+        } {
+            return None;
+        }
+
+        // stng `ScriptDecode` fragments (and the full decoded payload, once
+        // ingested) are string-matching material. The typed source layer
+        // comes from `analyze_script_deobfuscation_layers`, not a second
+        // walk of shredded pieces.
+        if cand.has_script_encoding() {
+            return None;
+        }
+
+        // Check for PowerShell -EncodedCommand blobs first
+        if !skip_powershell_encoded_command
+            && let Some(ps_layer) = detect_powershell_encoded_command(
+                parent_path,
+                host_file_type.copied().unwrap_or(FileType::Unknown),
+                value,
+                offset,
+                engine,
+                current_depth,
+            )
+        {
+            return Some(Detected::PowerShell(ps_layer));
+        }
+
+        // Check for base64-encoded binary payloads (PE, ELF, archives).
+        // detect_base64_binary returns the carrier-layer FileAnalysis
+        // plus any nested files the unified sub-file dispatcher
+        // produced from a container payload (tar.gz members,
+        // archive contents, sub-sub-files). All entries already
+        // carry their final depth.
+        let bin_entries = match cand.extracted() {
+            Some((_, info)) => {
+                detect_base64_binary(parent_path, info, current_depth as u32, engine)
+            }
+            None => {
+                // Host haystack: only copy into a StringInfo if it actually
+                // looks like packed base64. Source files almost never do.
+                if looks_like_base64(value) {
+                    let tmp = StringInfo {
+                        value: value.to_string().into(),
+                        offset: Some(offset),
+                        string_type: None,
+                        encoding: "utf-8".to_string(),
+                        section: None,
+                        encoding_chain: Vec::new(),
+                        fragments: None,
+                    };
+                    detect_base64_binary(parent_path, &tmp, current_depth as u32, engine)
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        if !bin_entries.is_empty() {
+            return Some(Detected::Binary(bin_entries));
+        }
+
+        if matches!(cand, EmbedCand::HostPlain(_))
+            && matches!(
+                host_file_type,
+                Some(FileType::Shell | FileType::Batch | FileType::PowerShell)
+            )
+        {
+            let snippets = extract_interpreter_snippets(value);
+            if !snippets.is_empty() {
+                return Some(Detected::HostSnippets(snippets));
+            }
+        }
+
+        Some(Detected::Code(analyze_embedded_haystack(
+            parent_path,
+            value,
+            offset,
+            cand.encoding_chain(),
+            cand.string_type(),
+            engine,
+            current_depth,
+            host_file_type,
+            Some(leaves),
+        )))
+    }
+}
+
 /// Document/prose file types whose fenced code blocks are instructional examples
 /// (e.g. a markdown README's ```bash apt-get install …``` block), not executable
 /// payloads. We do not promote their embedded code to its own typed sublayer —
@@ -1365,228 +1587,160 @@ pub(crate) fn process_all_strings_with_host(
     let mut detection_attempts = 0;
     let max_detection_attempts = sorted.len().min(256);
 
-    for cand in sorted {
-        if cancelled.is_some_and(|f| f.load(Ordering::Acquire)) {
-            break;
-        }
-        if detection_attempts >= max_detection_attempts {
-            break;
-        }
-
-        // Check limits
-        if total_analyzed >= MAX_STRINGS_TO_ANALYZE {
-            tracing::debug!(
-                "embedded_code_detector: Hit MAX_STRINGS_TO_ANALYZE limit ({} analyzed)",
-                total_analyzed
-            );
-            break;
-        }
-
-        if total_bytes >= MAX_TOTAL_DECODED {
-            tracing::debug!(
-                "embedded_code_detector: Hit MAX_TOTAL_DECODED limit ({} bytes)",
-                total_bytes
-            );
-            break;
-        }
-
-        let value = cand.value();
-        let offset = cand.offset();
-
-        // Strings over 1 MB are a performance trap for the heavyweight
-        // detectors (full base64 decode + magic walk + recursive
-        // analysis). But they're *also* the exact shape a packed
-        // dropper takes — Kong-ingress-controller 2024 carried an
-        // 11 MB base64-encoded ELF in a single string. Skip
-        // unconditionally only when a cheap head-magic check on the
-        // string's first ~256 base64 chars rules out a packed binary;
-        // otherwise let the full pipeline run.
-        const MAX_STRING_SIZE_FOR_DETECTION: usize = 1024 * 1024; // 1MB
-        if value.len() > MAX_STRING_SIZE_FOR_DETECTION {
-            let magic = match cand.extracted() {
-                Some((_, info)) => head_decodes_to_known_magic(info),
-                None => head_decodes_to_known_magic_text(value),
-            };
-            if !magic {
-                continue;
-            }
-        }
-
-        // Benign XML/HTML/SVG template literals often contain namespace URLs and tags that
-        // confuse generic code classifiers. Skip passive markup here before any deeper analysis.
-        if cand.encoding_chain_empty() && looks_like_passive_markup(value) {
-            continue;
-        }
-
-        // Component single-file formats (.svelte/.vue/.astro) are parsed by the
-        // source analyzer as JS/TS-like hosts, but their own active markup can
-        // look like an embedded second language to string classification. Do not
-        // promote plain component markup to an embedded-code layer; encoded
-        // content inside the component still flows through the payload checks.
-        if match cand.extracted() {
-            Some((_, info)) => {
-                should_skip_component_source_markup(parent_path, info, host_file_type)
-            }
-            None => {
-                is_component_source_host(parent_path, host_file_type)
-                    && looks_like_component_source_markup(value)
-            }
-        } {
-            continue;
-        }
-
-        // stng `ScriptDecode` fragments (and the full decoded payload, once
-        // ingested) are string-matching material. The typed source layer
-        // comes from `analyze_script_deobfuscation_layers`, not a second
-        // walk of shredded pieces.
-        if cand.has_script_encoding() {
-            continue;
-        }
-
-        detection_attempts += 1;
-
-        // Check for PowerShell -EncodedCommand blobs first
-        if !skip_powershell_encoded_command
-            && let Some(ps_layer) = detect_powershell_encoded_command(
-                parent_path,
-                host_file_type.copied().unwrap_or(FileType::Unknown),
-                value,
-                offset,
-                engine,
-                current_depth,
-            )
-        {
-            detected_count += 1;
-            total_bytes += value.len();
-            total_analyzed += 1;
-            layers.push(ps_layer);
-            continue;
-        }
-
-        // Check for base64-encoded binary payloads (PE, ELF, archives).
-        // detect_base64_binary returns the carrier-layer FileAnalysis
-        // plus any nested files the unified sub-file dispatcher
-        // produced from a container payload (tar.gz members,
-        // archive contents, sub-sub-files). All entries already
-        // carry their final depth.
-        let bin_entries = match cand.extracted() {
-            Some((_, info)) => {
-                detect_base64_binary(parent_path, info, current_depth as u32, engine)
-            }
-            None => {
-                // Host haystack: only copy into a StringInfo if it actually
-                // looks like packed base64. Source files almost never do.
-                if looks_like_base64(value) {
-                    let tmp = StringInfo {
-                        value: value.to_string().into(),
-                        offset: Some(offset),
-                        string_type: None,
-                        encoding: "utf-8".to_string(),
-                        section: None,
-                        encoding_chain: Vec::new(),
-                        fragments: None,
-                    };
-                    detect_base64_binary(parent_path, &tmp, current_depth as u32, engine)
-                } else {
-                    Vec::new()
-                }
-            }
+    let detector = Detector {
+        parent_path,
+        engine,
+        current_depth,
+        host_file_type,
+        skip_powershell_encoded_command,
+    };
+    let mut rest = sorted.as_slice();
+    'candidates: while !rest.is_empty() {
+        // Each candidate is read apart from the others; only what is kept of
+        // it depends on those before it. So once a file has shown it holds
+        // several pieces of code, the next ones are read side by side and
+        // kept in order: a 148 MB library's 74 snippets, one after another,
+        // were 0.6 s on the thread its analysis waits on, and 0.25 s so.
+        // Reading ahead costs at most the candidates of one round that a
+        // limit then leaves out.
+        let crew = if total_analyzed >= READ_AHEAD_AFTER && rest.len() > 1 {
+            crate::rayon_nest::solo_crew(READ_AHEAD.min(rest.len()))
+        } else {
+            0
         };
-        if let Some(bin_layer) = bin_entries.first() {
-            let payload_key = (
-                bin_layer.file_type.clone(),
-                bin_layer.sha256.clone(),
-                bin_layer
-                    .encoding
-                    .as_ref()
-                    .map(|enc| enc.join("+"))
-                    .unwrap_or_default(),
-            );
-            if !seen_binary_payloads.insert(payload_key) {
-                continue;
-            }
-            detected_count += 1;
-            total_bytes += value.len();
-            total_analyzed += 1;
-            layers.extend(bin_entries);
-            continue;
+        let ahead = if crew > 1 {
+            READ_AHEAD.min(rest.len())
+        } else {
+            1
+        };
+        let (round, later) = rest.split_at(ahead);
+        rest = later;
+        let mut read = if ahead > 1 {
+            detector.read_ahead(round, &leaf_at_path, crew)
+        } else {
+            Vec::new()
         }
+        .into_iter();
+        for cand in round {
+            if cancelled.is_some_and(|f| f.load(Ordering::Acquire)) {
+                break 'candidates;
+            }
+            if detection_attempts >= max_detection_attempts {
+                break 'candidates;
+            }
 
-        if matches!(cand, EmbedCand::HostPlain(_))
-            && matches!(
-                host_file_type,
-                Some(FileType::Shell | FileType::Batch | FileType::PowerShell)
-            )
-        {
-            let snippets = extract_interpreter_snippets(value);
-            if !snippets.is_empty() {
-                for (lang, start, code) in snippets {
-                    if total_analyzed >= MAX_STRINGS_TO_ANALYZE || total_bytes >= MAX_TOTAL_DECODED
-                    {
-                        break;
-                    }
-                    if let Some(leaf) = analyze_interpreter_snippet(
-                        parent_path,
-                        lang,
-                        offset.saturating_add(start as u64),
-                        code,
-                        engine,
-                        (current_depth + 1) as u32,
-                        host_file_type,
-                        cancelled,
-                    ) {
-                        if leaf_at_path.contains_key(&leaf.path) {
-                            continue;
-                        }
-                        leaf_at_path.insert(leaf.path.clone(), (layers.len(), code.len()));
-                        detected_count += 1;
-                        total_bytes += code.len();
-                        total_analyzed += 1;
-                        layers.push(leaf);
-                    }
+            // Check limits
+            if total_analyzed >= MAX_STRINGS_TO_ANALYZE {
+                tracing::debug!(
+                    "embedded_code_detector: Hit MAX_STRINGS_TO_ANALYZE limit ({} analyzed)",
+                    total_analyzed
+                );
+                break 'candidates;
+            }
+
+            if total_bytes >= MAX_TOTAL_DECODED {
+                tracing::debug!(
+                    "embedded_code_detector: Hit MAX_TOTAL_DECODED limit ({} bytes)",
+                    total_bytes
+                );
+                break 'candidates;
+            }
+
+            let detected = match read.next().flatten() {
+                Some(read) => read,
+                // Not read ahead, or no thread was to be had for it.
+                None => detector.detect(cand, &leaf_at_path),
+            };
+            let Some(detected) = detected else {
+                continue;
+            };
+            let value = cand.value();
+            let offset = cand.offset();
+            detection_attempts += 1;
+
+            match detected {
+                Detected::PowerShell(ps_layer) => {
+                    detected_count += 1;
+                    total_bytes += value.len();
+                    total_analyzed += 1;
+                    layers.push(ps_layer);
                 }
-                continue;
-            }
-        }
-
-        match analyze_embedded_haystack(
-            parent_path,
-            value,
-            offset,
-            cand.encoding_chain(),
-            cand.string_type(),
-            engine,
-            current_depth,
-            host_file_type,
-            Some(&leaf_at_path),
-        ) {
-            Ok(leaf) => {
-                // A path names one file, but one string literal arrives twice
-                // at its offset: as spelled, escapes and all, and as the value
-                // the program holds. Decoding escapes only shortens a string,
-                // so the shorter is the value, and it takes the path.
-                match leaf_at_path.get_mut(&leaf.path) {
-                    Some((at, kept_len)) => {
-                        if value.len() < *kept_len {
-                            tracing::trace!(path = %leaf.path, "unescaped literal replaces its spelling");
-                            layers[*at] = leaf;
-                            *kept_len = value.len();
-                        }
+                Detected::Binary(bin_entries) => {
+                    let Some(bin_layer) = bin_entries.first() else {
+                        continue;
+                    };
+                    let payload_key = (
+                        bin_layer.file_type.clone(),
+                        bin_layer.sha256.clone(),
+                        bin_layer
+                            .encoding
+                            .as_ref()
+                            .map(|enc| enc.join("+"))
+                            .unwrap_or_default(),
+                    );
+                    if !seen_binary_payloads.insert(payload_key) {
                         continue;
                     }
-                    None => {
-                        leaf_at_path.insert(leaf.path.clone(), (layers.len(), value.len()));
+                    detected_count += 1;
+                    total_bytes += value.len();
+                    total_analyzed += 1;
+                    layers.extend(bin_entries);
+                }
+                Detected::HostSnippets(snippets) => {
+                    for (lang, start, code) in snippets {
+                        if total_analyzed >= MAX_STRINGS_TO_ANALYZE
+                            || total_bytes >= MAX_TOTAL_DECODED
+                        {
+                            break;
+                        }
+                        if let Some(leaf) = analyze_interpreter_snippet(
+                            parent_path,
+                            lang,
+                            offset.saturating_add(start as u64),
+                            code,
+                            engine,
+                            (current_depth + 1) as u32,
+                            host_file_type,
+                            cancelled,
+                        ) {
+                            if leaf_at_path.contains_key(&leaf.path) {
+                                continue;
+                            }
+                            leaf_at_path.insert(leaf.path.clone(), (layers.len(), code.len()));
+                            detected_count += 1;
+                            total_bytes += code.len();
+                            total_analyzed += 1;
+                            layers.push(leaf);
+                        }
                     }
                 }
-                detected_count += 1;
-                total_bytes += value.len();
-                total_analyzed += 1;
-                layers.push(leaf);
-            }
-            Err(error) => {
-                // Most strings are simply not code; the reason is diagnostic.
-                tracing::trace!(%error, parent_path, offset, "string not analyzed as embedded code");
-                continue;
+                Detected::Code(Ok(leaf)) => {
+                    // A path names one file, but one string literal arrives twice
+                    // at its offset: as spelled, escapes and all, and as the value
+                    // the program holds. Decoding escapes only shortens a string,
+                    // so the shorter is the value, and it takes the path.
+                    match leaf_at_path.get_mut(&leaf.path) {
+                        Some((at, kept_len)) => {
+                            if value.len() < *kept_len {
+                                tracing::trace!(path = %leaf.path, "unescaped literal replaces its spelling");
+                                layers[*at] = leaf;
+                                *kept_len = value.len();
+                            }
+                            continue;
+                        }
+                        None => {
+                            leaf_at_path.insert(leaf.path.clone(), (layers.len(), value.len()));
+                        }
+                    }
+                    detected_count += 1;
+                    total_bytes += value.len();
+                    total_analyzed += 1;
+                    layers.push(leaf);
+                }
+                Detected::Code(Err(error)) => {
+                    // Most strings are simply not code; the reason is diagnostic.
+                    tracing::trace!(%error, parent_path, offset, "string not analyzed as embedded code");
+                }
             }
         }
     }

@@ -26,19 +26,40 @@ const GIB: u64 = 1024 * MIB;
 /// How long one `available_memory` reading stays authoritative.
 const SAMPLE_TTL: Duration = Duration::from_millis(100);
 
-/// Below this much available host memory, member analysis serializes.
-/// Default: 10% of RAM, at least 1 GiB. `CLEAVE_MEMBER_PRESSURE_FLOOR_MB`
-/// overrides (0 disables the gate).
-fn floor_bytes() -> u64 {
-    static FLOOR: OnceLock<u64> = OnceLock::new();
-    *FLOOR.get_or_init(|| {
-        if let Some(mb) = crate::env::parse::<u64>("CLEAVE_MEMBER_PRESSURE_FLOOR_MB") {
-            return mb.saturating_mul(MIB);
-        }
-        let total = crate::memory_tracker::total_memory().unwrap_or(16 * GIB);
-        (total / 10).max(GIB)
+/// The floor `CLEAVE_MEMBER_PRESSURE_FLOOR_MB` sets, if it is set; 0 disables
+/// the gate.
+fn floor_override() -> Option<u64> {
+    static SET: OnceLock<Option<u64>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        crate::env::parse::<u64>("CLEAVE_MEMBER_PRESSURE_FLOOR_MB").map(|mb| mb.saturating_mul(MIB))
     })
 }
+
+/// The host's RAM, read once.
+fn total_bytes() -> Option<u64> {
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(crate::memory_tracker::total_memory)
+}
+
+/// Below this much available host memory, member analysis serializes: a
+/// tenth of the memory this process could have had, at least 1 GiB. That is
+/// the host's RAM, or the `most` it has ever found available if that is less.
+///
+/// A tenth of RAM alone is a floor a shared host can sit under before the
+/// scan has allocated anything. On a 251 GiB machine whose other work left
+/// 13-20 GiB available, the 25 GiB floor serialized every archive member from
+/// the first to the last: a folder that scans in 5.5 s, peaking at 7.5 GiB,
+/// took 76 s. `scan_mem_gate` sizes its own floor from what is available for
+/// the same reason. The most ever available, not the first reading, so that
+/// a long-lived process started on a full host regains its margin as the
+/// host empties.
+fn default_floor(total: Option<u64>, most: u64) -> u64 {
+    let usable = total.map_or(most, |total| total.min(most));
+    (usable / 10).max(GIB)
+}
+
+/// The most memory any sample has found available.
+static MOST_AVAILABLE: AtomicU64 = AtomicU64::new(0);
 
 /// Process start reference for the sample timestamp.
 fn epoch() -> Instant {
@@ -52,8 +73,8 @@ static EPISODE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Latest pressure verdict, refreshing the sample when the TTL has lapsed.
 pub(crate) fn under_pressure() -> bool {
-    let floor = floor_bytes();
-    if floor == 0 {
+    let set = floor_override();
+    if set == Some(0) {
         return false;
     }
     let now_ms = u64::try_from(epoch().elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -68,6 +89,12 @@ pub(crate) fn under_pressure() -> bool {
         PRESSURED.store(false, Ordering::Relaxed);
         return false;
     };
+    let floor = set.unwrap_or_else(|| {
+        let most = MOST_AVAILABLE
+            .fetch_max(available, Ordering::Relaxed)
+            .max(available);
+        default_floor(total_bytes(), most)
+    });
     let pressured = available < floor;
     PRESSURED.store(pressured, Ordering::Relaxed);
     if pressured {
@@ -100,8 +127,26 @@ mod tests {
     }
 
     #[test]
-    fn floor_has_a_sane_default() {
-        let floor = floor_bytes();
-        assert!(floor == 0 || floor >= GIB);
+    fn the_floor_is_a_tenth_of_what_the_process_could_have_had() {
+        // A host with its memory to itself keeps a tenth of its RAM.
+        assert_eq!(default_floor(Some(64 * GIB), 64 * GIB), 64 * GIB / 10);
+        // A shared host cannot keep free what it never had: 20 GiB available
+        // of 250 is not pressure the scan caused, and leaves it room to run.
+        assert_eq!(default_floor(Some(250 * GIB), 20 * GIB), 2 * GIB);
+        // More than the host's RAM is never counted, nor less than 1 GiB kept.
+        assert_eq!(default_floor(Some(32 * GIB), 40 * GIB), 32 * GIB / 10);
+        assert_eq!(default_floor(Some(4 * GIB), 3 * GIB), GIB);
+        assert_eq!(default_floor(Some(250 * GIB), GIB / 2), GIB);
+        // With no reading of the host's RAM, what was available stands in.
+        assert_eq!(default_floor(None, 30 * GIB), 3 * GIB);
+    }
+
+    #[test]
+    fn an_override_of_zero_disables_the_gate_and_none_leaves_the_default() {
+        match floor_override() {
+            Some(0) => assert!(!under_pressure()),
+            Some(floor) => assert!(floor >= MIB),
+            None => assert!(default_floor(total_bytes(), 0) >= GIB),
+        }
     }
 }

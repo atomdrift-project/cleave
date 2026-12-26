@@ -115,6 +115,7 @@ pub fn analysis_options(config: &AnalyzeConfig<'_>) -> cleave::AnalysisOptions {
         dedicated_pool: false,
         skip_predicate: None,
         member_types: None,
+        rules_repair: None,
     }
 }
 

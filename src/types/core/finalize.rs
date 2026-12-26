@@ -289,16 +289,28 @@ impl AnalysisReport {
             }
         }
 
-        let mut changed: Vec<usize> = changed.into_iter().collect();
-        changed.sort_unstable();
         // Formula and summary are derived views — nothing in the upward
         // propagation reads them — so refresh each changed parent once at the
-        // end rather than once per contributing child.
-        for &idx in &changed {
-            let parent = &mut self.files[idx];
+        // end rather than once per contributing child. Each parent's are its
+        // own, so a large archive's are refreshed side by side.
+        let refresh = |parent: &mut FileAnalysis| {
             Self::refresh_formula(parent);
             parent.compute_summary();
+        };
+        if parallel && changed.len() >= 2 {
+            use rayon::prelude::*;
+            self.files
+                .par_iter_mut()
+                .enumerate()
+                .filter(|(idx, _)| changed.contains(idx))
+                .for_each(|(_, parent)| refresh(parent));
+        } else {
+            for &idx in &changed {
+                refresh(&mut self.files[idx]);
+            }
         }
+        let mut changed: Vec<usize> = changed.into_iter().collect();
+        changed.sort_unstable();
         changed
     }
 
@@ -324,12 +336,27 @@ impl AnalysisReport {
 
         // Component finding id → files where it was observed. Anonymous
         // embedded files are real sources too; inherited copies are proxies.
+        // Each file's own ids are read side by side in a large archive, and
+        // filed in file order as before: reading 10,000 members' findings in
+        // turn is a wait on memory for each, on the thread the scan ends on.
+        let parallel = files.len() >= 32 && crate::rayon_nest::inner_work_parallel();
+        fn observed(f: &FileAnalysis) -> Vec<&str> {
+            f.findings
+                .iter()
+                .filter(|finding| finding.src.is_none_or(|source| source == f.id))
+                .map(|finding| finding.id.as_str())
+                .collect()
+        }
+        let own_ids: Vec<Vec<&str>> = if parallel {
+            use rayon::prelude::*;
+            files.par_iter().map(observed).collect()
+        } else {
+            files.iter().map(observed).collect()
+        };
         let mut id_to_files: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-        for (i, f) in files.iter().enumerate() {
-            for finding in &f.findings {
-                if finding.src.is_none_or(|source| source == f.id) {
-                    id_to_files.entry(finding.id.as_str()).or_default().push(i);
-                }
+        for (i, ids) in own_ids.into_iter().enumerate() {
+            for id in ids {
+                id_to_files.entry(id).or_default().push(i);
             }
         }
 
@@ -382,10 +409,9 @@ impl AnalysisReport {
             let Some(member_set) = members_of.get(&ci) else {
                 continue; // no nested members or grafted children — nothing to resolve
             };
-            let mut per_finding: BTreeMap<String, Vec<CompositeSource>> = BTreeMap::new();
-            for finding in &container.findings {
+            let sources = |finding: &Finding| -> Option<(String, Vec<CompositeSource>)> {
                 if finding.trait_refs.is_empty() {
-                    continue;
+                    return None;
                 }
                 // member file id → source (dedup per member, earliest source location wins).
                 let mut by_member: BTreeMap<u32, CompositeSource> = BTreeMap::new();
@@ -424,13 +450,23 @@ impl AnalysisReport {
                         }
                     }
                 }
-                if !ubiquitous && !by_member.is_empty() {
-                    per_finding.insert(
+                (!ubiquitous && !by_member.is_empty()).then(|| {
+                    (
                         finding.id.clone().to_string(),
                         by_member.into_values().collect(),
-                    );
-                }
-            }
+                    )
+                })
+            };
+            // A finding's sources are its own to resolve; a later finding of
+            // the same id still replaces an earlier one's.
+            let per_finding: BTreeMap<String, Vec<CompositeSource>> =
+                if parallel && container.findings.len() >= 64 {
+                    use rayon::prelude::*;
+                    let found: Vec<_> = container.findings.par_iter().filter_map(sources).collect();
+                    found.into_iter().collect()
+                } else {
+                    container.findings.iter().filter_map(sources).collect()
+                };
             if !per_finding.is_empty() {
                 resolved.push((ci, per_finding));
             }
@@ -951,6 +987,25 @@ impl AnalysisReport {
     ///
     /// After this call, `files[]` is the single source of truth and `version` is "3".
     pub fn finalize(&mut self) {
+        let filefacts = self.filefacts.clone();
+        self.finalize_with(filefacts);
+    }
+
+    /// [`Self::finalize`], for a caller that reads the root's filefacts view
+    /// from `files[0]` alone afterwards: the view moves there, and the
+    /// report's own is left empty.
+    ///
+    /// A native binary's view holds every call site recovered from it.
+    /// Copying a 148 MB Go library's took 80 ms of the thread carrying its
+    /// verdict to the output, and freeing the original, which nothing read,
+    /// 15 ms more.
+    pub fn finalize_moving_filefacts(&mut self) {
+        let filefacts = self.filefacts.take();
+        self.finalize_with(filefacts);
+    }
+
+    /// [`Self::finalize`], the root file given `filefacts` for its view.
+    fn finalize_with(&mut self, filefacts: Option<crate::types::FilefactsView>) {
         let engine = self
             .engine
             .clone()
@@ -964,7 +1019,7 @@ impl AnalysisReport {
             suppressions: std::mem::take(&mut self.suppressions),
             analysis_gaps: std::mem::take(&mut self.analysis_gaps),
             context: self.context.clone(),
-            filefacts: self.filefacts.clone(),
+            filefacts,
             identity: self.identity.clone(),
             filefacts_metrics: self.filefacts_metrics.clone(),
             structure: std::mem::take(&mut self.structure),
@@ -1056,7 +1111,7 @@ impl AnalysisReport {
                 })
                 .map(|f| (leaf_member(&f.path).to_string(), f.id))
                 .collect();
-            for file in &mut self.files {
+            let attribute = |file: &mut FileAnalysis| {
                 let own_id = file.id;
                 for finding in &mut file.findings {
                     if finding.src.is_some() {
@@ -1074,6 +1129,13 @@ impl AnalysisReport {
                         finding.src = Some(id);
                     }
                 }
+            };
+            // A file's findings are its own to stamp.
+            if self.files.len() >= 32 && crate::rayon_nest::inner_work_parallel() {
+                use rayon::prelude::*;
+                self.files.par_iter_mut().for_each(attribute);
+            } else {
+                self.files.iter_mut().for_each(attribute);
             }
         }
 

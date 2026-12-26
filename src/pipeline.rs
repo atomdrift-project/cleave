@@ -598,7 +598,9 @@ pub(crate) fn container_origins(
     let mut origins = report.child_origins.clone().unwrap_or_default();
     types::core::stamp_child_origins(&report.target, &report.files, &report.files, &mut origins);
     for finding in &report.findings {
-        origins.entry(finding.id.to_string()).or_insert(root_bit);
+        if !origins.contains_key(finding.id.as_str()) {
+            origins.insert(finding.id.to_string(), root_bit);
+        }
     }
     origins
 }

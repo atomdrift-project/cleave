@@ -153,9 +153,19 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// RSS climb toward the peak working set; purging every minute brings back
 /// the churn. Ten minutes holds both steady.
 ///
-/// Four arenas suit a bounded analysis pool and avoid multiplying dirty extents
-/// across jemalloc's CPU-scaled default; one-second dirty decay returns
-/// transient allocations promptly.
+/// A scan runs far more threads than its pool is wide (1,900 at once on 128
+/// hardware threads: the pool, and the threads that members and snippets are
+/// handed to), and threads that share an arena take turns at its locks. With
+/// the four arenas this once asked for, an 11 GB, 342-file scan on that host
+/// spent 793 thread-seconds waiting for them and took 215 s; with 32, 354 and
+/// 208 s; with 128, 149 and 192 s; with 256, 94 and 180 s; with jemalloc's
+/// own 512 (four to a CPU), 90 and 192 s. Peak RSS was the same 17 GB
+/// throughout, and what an arena costs is bookkeeping: 0.5 GB of allocator
+/// metadata at 32, 0.9 GB at 256, 1.0 GB at 512. So 256, where the waiting
+/// stops falling. An arena is made only when a new thread finds every
+/// existing one in use, so a scan that runs fewer threads makes fewer. Apple
+/// targets keep four: nothing was measured there. One-second dirty decay
+/// returns transient allocations promptly.
 ///
 /// A `malloc_conf` symbol is per-process, so a library cannot install this on a
 /// host binary's behalf. Binaries opt in by pointing the allocator's config
@@ -185,7 +195,7 @@ pub const JEMALLOC_CONF: &std::ffi::CStr =
 /// See the Apple-gated definition above.
 #[cfg(not(target_vendor = "apple"))]
 pub const JEMALLOC_CONF: &std::ffi::CStr =
-    c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:600000,background_thread:true";
+    c"narenas:256,dirty_decay_ms:1000,muzzy_decay_ms:600000,background_thread:true";
 
 // Re-export commonly used types at crate root
 use analyzers::FileTypeExt;
@@ -208,7 +218,9 @@ pub use types::diff::{
 pub use types::traits_findings::{Evidence, Finding, FindingKind, Trait, TraitKind};
 
 // Re-export cache management functions
-pub use shared_resources::{preload_rules, reload_capability_mapper, set_skip_traits_override};
+pub use shared_resources::{
+    preload_rules, preload_rules_for_scan, reload_capability_mapper, set_skip_traits_override,
+};
 
 mod scan;
 #[allow(clippy::wildcard_imports)]
@@ -496,6 +508,25 @@ pub struct AnalysisOptions {
     /// while the analysis runs. A file or member served from a cache may not
     /// be named. Not part of the analysis cache key.
     pub member_types: Option<MemberTypes>,
+    /// What to do about installed rules that do not load, for an analysis
+    /// or scan whose rules load beside it: called once with the error, and
+    /// when it returns `true` the rules are loaded again before anything is
+    /// analyzed with them. Without it such a load fails every analysis that
+    /// waited for it. Not part of the analysis cache key.
+    pub rules_repair: Option<RulesRepair>,
+}
+
+/// Caller-supplied repair of installed rules that failed to load (see
+/// [`AnalysisOptions::rules_repair`]): given the error, `true` once they are
+/// worth loading again. A newtype so [`AnalysisOptions`] can keep deriving
+/// `Debug`.
+#[derive(Clone)]
+pub struct RulesRepair(pub Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for RulesRepair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RulesRepair(..)")
+    }
 }
 
 /// Caller-supplied observer of file and archive member types (see
@@ -840,6 +871,7 @@ impl Default for AnalysisOptions {
             dedicated_pool: false,
             skip_predicate: None,
             member_types: None,
+            rules_repair: None,
         }
     }
 }

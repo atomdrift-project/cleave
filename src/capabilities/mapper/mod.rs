@@ -1372,30 +1372,33 @@ impl CapabilityMapper {
     }
 
     fn warm_fan_out(&self, every_file_type: bool) {
-        let indexes = self.match_indexes();
         rayon::join(
+            // One string and symbol index over every trait: a fan-out meets
+            // many file types, and per-type indexes would repeat shared
+            // patterns. It reads the rules alone and most of it is built on
+            // one thread, so it runs beside everything else here: after the
+            // match indexes, their ~80 ms were added to every scan's start.
             || {
-                rayon::join(
-                    || {
-                        if every_file_type {
-                            indexes.raw_content_regex_index.warm();
-                        }
-                    },
-                    || {
-                        self.rules.par_loaded_traits().for_each(|(idx, _)| {
-                            self.signature(idx);
-                        });
-                    },
-                );
+                let _ = self.all_text_indexes();
             },
             || {
+                // Built before what follows, all of which reads them: two
+                // first readers at once would each build a copy.
+                let indexes = self.match_indexes();
                 rayon::join(
-                    // One string and symbol index over every trait: a fan-out
-                    // meets many file types, and per-type indexes would
-                    // repeat shared patterns. It is built on one thread, so
-                    // it runs beside the regex sets and not after them.
                     || {
-                        let _ = self.all_text_indexes();
+                        rayon::join(
+                            || {
+                                if every_file_type {
+                                    indexes.raw_content_regex_index.warm();
+                                }
+                            },
+                            || {
+                                self.rules.par_loaded_traits().for_each(|(idx, _)| {
+                                    self.signature(idx);
+                                });
+                            },
+                        );
                     },
                     // The doomed-skip index and evaluation flags are also
                     // lazily built on the first analysis; left out of the

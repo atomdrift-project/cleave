@@ -34,11 +34,10 @@ use regex_automata::meta;
 use rustc_hash::FxBuildHasher;
 
 /// Global pool budget in bytes: 16 MiB per hardware thread, clamped to
-/// 256 MiB..=4 GiB on 64-bit hosts (64 MiB on a 32-bit address space, where
+/// 256 MiB..=1 GiB on 64-bit hosts (64 MiB on a 32-bit address space, where
 /// scratch must not crowd the scanner's working set).
 ///
-/// The caches a budget admits occupy nearly twice its bytes: it counts what
-/// each holds, and their tables grow by doubling. It was 32 MiB per thread;
+/// The caches a budget admits occupy nearly twice its bytes in the heap. It was 32 MiB per thread;
 /// 16 cut a 16-thread folder scan's peak from 4.5 GB to 4.0 GB at no cost in
 /// time or instructions, and a 16 GB sample corpus ran 1% more instructions
 /// (8 MiB: 2.5% more, for another 0.2 GB). An earlier engine measured 16 at
@@ -48,10 +47,16 @@ use rustc_hash::FxBuildHasher;
 /// `CLEAVE_REGEX_SCRATCH_MB` (per-thread MiB, times available parallelism) is
 /// honored literally.
 ///
-/// The budget follows parallel demand rather than physical RAM: on a
-/// 128-core host a tighter ceiling was slower *and* used more memory, as cache
-/// eviction and relearning inflated the rest of the heap. The 4 GiB clamp prevents wider hosts from
-/// turning that throughput allowance into unbounded retention.
+/// The budget follows parallel demand rather than physical RAM, up to the
+/// 1 GiB clamp, which a host of more than 64 threads meets. It was 4 GiB,
+/// so a 128-thread host had 2 GiB: an 11 GB, 342-file scan there filled it
+/// with 58,000 caches for 36,000 regexes and ended holding 7.1 GB. With
+/// 1 GiB it ended holding 5.5 GB and averaged 1 GB less resident, for 0.4%
+/// more instructions (0.27 M caches built against 0.18 M); 512 MiB held
+/// 4.6 GB for 1.6% more. Three quarters of what the pool holds is one cache
+/// each for that many regexes, so capping the copies a regex may park
+/// ([`PER_REGEX_CAP`]) frees nothing the budget does not: one copy built
+/// seventeen times the caches for the same memory.
 ///
 /// Validation gets 16 MiB per thread, and no less than 128 MiB: its fixtures
 /// are mostly short, but each lane meets every regex in the corpus. It was
@@ -64,7 +69,7 @@ fn global_budget_bytes() -> usize {
     static BYTES: OnceLock<(usize, usize)> = OnceLock::new();
     let &(scans, fixtures) = BYTES.get_or_init(|| {
         const MIB: usize = 1024 * 1024;
-        const FOUR_GIB: usize = 4usize.saturating_mul(1024 * MIB);
+        const MOST: usize = 1024 * MIB;
         let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
         match crate::env::parse::<usize>("CLEAVE_REGEX_SCRATCH_MB") {
             Some(mb) => {
@@ -72,7 +77,7 @@ fn global_budget_bytes() -> usize {
                 (bytes, bytes)
             }
             None if usize::BITS >= 64 => {
-                let scans = threads.saturating_mul(16 * MIB).clamp(256 * MIB, FOUR_GIB);
+                let scans = threads.saturating_mul(16 * MIB).clamp(256 * MIB, MOST);
                 let fixtures = threads.saturating_mul(16 * MIB).clamp(128 * MIB, scans);
                 (scans, fixtures)
             }
@@ -141,6 +146,14 @@ const GLOBAL_SHARDS: usize = 256;
 /// C:\data\sample mix (suspecting parked-cache misses drove lazy-DFA
 /// relearn) and measured wall-neutral with a slight go-solo cost; 8 stays.
 const PER_REGEX_CAP: usize = 8;
+
+/// Caches built since the process began.
+static BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// Caches built so far, for the end-of-scan statistics.
+pub(crate) fn built() -> u64 {
+    BUILT.load(Ordering::Relaxed)
+}
 
 /// Bytes retained in both cache tiers, including caches temporarily checked
 /// out for a search. A checked-out cache keeps its existing reservation; on
@@ -303,6 +316,54 @@ pub(crate) fn clear_parked() {
     release_cached(freed);
 }
 
+/// How the parked caches divide among regexes: what a scan could save if one
+/// regex never held more than one cache.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Duplication {
+    /// Regexes with a parked cache, and the caches parked for them.
+    pub(crate) regexes: usize,
+    pub(crate) caches: usize,
+    /// Bytes in every parked cache, and in the largest cache of each regex.
+    pub(crate) bytes: usize,
+    pub(crate) largest_bytes: usize,
+    /// Regexes holding two caches or more, their caches and those caches' bytes.
+    pub(crate) shared_regexes: usize,
+    pub(crate) shared_caches: usize,
+    pub(crate) shared_bytes: usize,
+    /// Caches within an eighth of the lazy DFA's capacity: full ones.
+    pub(crate) full_caches: usize,
+    /// What the parked caches hold when measured now, where `bytes` is what
+    /// each held when it was last measured.
+    pub(crate) measured_bytes: usize,
+}
+
+/// Walk the parked tier and total it by regex. For the end-of-scan statistics:
+/// it takes every shard's lock in turn.
+pub(crate) fn duplication() -> Duplication {
+    let full = super::evaluators::REGEX_DFA_CACHE_BYTES / 8 * 7;
+    let mut seen = Duplication::default();
+    for shard in shards() {
+        for (_, entries) in lock(shard).iter() {
+            let bytes: usize = entries.iter().map(|entry| entry.size).sum();
+            seen.regexes += 1;
+            seen.caches += entries.len();
+            seen.bytes += bytes;
+            seen.largest_bytes += entries.iter().map(|entry| entry.size).max().unwrap_or(0);
+            seen.full_caches += entries.iter().filter(|entry| entry.size >= full).count();
+            seen.measured_bytes += entries
+                .iter()
+                .map(|entry| entry.cache.memory_usage())
+                .sum::<usize>();
+            if entries.len() > 1 {
+                seen.shared_regexes += 1;
+                seen.shared_caches += entries.len();
+                seen.shared_bytes += bytes;
+            }
+        }
+    }
+    seen
+}
+
 /// Live retained scratch bytes and the configured process-wide budget.
 /// Reading this is one atomic load and is intended for worker heartbeats.
 pub(crate) fn usage() -> (usize, usize) {
@@ -387,6 +448,7 @@ fn with_cache_inner<R>(
     });
     let was_reserved = stolen.is_some();
     let mut entry = stolen.unwrap_or_else(|| {
+        BUILT.fetch_add(1, Ordering::Relaxed);
         Box::new(Entry {
             cache: re.create_cache(),
             size: 0,

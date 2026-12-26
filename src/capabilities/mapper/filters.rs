@@ -107,11 +107,32 @@ impl super::CapabilityMapper {
     /// payload's findings, already filtered by their own analysis, lost such
     /// wrappers when the file that carried them was filtered again.
     pub(crate) fn filter_low_value(&self, report: &mut AnalysisReport) -> usize {
-        let raise = |tiers: &mut FxHashMap<Istr, Criticality>, f: &Finding| {
+        // An id is copied the once it is new to a table: most of an APK's
+        // 50,000 are of the few hundred already seen, and a copy counts a
+        // reference that every thread holding the id shares.
+        fn raise(tiers: &mut FxHashMap<Istr, Criticality>, f: &Finding) {
+            match tiers.get_mut(&f.id) {
+                Some(c) => *c = (*c).max(f.crit),
+                None => {
+                    tiers.insert(f.id.clone(), f.crit);
+                }
+            }
+        }
+        type Tiers = FxHashMap<Istr, Criticality>;
+        let raise_all = |mut tiers: Tiers, file: &crate::types::FileAnalysis| {
+            for f in &file.findings {
+                raise(&mut tiers, f);
+            }
             tiers
-                .entry(f.id.clone())
-                .and_modify(|c| *c = (*c).max(f.crit))
-                .or_insert(f.crit);
+        };
+        let join = |mut tiers: Tiers, more: Tiers| {
+            for (id, crit) in more {
+                tiers
+                    .entry(id)
+                    .and_modify(|c| *c = (*c).max(crit))
+                    .or_insert(crit);
+            }
+            tiers
         };
         let mut total = 0;
         loop {
@@ -156,59 +177,55 @@ impl super::CapabilityMapper {
                     .collect();
                 Citations::among(self, report, Some(&vouching))
             };
-            let own_tiers = |file: &&crate::types::FileAnalysis| {
-                let mut own = FxHashMap::default();
-                for f in &file.findings {
+            // The top level's legs are every file's: the strongest tier of
+            // each id, gathered a table to a thread and joined, which comes
+            // to the same whatever the order.
+            let everywhere = if top {
+                let mut own = Tiers::default();
+                for f in &report.findings {
                     raise(&mut own, f);
                 }
-                own
+                let files = if parallel {
+                    use rayon::prelude::*;
+                    report
+                        .files
+                        .par_iter()
+                        .fold(Tiers::default, raise_all)
+                        .reduce(Tiers::default, join)
+                } else {
+                    report.files.iter().fold(Tiers::default(), raise_all)
+                };
+                join(own, files)
+            } else {
+                Tiers::default()
             };
-            let read: Vec<&crate::types::FileAnalysis> = report
+            // A wrapper listed in a file is judged by that file's own tiers.
+            let holding: Vec<&crate::types::FileAnalysis> = report
                 .files
                 .iter()
-                .filter(|file| top || holders.contains(file.path.as_str()))
+                .filter(|file| holders.contains(file.path.as_str()))
                 .collect();
-            let tiers: Vec<FxHashMap<Istr, Criticality>> = if parallel && read.len() >= 32 {
+            let own_tiers = |file: &&crate::types::FileAnalysis| raise_all(Tiers::default(), file);
+            let tiers: Vec<Tiers> = if parallel && holding.len() >= 32 {
                 use rayon::prelude::*;
-                read.par_iter().map(own_tiers).collect()
+                holding.par_iter().map(own_tiers).collect()
             } else {
-                read.iter().map(own_tiers).collect()
+                holding.iter().map(own_tiers).collect()
             };
-            let mut everywhere = FxHashMap::default();
-            let mut by_file: FxHashMap<String, FxHashMap<Istr, Criticality>> = FxHashMap::default();
-            if top {
-                for f in &report.findings {
-                    raise(&mut everywhere, f);
-                }
-            }
-            for (file, own) in read.iter().zip(tiers) {
-                if top {
-                    for (id, &crit) in &own {
-                        everywhere
-                            .entry(id.clone())
-                            .and_modify(|c: &mut Criticality| *c = (*c).max(crit))
-                            .or_insert(crit);
-                    }
-                }
-                if !holders.contains(file.path.as_str()) {
-                    continue;
-                }
+            let mut by_file: FxHashMap<String, Tiers> = FxHashMap::default();
+            for (file, own) in holding.iter().zip(tiers) {
                 // An archive may list one path twice; both entries hold for it.
                 match by_file.entry(file.path.clone()) {
                     std::collections::hash_map::Entry::Vacant(slot) => {
                         slot.insert(own);
                     }
                     std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        for (id, crit) in own {
-                            slot.get_mut()
-                                .entry(id)
-                                .and_modify(|c| *c = (*c).max(crit))
-                                .or_insert(crit);
-                        }
+                        let both = std::mem::take(slot.get_mut());
+                        *slot.get_mut() = join(both, own);
                     }
                 }
             }
-            drop(read);
+            drop(holding);
             drop(holders);
             let none = FxHashMap::default();
             let removed = report.filter_findings_by_file(|path: Option<&str>| {
@@ -337,13 +354,21 @@ impl Held {
             .map_or(Scope::File, |&i| {
                 mapper.rules.composite(i).effective_scope()
             });
-        let refs = finding.trait_refs.iter().cloned();
-        self.own.extend(refs.clone());
+        // A citation is copied the once it is new to a set, as a tier is
+        // in `filter_low_value`.
+        let cite = |set: &mut FxHashSet<Istr>| {
+            for id in &finding.trait_refs {
+                if !set.contains(id) {
+                    set.insert(id.clone());
+                }
+            }
+        };
+        cite(&mut self.own);
         if scope != Scope::Leaf {
-            self.layers.extend(refs.clone());
+            cite(&mut self.layers);
         }
         if !matches!(scope, Scope::File | Scope::Leaf) {
-            self.members.extend(refs);
+            cite(&mut self.members);
         }
     }
 }
@@ -400,19 +425,28 @@ impl Citations {
         } else {
             lists.iter().map(held_of).collect()
         };
+        let mut everywhere: FxHashSet<Istr> = FxHashSet::default();
+        let mut cite = |id: &Istr| {
+            if !everywhere.contains(id) {
+                everywhere.insert(id.clone());
+            }
+        };
         // A top level with no path to place it under is still cited from.
-        let mut everywhere: FxHashSet<Istr> = if root.is_none() {
+        if root.is_none() {
             report
                 .findings
                 .iter()
-                .flat_map(|f| f.trait_refs.iter().cloned())
-                .collect()
-        } else {
-            FxHashSet::default()
-        };
+                .flat_map(|f| &f.trait_refs)
+                .for_each(&mut cite);
+        }
         let mut by_holder: FxHashMap<String, Held> = FxHashMap::default();
         for (&(path, _), held) in lists.iter().zip(held) {
-            everywhere.extend(held.own.iter().cloned());
+            // A list that cites nothing holds nothing to look up: `own` has
+            // every citation the other two sets do.
+            if held.own.is_empty() {
+                continue;
+            }
+            held.own.iter().for_each(&mut cite);
             match by_holder.entry(path.clone()) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(held);

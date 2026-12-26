@@ -1513,6 +1513,23 @@ pub(crate) fn log_regex_cache_stats() {
         });
     let (str_len, str_bytes, str_inserts, str_evictions, str_replacements, str_budget) =
         crate::composite_rules::condition::regex_store_stats();
+    let scratch = crate::composite_rules::regex_scratch::duplication();
+    let (scratch_bytes, scratch_budget) = crate::composite_rules::regex_scratch::usage();
+    tracing::info!(
+        retained_mb = scratch_bytes / (1 << 20),
+        budget_mb = scratch_budget / (1 << 20),
+        parked_regexes = scratch.regexes,
+        parked_caches = scratch.caches,
+        parked_mb = scratch.bytes / (1 << 20),
+        one_each_mb = scratch.largest_bytes / (1 << 20),
+        shared_regexes = scratch.shared_regexes,
+        shared_caches = scratch.shared_caches,
+        shared_mb = scratch.shared_bytes / (1 << 20),
+        full_caches = scratch.full_caches,
+        measured_mb = scratch.measured_bytes / (1 << 20),
+        built = crate::composite_rules::regex_scratch::built(),
+        "regex scratch stats"
+    );
     tracing::info!(
         legacy_unicode_entries = uni,
         bytes_entries = bytes_len,

@@ -231,14 +231,15 @@ pub fn memory_limit() -> u64 {
 
 /// Log memory usage before processing a file
 pub fn log_before_file_processing(file_path: &str, file_size: u64) {
-    let current_rss = current_rss();
-
-    debug!(
-        file_path = file_path,
-        file_size_mb = file_size / 1024 / 1024,
-        current_rss_mb = current_rss.map(|r| r / 1024 / 1024),
-        "Starting file analysis"
-    );
+    // Read for the debug line alone, so only when that line is wanted.
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        debug!(
+            file_path = file_path,
+            file_size_mb = file_size / 1024 / 1024,
+            current_rss_mb = current_rss().map(|r| r / 1024 / 1024),
+            "Starting file analysis"
+        );
+    }
 
     // Warn if file is suspiciously large
     const SUSPICIOUS_SIZE: u64 = 500 * 1024 * 1024; // 500MB
@@ -255,7 +256,15 @@ pub fn log_before_file_processing(file_path: &str, file_size: u64) {
 static PREV_RSS: AtomicU64 = AtomicU64::new(0);
 
 /// Log memory usage after processing a file, including RSS delta since previous file.
+///
+/// Nothing is measured unless the debug line is wanted. jemalloc refreshes
+/// its statistics under one lock, visiting every arena's locks as it goes:
+/// read after each of a folder's files, the refreshes queued up to 58 of a
+/// scan's threads behind one another for as long as 0.3 s.
 pub fn log_after_file_processing(file_path: &str, file_size: u64, duration: Duration) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let current_rss = current_rss();
 
     let delta_mb = current_rss.map(|rss| {

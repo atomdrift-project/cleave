@@ -187,6 +187,27 @@ impl<'a> FindingScope<'a> {
         }
     }
 
+    /// This scope with `extra` as its last half, which must be empty here.
+    /// The other halves keep the index they have: `extra` comes last in
+    /// scope order, so its positions follow theirs in every bucket, as they
+    /// would in a scope built with all of them at once.
+    pub(crate) fn with_extra<'b>(&self, extra: &'b [Finding]) -> FindingScope<'b>
+    where
+        'a: 'b,
+    {
+        debug_assert!(self.extra.is_empty(), "extra findings already set");
+        let mut scope: FindingScope<'b> = self.clone();
+        scope.extra = extra;
+        if !extra.is_empty()
+            && let Some(hashes) = scope.id_hashes.take()
+        {
+            let mut owned = (*hashes).clone();
+            index_half(&mut owned, HALF_EXTRA, extra.iter());
+            scope.id_hashes = Some(Arc::new(owned));
+        }
+        scope
+    }
+
     /// The same scope with `mid` spliced in between `own` and `extra`,
     /// its ids folded into the index. The id-set clone is a flat `u64` copy —
     /// the cheap alternative to cloning the findings themselves.

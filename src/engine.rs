@@ -33,9 +33,18 @@ struct Inner {
 pub(crate) enum RulesLoad {
     /// A one-shot loader thread owned exclusively by this engine.
     Thread(std::thread::JoinHandle<anyhow::Result<Arc<CapabilityMapper>>>),
-    /// A shared in-flight load of the process-wide default mapper.
-    Shared(Arc<crate::shared_resources::SharedMapperLoad>),
+    /// A shared in-flight load of the process-wide default mapper, and what
+    /// loads the rules again when that load fails and the host can repair
+    /// them (see [`crate::AnalysisOptions::rules_repair`]).
+    Shared(
+        Arc<crate::shared_resources::SharedMapperLoad>,
+        Option<Reload>,
+    ),
 }
+
+/// Rules loaded again after the load that failed with the error given, or
+/// `None` when they were not repaired or still do not load.
+pub(crate) type Reload = Box<dyn FnOnce(&anyhow::Error) -> Option<Arc<CapabilityMapper>> + Send>;
 
 /// An engine's trait rules: ready, or still loading on another thread while
 /// the analysis does the work that needs none (reading, parsing, extracting
@@ -84,12 +93,18 @@ impl Rules {
                         Arc::new(CapabilityMapper::empty())
                     }
                 },
-                Some(RulesLoad::Shared(shared)) => match shared.wait() {
+                Some(RulesLoad::Shared(shared, reload)) => match shared.wait() {
                     Ok(rules) => rules,
-                    Err(error) => {
-                        let _ = self.failed.set(format!("{error:#}"));
-                        Arc::new(CapabilityMapper::empty())
-                    }
+                    // Every analysis of this engine waits here for the one
+                    // repair, as a scan that loads its rules before it
+                    // starts waits for it then.
+                    Err(error) => match reload.and_then(|reload| reload(&error)) {
+                        Some(rules) => rules,
+                        None => {
+                            let _ = self.failed.set(format!("{error:#}"));
+                            Arc::new(CapabilityMapper::empty())
+                        }
+                    },
                 },
                 None => Arc::new(CapabilityMapper::empty()),
             };

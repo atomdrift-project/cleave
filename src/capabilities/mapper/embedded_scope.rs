@@ -135,6 +135,11 @@ impl super::CapabilityMapper {
     /// edge: reference data in one member must not suppress executable code
     /// in another member.
     pub(super) fn recheck_anonymous_leaf_exclusions(&self, report: &mut AnalysisReport) {
+        // Most reports list no anonymous leaf, and the tables below are
+        // sorted and filled from every file for the leaves alone.
+        if !report.files.iter().any(|f| is_anonymous_leaf(&f.path)) {
+            return;
+        }
         let mut order: Vec<usize> = (0..report.files.len()).collect();
         order.sort_by_key(|&idx| report.files[idx].depth);
         let mut path_order: Vec<usize> = (0..report.files.len()).collect();
@@ -173,9 +178,7 @@ impl super::CapabilityMapper {
             } else {
                 continue;
             };
-            let parent_ids: Vec<String> =
-                parent_findings.iter().map(|f| f.id.to_string()).collect();
-            let context: FxHashSet<&str> = parent_ids.iter().map(String::as_str).collect();
+            let context: FxHashSet<&str> = parent_findings.iter().map(|f| f.id.as_str()).collect();
             let original: FxHashSet<_> = report.files[idx]
                 .findings
                 .iter()

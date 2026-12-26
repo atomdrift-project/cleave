@@ -264,23 +264,49 @@ fn is_null_or_empty_object(v: &filefacts::Values) -> bool {
 /// function vectors. Other Import/Export/Function records are already carried
 /// by the report; do not duplicate native symbol tables here.
 fn retained_symbols(parsed: &filefacts::ParsedFile<'_>) -> Vec<filefacts::Symbol> {
-    let file_type = parsed.fileid().file_type();
-    let retained = parsed.symbols().iter().filter(|s| {
+    retain_symbols(
+        parsed.symbols().as_slice(),
+        parsed.fileid().file_type().label(),
+    )
+}
+
+/// Fewest symbols for a table to be read on more than one thread.
+const PARALLEL_SYMBOLS: usize = 1 << 16;
+
+/// Those of `all`, the symbols of a file of `file_type`, that
+/// [`retained_symbols`] keeps, in their order.
+fn retain_symbols(all: &[filefacts::Symbol], file_type: &str) -> Vec<filefacts::Symbol> {
+    let retained = |s: &&filefacts::Symbol| {
         matches!(
             s,
             filefacts::Symbol::Call { .. }
                 | filefacts::Symbol::Member { .. }
                 | filefacts::Symbol::Bind { .. }
                 | filefacts::Symbol::Identifier { .. }
-        ) || super::core::is_dependency_symbol(s, file_type.label())
-    });
-    // The parsed symbols stay live while the report is evaluated. Count
-    // before cloning so a large filtered table never has to grow alongside
-    // the original or retain unused capacity through the rest of analysis.
-    let count = retained.clone().count();
+        ) || super::core::is_dependency_symbol(s, file_type)
+    };
+    // The parsed symbols stay live while the report is evaluated. The
+    // retained ones are found before any is cloned, so a large filtered
+    // table never has to grow alongside the original or retain unused
+    // capacity through the rest of analysis.
+    //
+    // A large native binary's table is its recovered call sites: a 148 MB Go
+    // ELF's was 0.3 s here, read once to count and once to clone on the one
+    // thread its analysis waited for.
+    if all.len() >= PARALLEL_SYMBOLS && crate::rayon_nest::inner_work_parallel() {
+        use rayon::prelude::*;
+        let kept: Vec<&filefacts::Symbol> = all.par_iter().filter(retained).collect();
+        let mut symbols = Vec::new();
+        kept.par_iter()
+            .map(|&symbol| symbol.clone())
+            .collect_into_vec(&mut symbols);
+        return symbols;
+    }
+    let kept = all.iter().filter(retained);
+    let count = kept.clone().count();
     let mut symbols = Vec::with_capacity(count);
     if count != 0 {
-        symbols.extend(retained.cloned());
+        symbols.extend(kept.cloned());
     }
     symbols
 }
@@ -315,6 +341,37 @@ mod tests {
         let round_tripped: FilefactsView = serde_json::from_str(&json_str).expect("deserialize");
         assert_eq!(round_tripped.symbols.len(), 1);
         assert!(round_tripped.errors.is_empty());
+    }
+
+    /// A table large enough to be read on several threads keeps the symbols
+    /// a small one would, in the same order.
+    #[test]
+    fn a_large_symbol_table_keeps_what_a_small_one_would() {
+        let symbol = |i: usize| match i % 3 {
+            0 => filefacts::Symbol::Identifier {
+                name: format!("id{i}"),
+                offset: Some(i as u64),
+            },
+            1 => filefacts::Symbol::Function {
+                name: format!("f{i}"),
+                offset: None,
+                complexity: None,
+                callees: Vec::new(),
+            },
+            _ => filefacts::Symbol::Member {
+                path: format!("a.b{i}"),
+                offset: None,
+            },
+        };
+        let all: Vec<filefacts::Symbol> = (0..PARALLEL_SYMBOLS + 5).map(symbol).collect();
+        let kept = retain_symbols(&all, "elf");
+        let expected: Vec<filefacts::Symbol> = all
+            .chunks(PARALLEL_SYMBOLS / 4)
+            .flat_map(|few| retain_symbols(few, "elf"))
+            .collect();
+        assert_eq!(kept.len(), all.len() - all.len() / 3);
+        assert!(kept == expected);
+        assert_eq!(kept.capacity(), kept.len());
     }
 
     #[test]

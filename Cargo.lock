@@ -787,7 +787,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cleave"
-version = "3.7.0"
+version = "3.7.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5531,7 +5531,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "1.0.1"
-source = "git+https://github.com/atomdrift-project/unpack.git#b03f14d401a5a0cd0d42384d9a4099a943dd190e"
+source = "git+https://github.com/atomdrift-project/unpack.git#b4d16bd1c97c1c9a929317220117432f0e476982"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",

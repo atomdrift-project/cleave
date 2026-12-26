@@ -2,6 +2,25 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.7.1 (2026-12-25)
+
+### Security
+
+- A few dozen stray asterisks in C source could stall a scan for billions of steps; it is linear now.
+
+### Features
+
+- Files changed by one patch are judged together, so an attack split between them is seen by `scope: archive` rules.
+
+### Fixes
+
+- Findings on a whole patched file must now rest on added lines; the patch was blamed for the original's code.
+- Archives on busy shared hosts were analyzed one member at a time; a 76 second scan now takes 5.5.
+
+### Optimizations
+
+- Threads on large Linux hosts wait far less for the allocator; an 11 GB scan took 180 seconds, not 215.
+
 ## 3.7.0 (2026-12-24)
 
 ### Features

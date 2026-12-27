@@ -66,6 +66,7 @@ fn hygiene_validators_are_soft() {
         // Forward-compat degradation on older engines, not a load-breaking flaw.
         "unknown-metric-field",
         "unknown-file-type",
+        "unknown-rule-feature",
         // Unknown/legacy ids default to Soft.
         "validation",
     ] {

@@ -1,6 +1,7 @@
 //! Checks that trait and composite references resolve, and that no rule
 //! references, suppresses or downgrades itself.
 
+use super::super::loader_directory::UNKNOWN_FEATURE;
 use super::{Report, ValidationInput, is_dynamic_metadata_ref, report};
 use crate::capabilities::validation::{
     MAX_NOTABLE_DOWNGRADE_DIRECT, MAX_NOTABLE_DOWNGRADE_EXPANDED, MISFILED_SIGNATURE_CLAIM,
@@ -822,6 +823,19 @@ pub(super) fn broken_references<'a>(input: &'a ValidationInput<'a>) -> Report<'a
             }
             eprintln!();
             for broken_ref in &broken_refs {
+                // One that names a rule in a file this build had to skip is as
+                // sound as that file is, and no worse a problem.
+                let dir = broken_ref.ref_id.split("::").next().unwrap_or_default();
+                let dir = Path::new(dir.trim_end_matches('/'));
+                let validator = if input
+                    .skipped_dirs
+                    .iter()
+                    .any(|d| Path::new(d).starts_with(dir))
+                {
+                    UNKNOWN_FEATURE
+                } else {
+                    VALIDATOR
+                };
                 let mut detail = format!(
                     "Rule '{}' references non-existent trait '{}'",
                     broken_ref.rule_id, broken_ref.ref_id
@@ -829,7 +843,7 @@ pub(super) fn broken_references<'a>(input: &'a ValidationInput<'a>) -> Report<'a
                 if let Some(suggestion) = &broken_ref.suggestion {
                     detail.push_str(&format!(" — {suggestion}"));
                 }
-                let mut issue = crate::validation_controls::ValidationIssue::new(VALIDATOR, detail)
+                let mut issue = crate::validation_controls::ValidationIssue::new(validator, detail)
                     .with_location(&broken_ref.source_file, broken_ref.line_hint);
                 issue.rule_id = Some(broken_ref.rule_id.clone());
                 warnings.push_issue(issue);
@@ -845,15 +859,15 @@ fn short_reference_target(id: &str) -> Option<&str> {
 }
 
 /// Rules about a change between two versions, held to what one can read (see
-/// `capabilities::drift`).
-pub(super) fn drift_rules<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
-    const VALIDATOR: &str = "drift-rule";
+/// `capabilities::diff_rules`).
+pub(super) fn diff_rules<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
+    const VALIDATOR: &str = "diff-rule";
     let valid_metric_fields: rustc_hash::FxHashSet<String> =
         crate::types::field_paths::all_valid_metric_paths()
             .into_iter()
             .collect();
     let problems = if super::enabled(VALIDATOR) {
-        crate::capabilities::drift::problems(
+        crate::capabilities::diff_rules::problems(
             input.trait_definitions,
             input.composite_rules,
             |field| valid_metric_fields.contains(field) || is_open_filefacts_metric_path(field),
@@ -862,14 +876,20 @@ pub(super) fn drift_rules<'a>(input: &'a ValidationInput<'a>) -> Report<'a> {
         Vec::new()
     };
     report(move |warnings| {
-        for (id, problem) in problems {
+        for crate::capabilities::diff_rules::Problem {
+            id,
+            unknown,
+            problem,
+        } in problems
+        {
+            let validator = if unknown { UNKNOWN_FEATURE } else { VALIDATOR };
             let file = input
                 .rule_source_files
                 .get(&id)
                 .map_or("unknown", String::as_str);
             let message = format!("Rule '{id}': {problem}");
             eprintln!("❌ ERROR: {file}: {message}");
-            let mut issue = crate::validation_controls::ValidationIssue::new(VALIDATOR, message)
+            let mut issue = crate::validation_controls::ValidationIssue::new(validator, message)
                 .with_location(file, find_line_number(file, trait_local_id(&id)));
             issue.rule_id = Some(id);
             warnings.push_issue(issue);
@@ -889,7 +909,7 @@ pub(super) fn unknown_metric_fields<'a>(input: &'a ValidationInput<'a>) -> Repor
         for trait_def in input.trait_definitions {
             if let crate::composite_rules::Condition::Metrics(MetricsQuery { field, .. }) =
                 &trait_def.r#if
-                && !field.starts_with(crate::capabilities::drift::PREFIX)
+                && !field.starts_with(crate::capabilities::diff_rules::PREFIX)
                 && !valid_metric_fields.contains(field)
                 && !is_open_filefacts_metric_path(field)
             {

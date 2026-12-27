@@ -38,6 +38,82 @@ fn ambiguous_or_literal_archive_roots_are_not_collapsed() {
     assert_eq!(new[0].path, "<root>!!pkg-1.1/b.js");
 }
 
+/// Go zips version a directory three levels down, Composer names one after a
+/// commit, and a directory of archives has roots inside each of them.
+#[test]
+fn the_one_directory_everything_is_in_pairs_whatever_it_is_called() {
+    let paired = |old: &[&str], new: &[&str]| {
+        let units = |paths: &[&str]| -> Vec<DiffUnit> {
+            paths
+                .iter()
+                .map(|p| DiffUnit::empty((*p).to_string()))
+                .collect()
+        };
+        let (mut old, mut new) = (units(old), units(new));
+        normalize_versioned_archive_roots(&mut old, &mut new);
+        let paths = |units: Vec<DiffUnit>| units.into_iter().map(|u| u.path).collect::<Vec<_>>();
+        (paths(old), paths(new))
+    };
+    let (old, new) = paired(
+        &[
+            "<root>!!x.org/a/gin@v1.9.1/gin.go",
+            "<root>!!x.org/a/gin@v1.9.1/c/d.go",
+        ],
+        &[
+            "<root>!!x.org/a/gin@v1.10.0/gin.go",
+            "<root>!!x.org/a/gin@v1.10.0/c/d.go",
+        ],
+    );
+    assert_eq!(
+        old,
+        ["<root>!!x.org/a/gin/gin.go", "<root>!!x.org/a/gin/c/d.go"]
+    );
+    assert_eq!(old, new);
+
+    let (old, new) = paired(
+        &["<root>!!o-log-4b18a2/a.php"],
+        &[
+            "<root>!!o-log-4b9f03/a.php",
+            "<root>!!o-log-4b9f03/src/b.php!!inner/c",
+        ],
+    );
+    assert_eq!(old, ["<root>!!o-log/a.php"]);
+    assert_eq!(
+        new,
+        ["<root>!!o-log/a.php", "<root>!!o-log/src/b.php!!inner/c"]
+    );
+
+    // Each archive by itself, and a file beside them left alone.
+    let (old, new) = paired(
+        &[
+            "s/c.orig.tar.gz!!c-8.1/a.c",
+            "s/c.debian.tar.xz!!debian/rules",
+            "s/x-1.0/y",
+        ],
+        &[
+            "s/c.orig.tar.gz!!c-8.2/a.c",
+            "s/c.debian.tar.xz!!debian/rules",
+            "s/x-1.1/y",
+        ],
+    );
+    assert_eq!(old[0], "s/c.orig.tar.gz!!c/a.c");
+    assert_eq!(old[..2], new[..2]);
+    assert_eq!(
+        (old[2].as_str(), new[2].as_str()),
+        ("s/x-1.0/y", "s/x-1.1/y")
+    );
+
+    // The same directory is not renamed for holding one more level.
+    let same = (
+        vec!["<root>!!package/lib/a.js".to_string()],
+        vec!["<root>!!package/index.js".to_string()],
+    );
+    assert_eq!(
+        paired(&["<root>!!package/lib/a.js"], &["<root>!!package/index.js"]),
+        same
+    );
+}
+
 #[test]
 fn stable_versioned_archive_name_matches_isomer_detection() {
     assert_eq!(

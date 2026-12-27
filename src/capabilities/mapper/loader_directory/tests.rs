@@ -6,7 +6,11 @@ fn full_validation_rejects_unparseable_yaml_as_a_hard_error() {
     let mut warnings = crate::validation_controls::ValidationIssues::new();
     let error = super::report_validation(
         &mut warnings,
-        &["Failed to parse YAML in traits.yaml: unknown field `future_field`".to_string()],
+        &[crate::compiled_rules::SkippedFile {
+            dir: String::new(),
+            error: "Failed to parse YAML in traits.yaml: found a tab".into(),
+            unknown: false,
+        }],
         true,
     )
     .expect_err("unparseable rules must fail full validation");

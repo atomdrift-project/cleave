@@ -50,14 +50,27 @@ pub fn pack(
     let entries = source_entries(traits_dir)?;
     let mut out = String::new();
     if let Some(compiled) = compiled {
-        let set = crate::capabilities::CapabilityMapper::compile(traits_dir)
+        let mut set = crate::capabilities::CapabilityMapper::compile(traits_dir)
             .with_context(|| format!("compiling {}", traits_dir.display()))?;
-        if !set.parse_errors.is_empty() {
+        let malformed: Vec<&str> = set
+            .skipped
+            .iter()
+            .filter(|file| !file.unknown)
+            .map(|file| file.error.as_str())
+            .collect();
+        if !malformed.is_empty() {
             bail!(
                 "{} trait file(s) did not parse; refusing to publish compiled rules without them:\n{}",
-                set.parse_errors.len(),
-                set.parse_errors.join("\n")
+                malformed.len(),
+                malformed.join("\n")
             );
+        }
+        // Files for a newer build are left out, as this build's clients leave
+        // them out, and recorded. That record is part of the digest, so the
+        // publisher sees that a build which knows them compiles differently.
+        let root = format!("{}/", traits_dir.display());
+        for file in &mut set.skipped {
+            file.error = file.error.replace(&root, "");
         }
         let embedded: Vec<_> = entries
             .iter()
@@ -87,11 +100,12 @@ pub fn pack(
             crate::source_pack::PUBLISH_LEVEL,
         )?;
         out.push_str(&format!(
-            "compiled {} version={} content_sha256={digest} traits={} composites={}\n",
+            "compiled {} version={} content_sha256={digest} traits={} composites={} skipped_files={}\n",
             compiled.display(),
             crate::compiled_rules::COMPILED_VERSION,
             set.traits.len(),
-            set.composites.len()
+            set.composites.len(),
+            set.skipped.len()
         ));
     }
     if let Some(source) = source {

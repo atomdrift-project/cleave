@@ -40,20 +40,18 @@ pub fn format_terminal(report: &AnalysisReport) -> String {
     };
     let mut out = String::new();
     header::write(&mut out, diff);
-    if let Some(drift) = &report.drift {
-        write_drift(&mut out, drift);
-    }
+    write_findings(&mut out, diff);
     panes::write(&mut out, diff);
     ledger::write_jitter(&mut out, diff);
     crate::output::sanitize_terminal_output(&out).into_owned()
 }
 
-/// What the drift rules made of the change, ahead of the change itself:
+/// What the rules about a difference found in this one, ahead of it:
 /// worst first, each finding once, with the files it is about.
-fn write_drift(out: &mut String, drift: &crate::types::Drift) {
+fn write_findings(out: &mut String, diff: &crate::types::DiffReportV1) {
     use std::fmt::Write as _;
     let mut findings: Vec<(&crate::types::Finding, Vec<&str>)> = Vec::new();
-    for file in &drift.files {
+    for file in &diff.files {
         for finding in &file.findings {
             match findings.iter_mut().find(|(seen, _)| seen.id == finding.id) {
                 Some((_, files)) => files.push(&file.path),
@@ -68,8 +66,8 @@ fn write_drift(out: &mut String, drift: &crate::types::Drift) {
     let _ = writeln!(
         out,
         "\n{}  {}",
-        "drift".bold(),
-        drift.release.unit.to_string().dimmed()
+        "findings".bold(),
+        diff.release.unit.to_string().dimmed()
     );
     for (finding, files) in findings {
         let more = match files.len() {

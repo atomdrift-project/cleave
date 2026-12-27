@@ -11,11 +11,11 @@
 //! ```text
 //! MAGIC ‖ u32 header length ‖ mask(header JSON) ‖ sections
 //! header  = version · commit · content_sha256 · parse_errors · groups · sources
-//!           · tables · derivations · drift
+//!           · tables · derivations · diff_rules
 //! group   = mask(zstd(JSON lines [seq, defined_in, rule]))
 //! sources = mask(a rules.source holding only what is read without parsing)
 //! tables  = mask(zstd(bincode: the whole-set structures, `mapper::tables`))
-//! drift   = mask(zstd(JSON [rules, trait defined_in, composite defined_in]))
+//! diff_rules = mask(zstd(JSON [rules, trait defined_in, composite defined_in]))
 //! ```
 //!
 //! There is one group per exact `for:` set, so every rule is stored once and
@@ -27,7 +27,7 @@
 //! `rules.source` at all. Every byte after the magic is masked with
 //! [`crate::source_pack::mask`] at its file offset.
 
-use crate::capabilities::drift::DriftRules;
+use crate::capabilities::diff_rules::DiffRules;
 use crate::composite_rules::{CompositeTrait, Condition, FileType, TraitDefinition};
 use crate::source_pack::{Masking, mask};
 use anyhow::{Context, Result, bail};
@@ -41,7 +41,9 @@ use std::path::{Path, PathBuf};
 /// Version of what a compiled file encodes: the serialized rule types and
 /// every semantic the loader applies before serializing them. Bump it whenever
 /// compiling the same rules would give different output; the golden test in
-/// `tests/fixtures/compiled_rules.sha256` fails until you do.
+/// `tests/fixtures/compiled_rules.sha256` fails until you do. A new rule field
+/// or type does too: a released build of the same version skips the rules that
+/// use it, and the publisher withholds the file from both until they differ.
 // 2: the `tables` section. 3: every trait's id in the tables, so a load of
 // one file type's groups has the whole `TraitIdMap`. 4: a rule that states no
 // confidence gets 0.7, not 1.0.
@@ -55,16 +57,29 @@ const MAGIC: &[u8; 8] = b"CLVCMP01";
 /// Largest header accepted. traits-oss has ~5k sections, a few hundred KB.
 const MAX_HEADER_BYTES: u32 = 64 << 20;
 
+/// A trait file the loader left out, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SkippedFile {
+    /// The directory that prefixes the ids of its rules.
+    pub dir: String,
+    /// The parse failure, rendered for display.
+    pub error: String,
+    /// The file is sound YAML that uses a field or type this build does not
+    /// know, as a rule written for a newer build does. `validate` reports it;
+    /// an ordinary run has nothing to say about it.
+    pub unknown: bool,
+}
+
 /// What the YAML loader produced for one rules tree.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RuleSet {
     pub traits: Vec<TraitDefinition>,
     pub composites: Vec<CompositeTrait>,
     /// The rules about a change between two versions, in neither list above.
-    pub drift: DriftRules,
-    /// Files the loader could not parse, rendered for display. Their rules are
-    /// missing from the set, and a reader must keep saying so.
-    pub parse_errors: Vec<String>,
+    pub diff_rules: DiffRules,
+    /// Files the loader could not parse. Their rules are missing from the set,
+    /// and a reader must keep saying so of the malformed ones.
+    pub skipped: Vec<SkippedFile>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -76,7 +91,10 @@ struct Header {
     /// SHA-256 over the uncompressed canonical content: equal for any two
     /// builds that compile the same rules the same way.
     content_sha256: String,
-    parse_errors: Vec<String>,
+    /// In a published file, only those written for a newer build: `rules
+    /// compile` refuses to leave out a malformed one.
+    #[serde(rename = "parse_errors")]
+    skipped: Vec<SkippedFile>,
     groups: Vec<Group>,
     /// The embedded sources; absent from a local cache, which has its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,11 +108,11 @@ struct Header {
     /// read only by a build whose derivations carry the same version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     derivations: Option<Derivations>,
-    /// The drift rules, whole. Absent when there are none, and from any file
+    /// The diff rules, whole. Absent when there are none, and from any file
     /// written before they existed; a build that predates them ignores it, and
     /// scans exactly as it did, so adding it changed no [`COMPILED_VERSION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    drift: Option<Range>,
+    diff_rules: Option<Range>,
 }
 
 /// A derivations section: zstd over the memo's own encoding, and the memo
@@ -185,8 +203,8 @@ pub(crate) fn write(
 pub(crate) struct RuleParts<'a> {
     pub traits: &'a [TraitDefinition],
     pub composites: &'a [CompositeTrait],
-    pub drift: &'a DriftRules,
-    pub parse_errors: &'a [String],
+    pub diff_rules: &'a DiffRules,
+    pub skipped: &'a [SkippedFile],
 }
 
 impl RuleSet {
@@ -194,8 +212,8 @@ impl RuleSet {
         RuleParts {
             traits: &self.traits,
             composites: &self.composites,
-            drift: &self.drift,
-            parse_errors: &self.parse_errors,
+            diff_rules: &self.diff_rules,
+            skipped: &self.skipped,
         }
     }
 }
@@ -287,22 +305,22 @@ fn encode(
         content.update((payload.len() as u64).to_le_bytes());
         content.update(payload);
     }
-    content.update(serde_json::to_vec(&set.parse_errors)?);
+    content.update(serde_json::to_vec(&set.skipped)?);
     if let Some(tables) = tables {
         content.update(b"tables");
         content.update((tables.len() as u64).to_le_bytes());
         content.update(tables);
     }
-    let drift = (!set.drift.is_empty())
+    let diff_rules = (!set.diff_rules.is_empty())
         .then(|| {
             serde_json::to_vec(&(
-                set.drift,
-                set.drift
+                set.diff_rules,
+                set.diff_rules
                     .traits
                     .iter()
                     .map(|rule| rel(&rule.defined_in))
                     .collect::<Vec<_>>(),
-                set.drift
+                set.diff_rules
                     .composites
                     .iter()
                     .map(|rule| rel(&rule.defined_in))
@@ -310,10 +328,10 @@ fn encode(
             ))
         })
         .transpose()?;
-    if let Some(drift) = &drift {
-        content.update(b"drift");
-        content.update((drift.len() as u64).to_le_bytes());
-        content.update(drift);
+    if let Some(diff_rules) = &diff_rules {
+        content.update(b"diff_rules");
+        content.update((diff_rules.len() as u64).to_le_bytes());
+        content.update(diff_rules);
     }
     let content_sha256 = hex::encode(content.finalize());
 
@@ -380,7 +398,7 @@ fn encode(
         }
         None => None,
     };
-    let drift = match drift {
+    let diff_rules = match diff_rules {
         Some(bytes) => {
             let packed = zstd::bulk::compress(&bytes, level)?;
             let range = Range {
@@ -397,12 +415,12 @@ fn encode(
         version: COMPILED_VERSION,
         commit: commit.to_string(),
         content_sha256: content_sha256.clone(),
-        parse_errors: set.parse_errors.to_vec(),
+        skipped: set.skipped.to_vec(),
         groups,
         sources,
         tables,
         derivations,
-        drift,
+        diff_rules,
     })?;
     let header_len = u32::try_from(header.len()).context("compiled rules header too large")?;
 
@@ -586,21 +604,21 @@ impl CompiledRules {
         select: impl Fn(&[FileType]) -> bool,
     ) -> Result<RuleSet> {
         let mut set = self.load_selected(root, select)?.set;
-        set.drift = self.drift(root)?;
+        set.diff_rules = self.diff_rules(root)?;
         Ok(set)
     }
 
-    /// The drift rules, their files joined to `root`.
-    fn drift(&self, root: &Path) -> Result<DriftRules> {
-        let Some(range) = self.header.drift else {
-            return Ok(DriftRules::default());
+    /// The diff rules, their files joined to `root`.
+    fn diff_rules(&self, root: &Path) -> Result<DiffRules> {
+        let Some(range) = self.header.diff_rules else {
+            return Ok(DiffRules::default());
         };
         let mut file = std::fs::File::open(&self.path)
             .with_context(|| format!("opening {}", self.path.display()))?;
         let bytes = crate::cache::decode_cached_zstd(&self.section(&mut file, range)?[..])?;
-        let (mut rules, traits, composites): (DriftRules, Vec<PathBuf>, Vec<PathBuf>) =
+        let (mut rules, traits, composites): (DiffRules, Vec<PathBuf>, Vec<PathBuf>) =
             serde_json::from_slice(&bytes)
-                .with_context(|| format!("reading the drift rules of {}", self.path.display()))?;
+                .with_context(|| format!("reading the diff rules of {}", self.path.display()))?;
         for (rule, file) in rules.traits.iter_mut().zip(&traits) {
             rule.defined_in = joined(root, file);
         }
@@ -611,7 +629,7 @@ impl CompiledRules {
     }
 
     /// [`Self::load`], with each loaded rule's load-order index and how many
-    /// rules the file holds in all, and without the drift rules.
+    /// rules the file holds in all, and without the diff rules.
     pub(crate) fn load_selected(
         &self,
         root: &Path,
@@ -723,8 +741,8 @@ impl CompiledRules {
             set: RuleSet {
                 traits,
                 composites,
-                drift: DriftRules::default(),
-                parse_errors: self.header.parse_errors.clone(),
+                diff_rules: DiffRules::default(),
+                skipped: self.header.skipped.clone(),
             },
             trait_index,
             trait_count,

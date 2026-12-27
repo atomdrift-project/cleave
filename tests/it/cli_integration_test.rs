@@ -108,6 +108,93 @@ fn test_rust_binary_analysis_is_silent() {
     );
 }
 
+/// A rule file that uses a field or type this build does not know is nothing
+/// to tell the user about on every run: the rest of the rules run, in silence,
+/// from the rules' text and from the cache of it alike. Validation reports it,
+/// as a soft issue. A malformed file is a fault, and is always said.
+#[test]
+fn unknown_rule_features_are_a_soft_validation_issue_and_otherwise_silent() {
+    let run = |traits: &TempDir, args: &[&str]| {
+        assert_cmd::cargo_bin_cmd!("cleave")
+            .env("RUST_LOG", "error")
+            .env("CLEAVE_TRAITS_DIR", traits.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let subject = [
+        "--json",
+        "analyze",
+        "tests/fixtures/lang_strings/rust_native",
+    ];
+    const RULE: &str = "traits:\n- id: later\n  desc: Probe from a later build\n  crit: notable\n  conf: 0.9\n  \
+                        for: [elf]\n  platforms: [linux]\n";
+    for later in [
+        "  future: 1\n  if: {type: text, exact: cleave-later-probe}\n",
+        "  if: {type: hologram, exact: cleave-later-probe}\n",
+        "  if: {type: text, wobble: cleave-later-probe}\n",
+    ] {
+        let traits = TempDir::new().unwrap();
+        write_minimal_traits(traits.path());
+        for severity in ["hostile", "suspicious", "notable", "baseline/plain"] {
+            fs::create_dir_all(traits.path().join("testdata").join(severity)).unwrap();
+        }
+        fs::write(traits.path().join("testdata/baseline/plain/a.sh"), "true\n").unwrap();
+        let file = traits.path().join("metadata/package/manifest/later.yaml");
+        fs::write(&file, format!("{RULE}{later}")).unwrap();
+        for _ in 0..2 {
+            let output = run(&traits, &subject);
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{later}");
+        }
+        for (args, passes) in [(&["validate"][..], false), (&["validate", "--soft"], true)] {
+            let output = run(&traits, args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("rule-unknown") && stderr.contains("later.yaml"),
+                "{args:?} must name the file: {stderr}"
+            );
+            assert_eq!(output.status.success(), passes, "{args:?}: {stderr}");
+        }
+
+        // The rules this build does know are still packed, for its own clients.
+        let out = TempDir::new().unwrap();
+        let packed = out.path().join("known.compiled");
+        let (tree, packed) = (traits.path().to_str().unwrap(), packed.to_str().unwrap());
+        let output = run(&traits, &["rules", "pack", tree, "--compiled", packed]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(stdout.contains("skipped_files=1"), "{stdout}");
+
+        // Nor is a rule at fault for citing one that was left out, or for
+        // reading a fact of a change that only a later build records. One that
+        // cites a rule nothing could define still is.
+        let citing = file.with_file_name("citing.yaml");
+        for (cites, passes) in [
+            ("id: metadata/package/manifest::later", true),
+            ("{type: metrics, field: delta.later, min: 1}", true),
+            ("id: metadata/package/nowhere::later", false),
+        ] {
+            let rule = RULE.replace("traits:", "composite_rules:");
+            let rule = rule.replace("id: later", "id: citing");
+            fs::write(&citing, format!("{rule}  all:\n  - {cites}\n")).unwrap();
+            let output = run(&traits, &["validate", "--soft"]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), passes, "{cites}: {stderr}");
+        }
+        fs::remove_file(&citing).unwrap();
+
+        fs::write(&file, "traits:\n- id: later\n   desc: [\n").unwrap();
+        let output = run(&traits, &subject);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.contains("later.yaml"),
+            "{stderr}"
+        );
+        assert!(!run(&traits, &["validate", "--soft"]).status.success());
+    }
+}
+
 /// Test analyze command with nonexistent file
 #[test]
 

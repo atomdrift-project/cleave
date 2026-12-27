@@ -70,7 +70,7 @@ const HARD_VALIDATOR_IDS: &[&str] = &[
     // A trait or composite that references itself never fires.
     "self-reference",
     // A rule about a change that reads something no change records never fires.
-    "drift-rule",
+    "diff-rule",
     // A suppression that trusts an unverified signature lets whoever made the
     // certificate excuse the rule.
     "unverified-signature-suppressor",
@@ -1000,9 +1000,9 @@ pub(crate) const VALIDATOR_SPECS: &[ValidatorSpec] = &[
         fix: "Use a known metric field; a newer field degrades gracefully on older engines.",
     },
     ValidatorSpec {
-        id: "drift-rule",
+        id: "diff-rule",
         category: ValidatorCategory::Policy,
-        display_id: "drift-rule",
+        display_id: "diff-rule",
         description: "Rule about a change reads something a change does not record.",
         fix: "Use `id:`, `gained:`, `lost:` and `delta.` facts; put every other matcher in an ordinary rule and cite it.",
     },
@@ -1191,6 +1191,13 @@ pub(crate) const VALIDATOR_SPECS: &[ValidatorSpec] = &[
         display_id: "for-unknown",
         description: "Trait uses a file type unknown to this binary.",
         fix: "Upgrade cleave or update the trait to a supported file type.",
+    },
+    ValidatorSpec {
+        id: "unknown-rule-feature",
+        category: ValidatorCategory::Quality,
+        display_id: "rule-unknown",
+        description: "Rule uses a field, type or fact unknown to this binary, or cites one that does, so it does not run.",
+        fix: "Upgrade cleave, or correct the name.",
     },
     ValidatorSpec {
         id: "empty-file-type",

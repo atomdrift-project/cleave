@@ -32,7 +32,6 @@ pub(crate) mod code_structure;
 pub mod compact;
 pub(crate) mod core;
 pub(crate) mod diff;
-pub(crate) mod drift;
 pub mod field_paths;
 pub(crate) mod file_analysis;
 pub mod filefacts_view;
@@ -83,12 +82,10 @@ pub use binary::{
     SyscallInfo, YaraMatch,
 };
 
-pub use drift::{Drift, FileDrift, Release, Unit};
-
 pub use diff::{
     Changed, DiffReportV1, DiffSummary, FileDiffEntry, FileStatus, IdentityDiff, KvChange,
-    MetricChange, Scope, ScopeDiff, ScopeDiffs, ScopeRocs, ScopeView, SectionChange, StringChange,
-    SymbolChange, SymbolKind, TraitChange,
+    MetricChange, Release, Scope, ScopeDiff, ScopeDiffs, ScopeRocs, ScopeView, SectionChange,
+    StringChange, SymbolChange, SymbolKind, TraitChange, Unit,
 };
 
 #[cfg(test)]

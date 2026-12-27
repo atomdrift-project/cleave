@@ -20,6 +20,7 @@ fn empty_diff_renders_header() {
     let r = report_with_diff(DiffReportV1 {
         old_root: "old".into(),
         new_root: "new".into(),
+        release: Default::default(),
         summary: DiffSummary::default(),
         scopes: ScopeDiffs::default(),
         files: vec![],
@@ -34,6 +35,7 @@ fn renders_ledger_row_for_added_file() {
     let r = report_with_diff(DiffReportV1 {
         old_root: "a".into(),
         new_root: "b".into(),
+        release: Default::default(),
         summary: DiffSummary {
             files_added: 1,
             overall_roc: 0.9,
@@ -72,6 +74,7 @@ fn renders_ledger_row_for_added_file() {
             },
             old_formula: None,
             new_formula: None,
+            findings: Vec::new(),
         }],
     });
     let out = format_terminal(&r);
@@ -96,6 +99,7 @@ fn diff_with_identity(identity: crate::types::IdentityDiff) -> AnalysisReport {
     report_with_diff(DiffReportV1 {
         old_root: "a".into(),
         new_root: "b".into(),
+        release: Default::default(),
         summary: DiffSummary {
             files_changed: 1,
             ..Default::default()
@@ -109,6 +113,7 @@ fn diff_with_identity(identity: crate::types::IdentityDiff) -> AnalysisReport {
             scopes: ScopeDiffs::default(),
             old_formula: None,
             new_formula: None,
+            findings: Vec::new(),
         }],
     })
 }
@@ -143,6 +148,7 @@ fn unchanged_identity_still_shows_summary_headline() {
     let r = report_with_diff(DiffReportV1 {
         old_root: "a".into(),
         new_root: "b".into(),
+        release: Default::default(),
         summary: DiffSummary {
             files_changed: 1,
             ..Default::default()
@@ -171,6 +177,7 @@ fn unchanged_identity_still_shows_summary_headline() {
             },
             old_formula: None,
             new_formula: None,
+            findings: Vec::new(),
         }],
     });
     let out = strip_ansi(&format_terminal(&r));
@@ -203,6 +210,7 @@ fn renders_changed_file_in_ledger_no_zero_filler() {
     let r = report_with_diff(DiffReportV1 {
         old_root: "a".into(),
         new_root: "b".into(),
+        release: Default::default(),
         summary: DiffSummary {
             files_changed: 1,
             overall_roc: 0.16,
@@ -236,6 +244,7 @@ fn renders_changed_file_in_ledger_no_zero_filler() {
             },
             old_formula: None,
             new_formula: None,
+            findings: Vec::new(),
         }],
     });
     let out = format_terminal(&r);
@@ -258,6 +267,7 @@ fn header_aligns_formula_arrow_under_label_arrow_single_file() {
     let r = report_with_diff(DiffReportV1 {
         old_root: "liblzma.so.5.4.5".into(),
         new_root: "liblzma.so.5.6.0".into(),
+        release: Default::default(),
         summary: DiffSummary {
             files_changed: 1,
             overall_roc: 0.35,
@@ -275,6 +285,7 @@ fn header_aligns_formula_arrow_under_label_arrow_single_file() {
             // 1 file changed` to overlap the formula on the line below.
             old_formula: Some("H(Db)Md(Bk)".into()),
             new_formula: Some("O\u{2082}(ErS)H(Db)Md\u{2082}(BiBk)Th\u{2082}".into()),
+            findings: Vec::new(),
         }],
     });
     let out = format_terminal(&r);
@@ -316,6 +327,7 @@ fn pane_renders_old_and_new_formula_under_path() {
     let r = report_with_diff(DiffReportV1 {
         old_root: "a".into(),
         new_root: "b".into(),
+        release: Default::default(),
         summary: DiffSummary {
             files_changed: 1,
             overall_roc: 0.5,
@@ -345,6 +357,7 @@ fn pane_renders_old_and_new_formula_under_path() {
             },
             old_formula: Some("Md(Pt)".into()),
             new_formula: Some("KO(C)Md(Pt)".into()),
+            findings: Vec::new(),
         }],
     });
     let out = format_terminal(&r);
@@ -366,6 +379,7 @@ fn pane_renders_added_file_formula_only() {
     let r = report_with_diff(DiffReportV1 {
         old_root: "a".into(),
         new_root: "b".into(),
+        release: Default::default(),
         summary: DiffSummary {
             files_changed: 1,
             overall_roc: 1.0,
@@ -396,6 +410,7 @@ fn pane_renders_added_file_formula_only() {
             },
             old_formula: None,
             new_formula: Some("O(C)".into()),
+            findings: Vec::new(),
         }],
     });
     let out = format_terminal(&r);
@@ -448,6 +463,7 @@ fn sort_files_by_max_crit_then_roc() {
         },
         old_formula: None,
         new_formula: None,
+        findings: Vec::new(),
     };
     let files = [
         mk("low.py", Criticality::Notable, 0.9),

@@ -94,6 +94,9 @@ pub struct DiffReportV1 {
     pub old_root: String,
     /// Source root for the "new" / target side.
     pub new_root: String,
+    /// How large a change the two sides' versions say it is.
+    #[serde(default)]
+    pub release: Release,
     /// Pre-computed summary (counts and rates of change).
     pub summary: DiffSummary,
     /// Program-level rollup of per-scope diffs.
@@ -103,6 +106,80 @@ pub struct DiffReportV1 {
     /// remain visible as differential context.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub files: Vec<FileDiffEntry>,
+}
+
+/// How large a change the two sides declare themselves to be.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    /// The unit of change.
+    pub unit: Unit,
+    /// How many of that unit: `5.4.5` to `5.6.0` is two minor releases, and a
+    /// pull request of four commits is four. Zero where there is no distance.
+    #[serde(default, skip_serializing_if = "super::is_zero_u64")]
+    pub steps: u64,
+}
+
+/// The kinds of change, named as rules read them (`delta.unit`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Unit {
+    /// One commit against its parent, or a working tree against its commit.
+    Commit,
+    /// A pull request, from its merge base to its head.
+    Pr,
+    /// The same version numbers, a later prerelease or the release itself.
+    Prerelease,
+    /// The third version component, or any after it, went up.
+    Patch,
+    /// The second version component went up.
+    Minor,
+    /// The first version component went up.
+    Major,
+    /// One version, on both sides.
+    Same,
+    /// The version went backwards.
+    Downgrade,
+    /// No version could be read on one side or the other.
+    #[default]
+    Unknown,
+}
+
+impl Unit {
+    /// Every unit, in declaration order.
+    pub const ALL: [Self; 9] = [
+        Self::Commit,
+        Self::Pr,
+        Self::Prerelease,
+        Self::Patch,
+        Self::Minor,
+        Self::Major,
+        Self::Same,
+        Self::Downgrade,
+        Self::Unknown,
+    ];
+
+    /// The name rules and reports use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Pr => "pr",
+            Self::Prerelease => "prerelease",
+            Self::Patch => "patch",
+            Self::Minor => "minor",
+            Self::Major => "major",
+            Self::Same => "same",
+            Self::Downgrade => "downgrade",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for Unit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Headline metrics: file-level changes plus per-scope and overall ROCs.
@@ -310,6 +387,10 @@ pub struct FileDiffEntry {
     /// removed or its new findings produced no formula.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_formula: Option<String>,
+    /// What the rules about a difference (`gained:`, `lost:`, `delta.`) found
+    /// in this one, in rule order.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub findings: Vec<super::traits_findings::Finding>,
 }
 
 /// Status of a file in the diff.
@@ -574,6 +655,7 @@ mod tests {
         let report = DiffReportV1 {
             old_root: "/old".to_string(),
             new_root: "/new".to_string(),
+            release: Release::default(),
             summary: DiffSummary {
                 overall_roc: 0.25,
                 scope_roc: ScopeRocs {
@@ -602,6 +684,7 @@ mod tests {
                 },
                 old_formula: None,
                 new_formula: None,
+                findings: Vec::new(),
             }],
         };
         let s = serde_json::to_string(&report).unwrap();

@@ -1,23 +1,23 @@
-//! Drift rules: rules about what a release changed.
+//! Diff rules: rules about what a release changed.
 //!
-//! A rule is a drift rule because of what it reads, not where it is filed or
+//! A rule is a diff rule because of what it reads, not where it is filed or
 //! what its file is called: it uses `gained:` or `lost:`, reads a `delta.`
 //! fact, or cites by id a rule that does. The loader sets such rules apart
-//! ([`DriftRules::take`]), so nothing that evaluates an ordinary scan ever
-//! sees one, and a scan with no older version to compare with is unchanged by
-//! them.
+//! ([`DiffRules::take`]): they are evaluated only where there is an old side,
+//! which is a diff of two paths, or a file that a patch changes.
 //!
 //! Everything one reads is in one record: the new file's findings (`id:`),
 //! the difference between them and the old file's (`gained:`, `lost:`), and
 //! the measurements of the change (`delta.`, see [`METRICS`] and [`VALUES`]).
 //! There are no bytes. A claim about distance or scope belongs in an ordinary
-//! rule, which a drift rule can then say was gained.
+//! rule, which a diff rule can then say was gained.
 
 use crate::composite_rules::condition::{KvQuery, MetricsQuery};
 use crate::composite_rules::{
-    CompositeTrait, Condition, EvaluationContext, FindingScope, TraitDefinition,
+    CompositeTrait, Condition, DowngradeConditions, EvaluationContext, FileType, FindingScope,
+    Platform, TraitDefinition,
 };
-use crate::types::{Criticality, Finding};
+use crate::types::{AnalysisReport, Criticality, Finding};
 #[cfg(feature = "lint")]
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 /// Where every fact about a change is found.
 pub(crate) const PREFIX: &str = "delta.";
 
-/// The numbers a drift rule may read with `type: metrics`.
+/// The numbers a diff rule may read with `type: metrics`.
 #[cfg(any(test, feature = "lint"))]
 pub(crate) const METRICS: &[&str] = &[
     "delta.steps",
@@ -53,7 +53,7 @@ pub(crate) const OLD: &str = "delta.old.";
 /// See [`OLD`].
 pub(crate) const GROWTH: &str = "delta.growth.";
 
-/// The values a drift rule may read with `type: value`.
+/// The values a diff rule may read with `type: value`.
 #[cfg(any(test, feature = "lint"))]
 pub(crate) const VALUES: &[&str] = &[
     "delta.unit",
@@ -64,7 +64,7 @@ pub(crate) const VALUES: &[&str] = &[
 
 /// The rules set apart, each list in the order it is evaluated.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct DriftRules {
+pub(crate) struct DiffRules {
     pub(crate) traits: Vec<TraitDefinition>,
     pub(crate) composites: Vec<CompositeTrait>,
     /// How many composites are in each round: a round cites only rounds
@@ -72,21 +72,20 @@ pub(crate) struct DriftRules {
     rounds: Vec<usize>,
 }
 
-impl DriftRules {
-    /// Move the drift rules out of a finished rule set.
+impl DiffRules {
+    /// Move the diff rules out of a finished rule set.
     pub(crate) fn take(
         traits: &mut Vec<TraitDefinition>,
         composites: &mut Vec<CompositeTrait>,
     ) -> Self {
-        let ids = drift_ids(traits, composites);
+        let ids = diff_rule_ids(traits, composites);
         if ids.is_empty() {
             return Self::default();
         }
-        let drift_traits = extract(traits, |rule| ids.contains(&rule.id));
-        let drift_composites = extract(composites, |rule| ids.contains(&rule.id));
-        let (composites, rounds) = in_rounds(drift_composites);
+        let traits = extract(traits, |rule| ids.contains(&rule.id));
+        let (composites, rounds) = in_rounds(extract(composites, |rule| ids.contains(&rule.id)));
         Self {
-            traits: drift_traits,
+            traits,
             composites,
             rounds,
         }
@@ -134,19 +133,21 @@ impl DriftRules {
         }
         found
     }
-}
 
-impl DriftRules {
-    /// Whether any rule here is `reference`, or in the directory it names.
-    pub(crate) fn selects_any(&self, reference: &str) -> bool {
-        self.ids().any(|id| selects(reference, id))
+    /// Whether any rule here is for files of this type.
+    pub(crate) fn any_for(&self, file_type: FileType) -> bool {
+        let traits = self.traits.iter().map(|rule| &rule.r#for);
+        traits
+            .chain(self.composites.iter().map(|rule| &rule.r#for))
+            .any(|types| FileType::rule_applies_to(types, file_type))
     }
 
-    fn ids(&self) -> impl Iterator<Item = &str> {
-        self.traits
-            .iter()
-            .map(|rule| rule.id.as_str())
-            .chain(self.composites.iter().map(|rule| rule.id.as_str()))
+    /// Whether any rule here is `reference`, or in the directory it names.
+    pub(crate) fn selects_any(&self, reference: &str) -> bool {
+        let traits = self.traits.iter().map(|rule| &rule.id);
+        traits
+            .chain(self.composites.iter().map(|rule| &rule.id))
+            .any(|id| selects(reference, id))
     }
 
     /// Every condition of each rule `reference` selects, tried against `ctx`.
@@ -327,70 +328,62 @@ fn reads_a_change(condition: &Condition) -> bool {
     }
 }
 
-/// Every condition a trait states.
-pub(crate) fn trait_conditions(rule: &TraitDefinition) -> impl Iterator<Item = &Condition> {
+fn trait_conditions(rule: &TraitDefinition) -> impl Iterator<Item = &Condition> {
     std::iter::once(&rule.r#if)
         .chain(rule.unless.iter().flatten())
-        .chain(
-            rule.downgrade
-                .iter()
-                .flat_map(|d| d.any.iter().flatten().chain(d.all.iter().flatten())),
-        )
+        .chain(downgrade_conditions(rule.downgrade.as_ref()))
 }
 
-/// Every condition a composite states.
-pub(crate) fn composite_conditions(rule: &CompositeTrait) -> impl Iterator<Item = &Condition> {
-    rule.all
-        .iter()
+fn composite_conditions(rule: &CompositeTrait) -> impl Iterator<Item = &Condition> {
+    [&rule.all, &rule.any, &rule.unless]
+        .into_iter()
         .flatten()
-        .chain(rule.any.iter().flatten())
-        .chain(rule.unless.iter().flatten())
-        .chain(
-            rule.downgrade
-                .iter()
-                .flat_map(|d| d.any.iter().flatten().chain(d.all.iter().flatten())),
-        )
+        .flatten()
+        .chain(downgrade_conditions(rule.downgrade.as_ref()))
 }
 
-/// The ids of every drift rule: those that read a change themselves, then
-/// those that cite one by id, until there are no more. A directory reference
-/// makes nothing a drift rule: an ordinary rule that selects a directory must
-/// not change because of what is filed there.
-pub(crate) fn drift_ids(
-    traits: &[TraitDefinition],
-    composites: &[CompositeTrait],
-) -> FxHashSet<String> {
-    let mut ids: FxHashSet<String> = traits
+fn downgrade_conditions(rule: Option<&DowngradeConditions>) -> impl Iterator<Item = &Condition> {
+    rule.into_iter()
+        .flat_map(|downgrade| [&downgrade.any, &downgrade.all])
+        .flatten()
+        .flatten()
+}
+
+/// The id of every rule, and every condition it states.
+fn stated<'a>(
+    traits: &'a [TraitDefinition],
+    composites: &'a [CompositeTrait],
+) -> Vec<(&'a str, Vec<&'a Condition>)> {
+    traits
         .iter()
-        .filter(|rule| trait_conditions(rule).any(reads_a_change))
-        .map(|rule| rule.id.clone())
+        .map(|rule| (rule.id.as_str(), trait_conditions(rule).collect()))
         .chain(
             composites
                 .iter()
-                .filter(|rule| composite_conditions(rule).any(reads_a_change))
-                .map(|rule| rule.id.clone()),
+                .map(|rule| (rule.id.as_str(), composite_conditions(rule).collect())),
         )
-        .collect();
-    if ids.is_empty() {
-        return ids;
-    }
+        .collect()
+}
+
+/// The ids of every diff rule: those that read a change themselves, and those
+/// that cite one by id, until there are no more. A directory reference makes
+/// nothing a diff rule: an ordinary rule that selects a directory must not
+/// change because of what is filed there.
+fn diff_rule_ids(traits: &[TraitDefinition], composites: &[CompositeTrait]) -> FxHashSet<String> {
+    let rules = stated(traits, composites);
+    let mut ids = FxHashSet::default();
     loop {
-        let cites = |condition: &Condition| {
-            condition
-                .trait_references()
-                .iter()
-                .any(|id| ids.contains(id))
-        };
-        let more: Vec<String> = traits
-            .iter()
-            .filter(|rule| !ids.contains(&rule.id) && trait_conditions(rule).any(cites))
-            .map(|rule| rule.id.clone())
-            .chain(
-                composites
+        let is_one = |condition: &&Condition| {
+            reads_a_change(condition)
+                || condition
+                    .trait_references()
                     .iter()
-                    .filter(|rule| !ids.contains(&rule.id) && composite_conditions(rule).any(cites))
-                    .map(|rule| rule.id.clone()),
-            )
+                    .any(|id| ids.contains(id))
+        };
+        let more: Vec<String> = rules
+            .iter()
+            .filter(|(id, conditions)| !ids.contains(*id) && conditions.iter().any(is_one))
+            .map(|(id, _)| (*id).to_owned())
             .collect();
         if more.is_empty() {
             return ids;
@@ -440,33 +433,46 @@ fn selects(reference: &str, id: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('/'))
 }
 
-/// What is wrong with a drift rule, for its author: each rule at fault, and
-/// why.
+/// What is wrong with a diff rule, for its author.
+#[cfg(feature = "lint")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Problem {
+    pub id: String,
+    /// The rule reads a fact of a change that this build does not record, as
+    /// a rule for a newer build may.
+    pub unknown: bool,
+    pub problem: String,
+}
+
+/// Every diff rule at fault, and why.
 #[cfg(feature = "lint")]
 pub(crate) fn problems(
     traits: &[TraitDefinition],
     composites: &[CompositeTrait],
     known_metric: impl Fn(&str) -> bool,
-) -> Vec<(String, String)> {
-    let ids = drift_ids(traits, composites);
+) -> Vec<Problem> {
+    let ids = diff_rule_ids(traits, composites);
     let crits: FxHashMap<&str, Criticality> = traits
         .iter()
         .map(|rule| (rule.id.as_str(), rule.crit))
         .chain(composites.iter().map(|rule| (rule.id.as_str(), rule.crit)))
         .collect();
     let mut problems = Vec::new();
-    let mut check = |id: &str, conditions: &mut dyn Iterator<Item = &Condition>| {
+    for (id, conditions) in stated(traits, composites) {
+        if !ids.contains(id) {
+            continue;
+        }
         for condition in conditions {
-            if let Some(problem) = condition_problem(condition, &ids, &crits, &known_metric) {
-                problems.push((id.to_owned(), problem));
+            if let Some((unknown, problem)) =
+                condition_problem(condition, &ids, &crits, &known_metric)
+            {
+                problems.push(Problem {
+                    id: id.to_owned(),
+                    unknown,
+                    problem,
+                });
             }
         }
-    };
-    for rule in traits.iter().filter(|rule| ids.contains(&rule.id)) {
-        check(&rule.id, &mut trait_conditions(rule));
-    }
-    for rule in composites.iter().filter(|rule| ids.contains(&rule.id)) {
-        check(&rule.id, &mut composite_conditions(rule));
     }
     for rule in composites.iter().filter(|rule| ids.contains(&rule.id)) {
         for (set, key) in [
@@ -475,65 +481,73 @@ pub(crate) fn problems(
             (rule.near_bytes.is_some(), "near_bytes"),
         ] {
             if set {
-                problems.push((
-                    rule.id.clone(),
-                    format!(
+                problems.push(Problem {
+                    id: rule.id.clone(),
+                    unknown: false,
+                    problem: format!(
                         "a rule about a change reads one file's record and takes no `{key}:`; \
                          state it in an ordinary rule and cite that with `gained:`"
                     ),
-                ));
+                });
             }
         }
     }
     problems
 }
 
+/// What is wrong with `condition`, and whether it is only that it reads a fact
+/// this build does not record.
 #[cfg(feature = "lint")]
 fn condition_problem(
     condition: &Condition,
-    drift: &FxHashSet<String>,
+    diff_rules: &FxHashSet<String>,
     crits: &FxHashMap<&str, Criticality>,
     known_metric: &impl Fn(&str) -> bool,
-) -> Option<String> {
+) -> Option<(bool, String)> {
     match condition {
         Condition::Metrics(MetricsQuery { field, .. }) if field.starts_with(PREFIX) => {
             let known = METRICS.contains(&field.as_str())
                 || [OLD, GROWTH]
                     .iter()
                     .any(|prefix| field.strip_prefix(prefix).is_some_and(known_metric));
-            (!known).then(|| format!("no such measurement of a change: `{field}`"))
+            (!known).then(|| (true, format!("no such measurement of a change: `{field}`")))
         }
-        Condition::Kv(KvQuery { path, .. }) if path.starts_with(PREFIX) => (!VALUES
-            .contains(&path.as_str()))
-        .then(|| format!("no such value of a change: `{path}`")),
+        Condition::Kv(KvQuery { path, .. }) if path.starts_with(PREFIX) => {
+            let known = VALUES.contains(&path.as_str());
+            (!known).then(|| (true, format!("no such value of a change: `{path}`")))
+        }
+        Condition::Gained { id } | Condition::Lost { id } if diff_rules.contains(id) => Some((
+            false,
+            format!(
+                "`{id}` is already about a change, so it cannot be gained or lost; cite it with `id:`"
+            ),
+        )),
+        // A report drops an ordinary finding below notable that no rule of its
+        // own scan used, so one cited here may be missing.
         Condition::Trait { id } | Condition::Gained { id } | Condition::Lost { id } => {
-            if !matches!(condition, Condition::Trait { .. }) && drift.contains(id) {
-                return Some(format!(
-                    "`{id}` is already about a change, so it cannot be gained or lost; cite it with `id:`"
-                ));
-            }
-            // A report drops an ordinary finding below notable that no rule
-            // of its own scan used, so one cited here may be missing.
-            (!drift.contains(id)
-                && crits
-                    .get(id.as_str())
-                    .is_some_and(|crit| *crit < Criticality::Notable))
-            .then(|| {
-                format!(
-                    "`{id}` is below notable, and a report does not keep every such finding; \
-                     cite a notable rule built on it"
+            let weak = crits
+                .get(id.as_str())
+                .is_some_and(|crit| *crit < Criticality::Notable);
+            (weak && !diff_rules.contains(id)).then(|| {
+                (
+                    false,
+                    format!(
+                        "`{id}` is below notable, and a report does not keep every such finding; \
+                         cite a notable rule built on it"
+                    ),
                 )
             })
         }
-        _ => Some(
+        _ => Some((
+            false,
             "a rule about a change has no file to search; put this matcher in an ordinary rule \
              and cite that with `id:` or `gained:`"
                 .to_owned(),
-        ),
+        )),
     }
 }
 
-/// What a drift rule may see of a file's findings: those at notable or above.
+/// What a diff rule may see of a file's findings: those at notable or above.
 /// A report drops a weaker one that no rule of its own scan used, so whether
 /// it is there says nothing about the file.
 pub(crate) fn visible(findings: &[Finding]) -> Vec<&Finding> {
@@ -543,25 +557,28 @@ pub(crate) fn visible(findings: &[Finding]) -> Vec<&Finding> {
         .collect()
 }
 
-/// The record of one pair of files: `report` holds the facts, `old` and `new`
-/// what each side shows (see [`visible`]).
-pub(crate) fn context<'a>(
-    report: &'a crate::types::AnalysisReport,
-    file_type: crate::composite_rules::FileType,
-    platforms: &'a [crate::composite_rules::Platform],
-    old: &'a [&'a Finding],
-    new: &'a [&'a Finding],
-) -> EvaluationContext<'a> {
-    let mut ctx = EvaluationContext::new_with_findings(
-        report,
-        &[],
-        file_type,
-        platforms,
-        FindingScope::from_pooled(new, &[]),
-        None,
-    );
-    ctx.old_findings = Some(FindingScope::from_pooled(old, &[]));
-    ctx
+/// One file's change, which is all a diff rule reads.
+pub(crate) struct Record<'a> {
+    /// The new file, with the facts of the change under `delta.`
+    pub(crate) report: AnalysisReport,
+    /// What each side shows (see [`visible`]).
+    pub(crate) old: Vec<&'a Finding>,
+    pub(crate) new: Vec<&'a Finding>,
+}
+
+impl Record<'_> {
+    pub(crate) fn context(&self) -> EvaluationContext<'_> {
+        let mut ctx = EvaluationContext::new_with_findings(
+            &self.report,
+            &[],
+            FileType::from_str(&self.report.target.file_type),
+            &[Platform::All],
+            FindingScope::from_pooled(&self.new, &[]),
+            None,
+        );
+        ctx.old_findings = Some(FindingScope::from_pooled(&self.old, &[]));
+        ctx
+    }
 }
 
 #[cfg(test)]

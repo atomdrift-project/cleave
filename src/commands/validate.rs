@@ -24,8 +24,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-#[path = "validate_drift.rs"]
-mod drift_pairs;
+#[path = "validate_diffs.rs"]
+mod diff_pairs;
 #[path = "validate_dupes.rs"]
 mod dupes;
 #[path = "validate_state.rs"]
@@ -199,7 +199,7 @@ pub fn run_with_options(
         }
     }
     // The cache above is keyed on every file, those of the pairs too.
-    let pairs = drift_pairs::take_pairs(&mut targets);
+    let pairs = diff_pairs::take_pairs(&mut targets);
     // Fixtures are analyzed from outside the traits repo, so no path
     // exemption can match their location; see `NeutralStage`.
     let stage = NeutralStage::new(&traits_dir)?;
@@ -728,7 +728,7 @@ pub fn run_with_options(
     stage.relabel_issues(&mut performance_issues);
     print_performance_issues(&performance_issues, format);
     let mut judged = judge(&targets, &results, &plan);
-    judged.failures += drift_pairs::judge(&pairs, &options, &mapper, &mut judged.summary);
+    judged.failures += diff_pairs::judge(&pairs, &options, &mapper, &mut judged.summary);
 
     // Record what this run learned about each fixture before judging the
     // run: a failing edit loop still narrows the next run to what changed.

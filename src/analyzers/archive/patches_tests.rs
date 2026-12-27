@@ -1,7 +1,7 @@
 //! Archives whose patches do and do not fit the files around them.
 #![allow(clippy::unwrap_used)]
 use super::ArchiveAnalyzer;
-use crate::analyzers::patched_files::tests::{finding_ids, old_and_new_rules};
+use crate::analyzers::patched_files::tests::{diff_rules, finding_ids, old_and_new_rules};
 use crate::leaves::digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -138,4 +138,30 @@ fn a_patch_does_not_answer_for_the_code_it_was_applied_to() {
     };
     assert_eq!(ids("b"), [""; 0]);
     assert_eq!(ids("new"), ["test/patched::both", "test/patched::new"]);
+}
+
+/// Each patch of a series is held against the file as those before left it.
+#[test]
+fn a_series_gains_a_thing_once() {
+    let first = "--- a/x.c\n+++ b/x.c\n@@ -1 +1,2 @@\n int a;\n+int new;\n";
+    let again = "--- a/x.c\n+++ b/x.c\n@@ -3 +3,2 @@\n int z;\n+int new2;\n";
+    let report = ArchiveAnalyzer::new()
+        .with_engine(diff_rules())
+        .analyze_archive_with_data(
+            &tar_gz(&[
+                ("x.c", X.as_bytes()),
+                ("p/a.patch", first.as_bytes()),
+                ("p/b.patch", again.as_bytes()),
+                ("p/series", b"a.patch\nb.patch\n"),
+            ]),
+            Path::new("pkg.tar.gz"),
+        )
+        .unwrap();
+    let gains: Vec<&str> = report
+        .files
+        .iter()
+        .filter(|file| finding_ids(file).contains(&"objectives/patched::gains".to_owned()))
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(gains, ["p/a.patch!!x.c"]);
 }

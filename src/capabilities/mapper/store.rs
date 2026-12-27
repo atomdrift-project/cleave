@@ -18,7 +18,7 @@
 //! [`RuleStore::incomplete`]; whoever ran on it discards that run and runs
 //! again on every rule.
 
-use crate::capabilities::drift::DriftRules;
+use crate::capabilities::diff_rules::DiffRules;
 use crate::composite_rules::{CompositeTrait, FileType, TraitDefinition};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -113,10 +113,9 @@ impl<T> Rules<T> {
 pub(crate) struct RuleStore {
     traits: Rules<TraitDefinition>,
     composites: Rules<CompositeTrait>,
-    /// The rules about a change between two versions, which nothing here
-    /// evaluates (see `capabilities::drift`). Empty in a subset: a subset
-    /// serves the scan of one file.
-    drift: Arc<DriftRules>,
+    /// The rules about a difference (see `capabilities::diff_rules`). A subset
+    /// does not hold them.
+    diff_rules: Arc<DiffRules>,
     /// For a subset: the file types it holds every rule of.
     covers: Option<Vec<FileType>>,
     /// Set by a read the subset could not serve; shared by clones, which
@@ -138,7 +137,7 @@ impl RuleStore {
         Self {
             traits: Rules::all(traits),
             composites: Rules::all(composites),
-            drift: Arc::default(),
+            diff_rules: Arc::default(),
             covers: None,
             incomplete: Arc::default(),
         }
@@ -156,21 +155,24 @@ impl RuleStore {
         Self {
             traits: Rules::some(traits, trait_index, trait_count),
             composites: Rules::some(composites, composite_index, composite_count),
-            drift: Arc::default(),
+            diff_rules: Arc::default(),
             covers: Some(covers),
             incomplete,
         }
     }
 
-    /// This store, holding `drift` too.
-    pub(crate) fn with_drift(mut self, drift: DriftRules) -> Self {
-        self.drift = Arc::new(drift);
+    /// This store, holding `rules` about a difference too.
+    pub(crate) fn with_diff_rules(mut self, rules: DiffRules) -> Self {
+        self.diff_rules = Arc::new(rules);
         self
     }
 
-    /// The rules about a change between two versions.
-    pub(crate) fn drift(&self) -> &DriftRules {
-        &self.drift
+    /// The rules about a difference. Reading them marks a subset incomplete.
+    pub(crate) fn diff_rules(&self) -> &DiffRules {
+        if self.is_subset() {
+            self.mark_incomplete("rules", &"about a difference");
+        }
+        &self.diff_rules
     }
 
     /// Whether this store holds one file type's rules only.

@@ -18,8 +18,8 @@
 //! Performance comes from the SQLite-backed analysis cache: re-running a diff
 //! after an analyze is essentially free per file.
 
-mod drift;
 mod release;
+mod rules;
 mod scopes;
 
 pub mod format;
@@ -212,20 +212,52 @@ pub fn diff_paths(
     limit_changes: usize,
 ) -> Result<AnalysisReport> {
     let mapper = crate::shared_resources::capability_mapper()?;
+    let analyze: Analyze<'_> = &|path| crate::analyze_file(path, options);
+    diff_report(old, new, analyze, scope_mask, limit_changes, &mapper)
+}
+
+/// [`diff_paths`] by the rules of a pre-loaded [`CapabilityMapper`], for a
+/// caller that holds its own.
+///
+/// [`CapabilityMapper`]: crate::CapabilityMapper
+///
+/// # Errors
+///
+/// As [`diff_paths`].
+pub fn diff_paths_with_mapper(
+    old: &Path,
+    new: &Path,
+    options: &AnalysisOptions,
+    scope_mask: ScopeMask,
+    limit_changes: usize,
+    mapper: &std::sync::Arc<crate::CapabilityMapper>,
+) -> Result<AnalysisReport> {
+    let analyze: Analyze<'_> = &|path| crate::analyze_file_with_mapper(path, options, mapper);
+    diff_report(old, new, analyze, scope_mask, limit_changes, mapper)
+}
+
+fn diff_report(
+    old: &Path,
+    new: &Path,
+    analyze: Analyze<'_>,
+    scope_mask: ScopeMask,
+    limit_changes: usize,
+    mapper: &crate::CapabilityMapper,
+) -> Result<AnalysisReport> {
     let Compared {
         pairs,
-        entries,
+        mut entries,
         summary,
         scopes,
         release,
-    } = compare(
-        old,
-        new,
-        &|path| crate::analyze_file(path, options),
-        scope_mask,
-        limit_changes,
-    )?;
-    let drift = drift::judge(mapper.rules.drift(), &pairs, &entries, &summary, release);
+    } = compare(old, new, analyze, scope_mask, limit_changes)?;
+    rules::evaluate(
+        mapper.rules.diff_rules(),
+        &pairs,
+        &mut entries,
+        &summary,
+        release,
+    );
     drop(pairs);
 
     let visible_files: Vec<FileDiffEntry> = entries
@@ -239,28 +271,27 @@ pub fn diff_paths(
 
     let old_root = old.display().to_string();
     let new_root = new.display().to_string();
-    let mut report = build_envelope(
+    Ok(build_envelope(
         &old_root,
         &new_root,
         DiffReportV1 {
             old_root: old_root.clone(),
             new_root: new_root.clone(),
+            release,
             summary,
             scopes,
             files: visible_files,
         },
-    );
-    report.drift = drift;
-    Ok(report)
+    ))
 }
 
-/// Why each of the drift rules `ids` does or does not fire between two paths:
-/// what `cleave test-rules --rules IDS OLD NEW` prints. An id may name a
-/// directory of rules.
+/// Why each of the rules `ids` about a difference does or does not fire
+/// between two paths: what `cleave test-rules --rules IDS OLD NEW` prints. An
+/// id may name a directory of rules.
 ///
 /// # Errors
 ///
-/// As [`diff_paths`], and when no drift rule has one of `ids`.
+/// As [`diff_paths`], and when no such rule has one of `ids`.
 pub fn explain_rules(
     old: &Path,
     new: &Path,
@@ -275,39 +306,7 @@ pub fn explain_rules(
         ScopeMask::all(),
         0,
     )?;
-    drift::explain(mapper.rules.drift(), &compared, ids)
-}
-
-/// What the drift rules of a pre-loaded [`CapabilityMapper`] find between two
-/// paths, for a caller that holds its own rules: nothing when it has no drift
-/// rules.
-///
-/// [`CapabilityMapper`]: crate::CapabilityMapper
-///
-/// # Errors
-///
-/// As [`diff_paths`].
-pub fn drift_with_mapper(
-    old: &Path,
-    new: &Path,
-    options: &AnalysisOptions,
-    mapper: &std::sync::Arc<crate::CapabilityMapper>,
-) -> Result<crate::types::Drift> {
-    let compared = compare(
-        old,
-        new,
-        &|path| crate::analyze_file_with_mapper(path, options, mapper),
-        ScopeMask::all(),
-        0,
-    )?;
-    Ok(drift::judge(
-        mapper.rules.drift(),
-        &compared.pairs,
-        &compared.entries,
-        &compared.summary,
-        compared.release,
-    )
-    .unwrap_or_default())
+    rules::explain(mapper.rules.diff_rules(), &compared, ids)
 }
 
 /// How a side's files are analyzed.
@@ -372,9 +371,7 @@ fn compare(
     // so the reconstructed comparison depends on which first N symbols happen
     // to survive. At this point we still have complete units and their hashes,
     // so byte-identical members take the normal zero-work fast path.
-    if archive_pair {
-        normalize_versioned_archive_roots(&mut old_units, &mut new_units);
-    }
+    normalize_versioned_archive_roots(&mut old_units, &mut new_units);
 
     let pairs = pair_units(old_units, new_units);
 
@@ -430,86 +427,144 @@ fn declared_release(pairs: &[UnitPair], old: &Path, new: &Path) -> crate::types:
 /// The path both sides of a file-against-file diff share.
 const ROOT: &str = "<root>";
 
-/// Normalize one-to-one version-bearing top-level roots shared by two archives.
-///
-/// Only the first component inside the outer archive is considered. A stable
-/// name must occur exactly once on each side, so an archive intentionally
-/// carrying both `sdk-1.0/` and `sdk-2.0/` is never collapsed onto itself.
+/// Give the members of each archive both sides have the same path when only a
+/// version in a directory's name tells them apart.
 fn normalize_versioned_archive_roots(old: &mut [DiffUnit], new: &mut [DiffUnit]) {
+    use std::collections::BTreeMap;
+
+    fn by_archive(units: &[DiffUnit]) -> BTreeMap<&str, Vec<&str>> {
+        let mut archives = BTreeMap::<&str, Vec<&str>>::new();
+        for (archive, member) in units.iter().filter_map(|u| u.path.split_once("!!")) {
+            archives.entry(archive).or_default().push(member);
+        }
+        archives
+    }
+
+    let new_archives = by_archive(new);
+    let aliases: BTreeMap<String, BTreeMap<String, String>> = by_archive(old)
+        .into_iter()
+        .filter_map(|(archive, members)| {
+            let aliases = archive_root_aliases(&members, new_archives.get(archive)?);
+            (!aliases.is_empty()).then(|| (archive.to_owned(), aliases))
+        })
+        .collect();
+    if aliases.is_empty() {
+        return;
+    }
+    for unit in old.iter_mut().chain(new.iter_mut()) {
+        let renamed = unit.path.split_once("!!").and_then(|(archive, member)| {
+            let member = alias_member(member, aliases.get(archive)?)?;
+            Some(format!("{archive}!!{member}"))
+        });
+        if let Some(renamed) = renamed {
+            unit.path = renamed;
+        }
+    }
+}
+
+/// The directories of two releases of one archive that are the same directory
+/// under a name that changed, each with the name both are to go by.
+///
+/// When everything on each side is in one directory, that is one whatever it
+/// is called: `pkg-1.0`, `example.com/pkg@v1.0.0`, or `pkg-<commit>`.
+/// Otherwise only a top-level name that differs by a version is, and only when
+/// it occurs once on each side, so an archive intentionally carrying both
+/// `sdk-1.0/` and `sdk-2.0/` is never collapsed onto itself.
+#[must_use]
+pub fn archive_root_aliases(
+    old: &[&str],
+    new: &[&str],
+) -> std::collections::BTreeMap<String, String> {
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn archive_roots(units: &[DiffUnit]) -> BTreeSet<String> {
-        units
+    if let Some((old, new, stable)) = renamed_wrapper(old, new) {
+        return [(old, stable.clone()), (new, stable)].into();
+    }
+    fn roots<'a>(members: &[&'a str]) -> BTreeSet<&'a str> {
+        members
             .iter()
-            .filter_map(|unit| archive_member_root(&unit.path).map(str::to_string))
+            .filter_map(|member| Some(member.split_once('/')?.0))
             .collect()
     }
-
-    fn roots_by_stable_name(units: &[DiffUnit]) -> BTreeMap<String, BTreeSet<String>> {
-        let mut roots = BTreeMap::<String, BTreeSet<String>>::new();
-        for unit in units {
-            let Some(root) = archive_member_root(&unit.path) else {
-                continue;
-            };
+    fn by_stable_name<'a>(roots: &BTreeSet<&'a str>) -> BTreeMap<String, Vec<&'a str>> {
+        let mut named = BTreeMap::<String, Vec<&str>>::new();
+        for root in roots {
             if let Some(stable) = stable_versioned_name(root) {
-                roots.entry(stable).or_default().insert(root.to_string());
+                named.entry(stable).or_default().push(root);
             }
         }
-        roots
+        named
     }
-
-    let old_roots = roots_by_stable_name(old);
-    let new_roots = roots_by_stable_name(new);
-    let old_all = archive_roots(old);
-    let new_all = archive_roots(new);
-    let mut aliases = BTreeMap::<String, String>::new();
-    for (stable, old_names) in old_roots {
-        let Some(new_names) = new_roots.get(&stable) else {
-            continue;
-        };
-        if old_names.len() != 1 || new_names.len() != 1 {
-            continue;
-        }
-        let Some(old_name) = old_names.iter().next() else {
-            continue;
-        };
-        let Some(new_name) = new_names.iter().next() else {
+    let (old, new) = (roots(old), roots(new));
+    let new_names = by_stable_name(&new);
+    let mut aliases = BTreeMap::new();
+    for (stable, old_names) in by_stable_name(&old) {
+        let ([a], Some([b])) = (
+            old_names.as_slice(),
+            new_names.get(&stable).map(Vec::as_slice),
+        ) else {
             continue;
         };
         // Do not map onto a literal root already present on either side.
         // `pkg/` and `pkg-1.0/` can intentionally coexist in one archive.
-        if old_all.contains(&stable) || new_all.contains(&stable) {
-            continue;
-        }
-        if old_name != new_name {
-            aliases.insert(old_name.clone(), stable.clone());
-            aliases.insert(new_name.clone(), stable);
+        if a != b && !old.contains(stable.as_str()) && !new.contains(stable.as_str()) {
+            aliases.insert((*a).to_owned(), stable.clone());
+            aliases.insert((*b).to_owned(), stable);
         }
     }
-    if aliases.is_empty() {
-        return;
-    }
-
-    for unit in old.iter_mut().chain(new.iter_mut()) {
-        if let Some(normalized) = normalize_archive_member_root(&unit.path, &aliases) {
-            unit.path = normalized;
-        }
-    }
+    aliases
 }
 
-fn archive_member_root(path: &str) -> Option<&str> {
-    let (_, member) = path.split_once("!!")?;
-    member.split_once('/').map(|(root, _)| root)
-}
-
-fn normalize_archive_member_root(
-    path: &str,
+/// `member` under the shared name of the directory it is in, if it has one.
+#[must_use]
+pub fn alias_member(
+    member: &str,
     aliases: &std::collections::BTreeMap<String, String>,
 ) -> Option<String> {
-    let (container, member) = path.split_once("!!")?;
-    let (root, suffix) = member.split_once('/')?;
-    let stable = aliases.get(root)?;
-    Some(format!("{container}!!{stable}/{suffix}"))
+    aliases.iter().find_map(|(dir, stable)| {
+        let rest = member.strip_prefix(dir.as_str())?;
+        rest.starts_with('/').then(|| format!("{stable}{rest}"))
+    })
+}
+
+/// The directory all of `old` is in and the one all of `new` is in, down to
+/// the first level where their names differ, and a name for both. `None` when
+/// they do not differ, or a side is not in one directory.
+fn renamed_wrapper(old: &[&str], new: &[&str]) -> Option<(String, String, String)> {
+    fn wrapper<'a>(members: &[&'a str]) -> Option<Vec<&'a str>> {
+        let dirs = |member: &'a str| {
+            // What is found inside a member is not in a directory of its own.
+            let member = member.split("!!").next().unwrap_or(member);
+            let mut parts: Vec<&str> = member.split('/').collect();
+            parts.pop();
+            parts
+        };
+        let mut members = members.iter();
+        let mut shared = dirs(members.next()?);
+        for member in members {
+            let theirs = dirs(member);
+            let same = shared.iter().zip(&theirs).take_while(|(a, b)| a == b);
+            shared.truncate(same.count());
+        }
+        Some(shared)
+    }
+    let (old, new) = (wrapper(old)?, wrapper(new)?);
+    let at = old.iter().zip(&new).position(|(a, b)| a != b)?;
+    let (a, b) = (old[at], new[at]);
+    let stable = match (stable_versioned_name(a), stable_versioned_name(b)) {
+        (Some(a), Some(b)) if a == b => a,
+        _ => {
+            let shared = a.chars().zip(b.chars()).take_while(|(x, y)| x == y);
+            let shared: String = shared.map(|(x, _)| x).collect();
+            let end = shared.rfind(['-', '_', '.', '@']).unwrap_or(0);
+            match &shared[..end] {
+                "" => b.to_owned(),
+                name => name.to_owned(),
+            }
+        }
+    };
+    let under = |name: &str| [&old[..at], &[name]].concat().join("/");
+    Some((under(a), under(b), under(&stable)))
 }
 
 /// Remove the most complete `major.minor[.patch…]` token from a name.
@@ -532,6 +587,8 @@ fn stable_versioned_name(name: &str) -> Option<String> {
     while stable.contains("..") {
         stable = stable.replace("..", ".");
     }
+    // A Go module zip spells it `pkg@v1.2.3`.
+    let stable = stable.strip_suffix("@v").unwrap_or(&stable);
     let stable = stable.trim_matches(['-', '.', '_', ' ']);
     (!stable.is_empty()).then(|| stable.to_string())
 }
@@ -832,6 +889,7 @@ fn diff_pair(pair: &UnitPair, mask: ScopeMask, limit: usize) -> FileDiffEntry {
         scopes,
         old_formula,
         new_formula,
+        findings: Vec::new(),
     }
 }
 

@@ -20,6 +20,7 @@ mod tiers;
 
 use super::loader_directory::MergedRules;
 use crate::capabilities::validation::ExtractedPatterns;
+use crate::compiled_rules::SkippedFile;
 use crate::composite_rules::{CompositeTrait, TraitDefinition};
 use crate::validation_controls::ValidationIssues;
 use rayon::prelude::*;
@@ -45,10 +46,18 @@ struct ValidationInput<'a> {
     patterns: ExtractedPatterns,
     /// Every trait and composite id: what the broken-reference check reads.
     valid_trait_ids: FxHashSet<&'a str>,
+    /// The directories of files left out for a feature this build does not
+    /// know: a rule missing from one of them may well exist.
+    skipped_dirs: Vec<&'a str>,
 }
 
 impl<'a> ValidationInput<'a> {
-    fn new(dir_path: &'a Path, yaml_files: &'a [PathBuf], rules: &'a MergedRules) -> Self {
+    fn new(
+        dir_path: &'a Path,
+        yaml_files: &'a [PathBuf],
+        rules: &'a MergedRules,
+        skipped: &'a [SkippedFile],
+    ) -> Self {
         let (known_prefixes, prefix_hierarchy) =
             known_prefixes(&rules.trait_definitions, &rules.composite_rules);
         let dir_list = known_prefixes.iter().map(|&p| p.to_owned()).collect();
@@ -69,6 +78,11 @@ impl<'a> ValidationInput<'a> {
             dir_list,
             patterns: ExtractedPatterns::of(&rules.trait_definitions),
             valid_trait_ids,
+            skipped_dirs: skipped
+                .iter()
+                .filter(|file| file.unknown)
+                .map(|file| file.dir.as_str())
+                .collect(),
         }
     }
 }
@@ -112,6 +126,7 @@ pub(super) fn run(
     dir_path: &Path,
     yaml_files: &[PathBuf],
     rules: &MergedRules,
+    skipped: &[SkippedFile],
     enable_full_validation: bool,
     warnings: &mut ValidationIssues,
 ) {
@@ -125,7 +140,7 @@ pub(super) fn run(
         return;
     }
 
-    let input = ValidationInput::new(dir_path, yaml_files, rules);
+    let input = ValidationInput::new(dir_path, yaml_files, rules, skipped);
     let reports: Vec<Report<'_>> = VALIDATORS
         .par_iter()
         .with_max_len(1)
@@ -244,7 +259,7 @@ const VALIDATORS: &[(&str, Check)] = &[
     ("retired-internal-refs", references::retired_internal_refs),
     ("invalid-overrides", references::invalid_overrides),
     ("third-party-config", references::third_party_config),
-    ("drift-rule", references::drift_rules),
+    ("diff-rule", references::diff_rules),
 
     // Tier boundaries and the `crit: exception` contract.
     ("cap-obj-violations", tiers::cap_obj_violations),

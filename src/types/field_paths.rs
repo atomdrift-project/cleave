@@ -132,6 +132,9 @@ pub(crate) const CLEAVE_OWNED_METRIC_FIELDS: &[&str] = &[
     // different path from the fetch records the two counts above come from: a
     // dependency can resolve without a live download and still have a record.
     "references.security_hold_count",
+    // How many ask for a release the registry withdrew under such a hold, and
+    // so not for the inert placeholder it left behind.
+    "references.withdrawn_release_count",
     // What cleave's extraction guards observed while unpacking (see
     // `archive::findings::push_archive_hostile_findings`): outcomes of
     // extraction, which only the extractor can report.

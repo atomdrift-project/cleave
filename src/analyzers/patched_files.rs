@@ -14,9 +14,14 @@
 //! places a matcher records, or change how the line parses. So the fragment is
 //! read first and vouches for what it shows. The diff itself keeps its own
 //! findings as text.
+//!
+//! The file as it was is read too where a rule asks what a change brought
+//! (`gained:`, `lost:`), and that rule's findings are the member's.
 use super::archive::locate_archive_root_findings;
 use super::subfile::{MAX_SUBFILE_DEPTH, flatten_subreport, pick_analyzer};
 use super::{AnalysisInput, FileType, Lineage};
+use crate::capabilities::diff_rules::{Record, visible};
+use crate::composite_rules::FileType as RuleFileType;
 use crate::types::{AnalysisGap, AnalysisReport, Criticality, Evidence, FileAnalysis, Finding};
 use filefacts::PatchedFile;
 use std::ops::Range;
@@ -141,10 +146,16 @@ impl Host<'_> {
         let Some(analyzer) = pick_analyzer(file_type, self.engine) else {
             return Ok(Vec::new());
         };
-        let mut input = AnalysisInput::new(Path::new(path), bytes, file_type).at_depth(self.depth);
-        input.lineage = Some(Lineage::member(self.file_type));
-        input.cancellation = self.cancellation.cloned();
-        let mut child = analyzer.analyze_input(&input)?;
+        let read = |bytes: &[u8]| {
+            let mut input =
+                AnalysisInput::new(Path::new(path), bytes, file_type).at_depth(self.depth);
+            input.lineage = Some(Lineage::member(self.file_type));
+            input.cancellation = self.cancellation.cloned();
+            analyzer.analyze_input(&input)
+        };
+        let mut child = read(bytes)?;
+        // What the new side has of the old code, which is no finding here.
+        let mut context = Vec::new();
         // The diff shows all of a file it creates.
         if file.original.is_some() {
             let vouched = fragment.map_or(&[][..], |entry| &entry.findings);
@@ -152,14 +163,18 @@ impl Host<'_> {
             let missed: Vec<Finding> = vouched
                 .iter()
                 .filter(|f| f.crit >= Criticality::Suspicious && !among(&child.findings, &f.id))
+                // The whole file says better what the change brought.
+                .filter(|f| !self.engine.rules().rules.diff_rules().selects_any(&f.id))
                 .cloned()
                 .map(unplaced)
                 .collect();
-            child
-                .findings
-                .retain(|f| rests_on(f, &file.added) || among(vouched, &f.id));
+            (child.findings, context) = std::mem::take(&mut child.findings)
+                .into_iter()
+                .partition(|f| rests_on(f, &file.added) || among(vouched, &f.id));
             child.findings.extend(missed);
         }
+        let brought = self.change_findings(file, &child, context, read);
+        child.findings.extend(brought);
         child.dedupe_findings();
         let doomed = self.engine.rules().doomed_low_value_ids(&child.findings);
         crate::context::capture(&mut child, bytes, file_type, &doomed);
@@ -172,6 +187,46 @@ impl Host<'_> {
             report_depth,
             self.engine,
         ))
+    }
+
+    /// What the rules about a change find in `file`, whose new side is `child`
+    /// and has `context` of the old code. `read` analyzes a side. A patch may
+    /// show only part of a file and says nothing of a release, so of the facts
+    /// there is `delta.status` alone.
+    fn change_findings(
+        &self,
+        file: &PatchedFile,
+        child: &AnalysisReport,
+        mut context: Vec<Finding>,
+        read: impl Fn(&[u8]) -> anyhow::Result<AnalysisReport>,
+    ) -> Vec<Finding> {
+        let rules = self.engine.rules().rules.diff_rules();
+        if !rules.any_for(RuleFileType::from_str(&child.target.file_type)) {
+            return Vec::new();
+        }
+        let (status, old) = if file.original.is_none() {
+            ("added", Vec::new())
+        } else {
+            match read(&file.before) {
+                Ok(old) => ("changed", old.findings),
+                Err(error) => {
+                    tracing::debug!(path = child.target.path, %error, "old side of patched file unreadable");
+                    return Vec::new();
+                }
+            }
+        };
+        // Old code the old side does not show was not brought by the change
+        // either, whatever hid it there.
+        context.retain(|f| old.iter().any(|o| o.id == f.id));
+        context.extend_from_slice(&child.findings);
+        let mut report = AnalysisReport::new(child.target.clone());
+        report.values_tree = Some(Box::new(serde_json::json!({"delta": {"status": status}})));
+        let record = Record {
+            report,
+            old: visible(&old),
+            new: visible(&context),
+        };
+        rules.evaluate(&record.context())
     }
 }
 
@@ -373,6 +428,97 @@ composite_rules:
             finding_ids(&file),
             ["test/patched::shell"],
             "worth a second view"
+        );
+    }
+
+    /// Rules that say a change gained or lost `int new`.
+    pub(in crate::analyzers) fn diff_rules() -> crate::Engine {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("objectives/patched");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("rules.yaml"),
+            r#"
+defaults: {for: [c], platforms: [unix], crit: suspicious}
+traits:
+  - id: new
+    desc: New code
+    crit: notable
+    if: {type: text, substr: int new}
+composite_rules:
+  - id: gains
+    desc: Change gains new code
+    all: [{gained: objectives/patched::new}]
+  - id: loses
+    desc: Change loses new code
+    all: [{lost: objectives/patched::new}]
+"#,
+        )
+        .unwrap();
+        let rules = crate::capabilities::CapabilityMapper::from_directory_exact(
+            dir.path(),
+            crate::LoadOptions {
+                full_validation: false,
+                ..crate::LoadOptions::default()
+            },
+        )
+        .unwrap();
+        crate::Engine::from_rules(Arc::new(rules))
+    }
+
+    /// What a change gained or lost is judged against the file as it was: all
+    /// of it when it is found, or else the old lines the patch shows.
+    #[test]
+    fn a_patch_gains_what_the_old_file_lacks() {
+        let found = |hunk: &str, original: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(original) = original {
+                std::fs::write(dir.path().join("x.c"), original).unwrap();
+            }
+            let diff = format!("--- a/x.c\n+++ b/x.c\n{hunk}");
+            let trees = [dir.path().to_path_buf()];
+            let mut input =
+                AnalysisInput::new(Path::new("x.patch"), diff.as_bytes(), FileType::Text);
+            input.trees = &trees;
+            let report = GenericAnalyzer::new(FileType::Text)
+                .with_engine(diff_rules())
+                .analyze_input(&input)
+                .unwrap();
+            let mut ids = finding_ids(&report.files[0]);
+            ids.retain(|id| id != "objectives/patched::new");
+            ids
+        };
+        let (gains, loses) = (["objectives/patched::gains"], ["objectives/patched::loses"]);
+        let none = [""; 0];
+
+        let adds = "@@ -1 +1,2 @@\n int a;\n+int new;\n";
+        assert_eq!(found(adds, None), gains);
+        assert_eq!(found(adds, Some("int a;\nint z;\n")), gains);
+        // The fragment cannot know that the file had it further down.
+        assert_eq!(found(adds, Some("int a;\nint new;\n")), none);
+
+        let edits = "@@ -1 +1 @@\n-int new = 1;\n+int new = 2;\n";
+        assert_eq!(found(edits, None), none, "it was there");
+        let removes = "@@ -1,2 +1,2 @@\n-int new;\n+int b;\n int a;\n";
+        assert_eq!(found(removes, None), loses);
+        let beside = "@@ -1 +1,2 @@\n int new;\n+int b;\n";
+        assert_eq!(found(beside, None), none, "still there");
+    }
+
+    #[test]
+    fn a_file_a_patch_creates_gains_all_it_has() {
+        let diff = "--- /dev/null\n+++ b/x.c\n@@ -0,0 +1 @@\n+int new;\n";
+        let report = GenericAnalyzer::new(FileType::Text)
+            .with_engine(diff_rules())
+            .analyze_input(&AnalysisInput::new(
+                Path::new("x.patch"),
+                diff.as_bytes(),
+                FileType::Text,
+            ))
+            .unwrap();
+        assert_eq!(
+            finding_ids(&report.files[0]),
+            ["objectives/patched::gains", "objectives/patched::new"]
         );
     }
 

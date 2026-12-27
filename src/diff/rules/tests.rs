@@ -29,14 +29,8 @@ fn facts(old: Option<DiffUnit>, new: DiffUnit) -> AnalysisReport {
         steps: 2,
     };
     let pairs = [pair];
-    let common = release_metrics(&pairs, &summary, release);
-    record(
-        pairs[0].old.as_ref(),
-        pairs[0].new.as_ref().unwrap(),
-        &entry,
-        &common,
-        release,
-    )
+    let record = Change::of(&pairs, &summary, release).record(&pairs[0], &entry);
+    record.unwrap().report
 }
 
 #[test]
@@ -50,7 +44,7 @@ fn a_record_holds_every_fact_a_rule_may_name() {
         unit("a.js", "2", &[("text.lines", 25.0), ("file.size", 4.0)]),
     );
     let metrics = report.filefacts_metrics.as_ref().unwrap();
-    for name in crate::capabilities::drift::METRICS {
+    for name in crate::capabilities::diff_rules::METRICS {
         assert!(metrics.contains_key(*name), "{name} is not recorded");
     }
     assert_eq!(metrics["delta.files_touched"], 3.0);
@@ -61,7 +55,7 @@ fn a_record_holds_every_fact_a_rule_may_name() {
         "it did not move"
     );
     let values = report.values_tree.as_ref().unwrap();
-    for name in crate::capabilities::drift::VALUES {
+    for name in crate::capabilities::diff_rules::VALUES {
         let key = name.strip_prefix("delta.").unwrap();
         assert!(!values["delta"][key].is_null(), "{name} is not recorded");
     }
@@ -82,6 +76,44 @@ fn an_added_file_has_no_old_measurements() {
         report.values_tree.as_ref().unwrap()["delta"]["status"],
         "added"
     );
+}
+
+#[test]
+fn an_added_file_is_held_against_the_removed_files_of_its_type() {
+    let with = |path: &str, file_type: &str, id: &str| DiffUnit {
+        file_type: file_type.to_owned(),
+        findings: vec![Finding {
+            id: id.into(),
+            crit: Criticality::Notable,
+            ..Finding::default()
+        }],
+        ..DiffUnit::empty(path.to_owned())
+    };
+    let pair = |old: Option<DiffUnit>, new: Option<DiffUnit>| UnitPair {
+        path: String::new(),
+        old,
+        new,
+    };
+    let kept = || with("kept.js", "javascript", "x::kept");
+    let pairs = [
+        pair(Some(with("a.js", "javascript", "x::script")), None),
+        pair(Some(with("a.py", "python", "x::python")), None),
+        pair(Some(kept()), Some(kept())),
+    ];
+    let change = Change::of(&pairs, &DiffSummary::default(), Release::default());
+    let ids = |old: Option<DiffUnit>| -> Vec<String> {
+        let pair = pair(old, Some(unit("b.js", "1", &[])));
+        let record = change.record(&pair, &diff_pair(&pair, ScopeMask::all(), 0));
+        record
+            .unwrap()
+            .old
+            .iter()
+            .map(|finding| finding.id.to_string())
+            .collect()
+    };
+    assert_eq!(ids(None), ["x::script"]);
+    // A file that kept its name is held against itself alone.
+    assert_eq!(ids(Some(kept())), ["x::kept"]);
 }
 
 /// A release changes its version and its signature's date; neither is news.

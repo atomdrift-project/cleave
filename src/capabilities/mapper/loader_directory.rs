@@ -17,6 +17,7 @@ use crate::capabilities::precision::{
 };
 #[cfg(feature = "lint")]
 use crate::capabilities::validation::{find_redundant_explicit_defaults, find_should_use_defaults};
+use crate::compiled_rules::SkippedFile;
 use crate::composite_rules::{CompositeTrait, Condition, Platform, TraitDefinition};
 use crate::validation_controls::ValidationIssues;
 use anyhow::{Context, Result};
@@ -25,32 +26,54 @@ use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Print the analysis-time warning for trait files this build could not parse.
+/// The validator an unknown field or type is reported under.
+pub(super) const UNKNOWN_FEATURE: &str = "unknown-rule-feature";
+
+/// Whether a trait file failed to parse only because it uses a field or type
+/// this build does not know. A condition is an untagged enum, for which serde
+/// says no more than that no variant matched.
+fn names_unknown_feature(error: &str) -> bool {
+    [
+        "unknown field",
+        "unknown variant",
+        "did not match any variant",
+    ]
+    .iter()
+    .any(|message| error.contains(message))
+}
+
+/// Say at analysis time which trait files were left out. The rest still load
+/// and run.
 ///
-/// Unparseable files are fatal under `cleave validate` but only a warning here
-/// (forward compatibility — a rule pack using newer condition fields must not
-/// brick an older build): the remaining rules still load and run, and the
-/// skipped ones simply don't fire until the tool is upgraded.
-fn warn_unparseable_traits(parse_errors: &[String]) {
-    if parse_errors.is_empty() {
+/// A malformed file is a fault in the rules, and is printed. One that uses a
+/// feature this build does not know is what every rule pack becomes once the
+/// language moves on; the user can do nothing about it on each run, so it is
+/// only logged, and `cleave validate` reports it.
+fn report_skipped(skipped: &[SkippedFile]) {
+    let (unknown, malformed): (Vec<_>, Vec<_>) = skipped.iter().partition(|file| file.unknown);
+    if !unknown.is_empty() {
+        tracing::info!(
+            skipped_files = unknown.len(),
+            "skipped trait files: they use rule features this build does not know"
+        );
+        for file in unknown {
+            tracing::debug!(error = %file.error, "skipped trait file");
+        }
+    }
+    if malformed.is_empty() {
         return;
     }
-    let prog = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "cleave".to_string());
     tracing::warn!(
-        skipped_files = parse_errors.len(),
-        "skipped trait file(s) this build of {prog} could not parse"
+        skipped_files = malformed.len(),
+        "skipped trait files: they are malformed"
     );
     eprintln!(
-        "\n\u{26a0}\u{fe0f}  WARNING: skipped {} trait file(s) this build of {prog} could not parse; \
-         their rules will not run.\n   If they use newer rule features, upgrade {prog} \
-         to the latest version.\n",
-        parse_errors.len()
+        "\n\u{26a0}\u{fe0f}  WARNING: skipped {} trait file(s) that could not be parsed; \
+         their rules will not run.\n",
+        malformed.len()
     );
-    for error in parse_errors {
-        eprintln!("   {error}");
+    for file in malformed {
+        eprintln!("   {}", file.error);
     }
     eprintln!();
 }
@@ -109,6 +132,13 @@ pub(super) struct MergedRules {
     /// Rule id to the file that defines it, for traits and composites alike.
     #[cfg_attr(not(feature = "lint"), allow(dead_code))]
     pub(super) rule_source_files: HashMap<String, String>,
+}
+
+/// The directory that prefixes the ids of the rules in `path`, or `None` at
+/// the root: `traits/credential/java/traits.yaml` gives `credential/java`.
+fn id_prefix(path: &Path, dir_path: &Path) -> Option<String> {
+    let dir = path.strip_prefix(dir_path).ok()?.parent()?;
+    Some(dir.to_string_lossy().replace('\\', "/")).filter(|dir| !dir.is_empty())
 }
 
 /// One parsed trait file, with its position in load order and the warnings
@@ -177,7 +207,7 @@ fn parse_trait_files(
     sources: &crate::rule_sources::RuleSources,
     yaml_files: &[PathBuf],
     dir_path: &Path,
-) -> Vec<Result<ParsedFile>> {
+) -> Vec<Result<ParsedFile, SkippedFile>> {
     // Load all YAML files in parallel, preserving path for prefix calculation
     // Use indexed_map to preserve sorted order
     tracing::trace!("Parsing YAML files in parallel");
@@ -185,9 +215,21 @@ fn parse_trait_files(
         .par_iter()
         .enumerate()
         .map(|(idx, path)| {
-            let bytes = &sources
-                .file(path.strip_prefix(dir_path)?)
-                .with_context(|| format!("Missing snapshotted trait {}", path.display()))?
+            let skipped = |error: String, unknown: bool| SkippedFile {
+                dir: id_prefix(path, dir_path).unwrap_or_default(),
+                error,
+                unknown,
+            };
+            let bytes = &path
+                .strip_prefix(dir_path)
+                .ok()
+                .and_then(|relative| sources.file(relative))
+                .ok_or_else(|| {
+                    skipped(
+                        format!("Missing snapshotted trait {}", path.display()),
+                        false,
+                    )
+                })?
                 .bytes;
             let content = String::from_utf8_lossy(bytes);
 
@@ -195,12 +237,11 @@ fn parse_trait_files(
             let yaml_warnings = super::helpers::check_yaml_patterns(&content, path);
 
             let mappings: TraitMappings = crate::yaml::from_str(&content).map_err(|e| {
-                // Enhance YAML parsing errors with context and suggestions
-                let enhanced = enhance_yaml_error(&e.into(), path, &content);
-                anyhow::anyhow!("{}", enhanced)
+                let unknown = names_unknown_feature(&e.to_string());
+                skipped(enhance_yaml_error(&e.into(), path, &content), unknown)
             })?;
 
-            Ok::<_, anyhow::Error>((idx, path.clone(), mappings, yaml_warnings))
+            Ok::<_, SkippedFile>((idx, path.clone(), mappings, yaml_warnings))
         })
         .collect();
 
@@ -218,13 +259,13 @@ fn parse_trait_files(
 /// warning the files raise along the way.
 ///
 /// Returns the merged rules, the warnings, and the files that failed to
-/// parse, already rendered for display.
+/// parse.
 fn merge_trait_files(
-    parsed: Vec<Result<ParsedFile>>,
+    parsed: Vec<Result<ParsedFile, SkippedFile>>,
     dir_path: &Path,
     enable_full_validation: bool,
     enable_precision_scoring: bool,
-) -> Result<(MergedRules, ValidationIssues, Vec<String>)> {
+) -> Result<(MergedRules, ValidationIssues, Vec<SkippedFile>)> {
     // Merge all results, collecting errors to report all at once
     tracing::trace!("Merging trait definitions and composite rules");
 
@@ -234,7 +275,7 @@ fn merge_trait_files(
     // once. The ordered pass below then does only what does: id conflicts
     // and the maps, replaying each file's warnings and first error at the
     // point the serial merge produced them.
-    let prepared: Vec<Result<PreparedFile>> = parsed
+    let prepared: Vec<Result<PreparedFile, SkippedFile>> = parsed
         .into_par_iter()
         .map(|result| {
             result.map(|(_idx, path, mappings, yaml_warnings)| {
@@ -262,14 +303,16 @@ fn merge_trait_files(
     let mut trait_source_files: HashMap<String, String> = HashMap::with_capacity(n_traits); // trait_id -> file_path
     let mut rule_source_files: HashMap<String, String> = HashMap::with_capacity(n_traits + n_rules); // rule_id -> file_path
     let mut warnings = crate::validation_controls::ValidationIssues::new();
-    let mut parse_errors: Vec<String> = Vec::new();
+    let mut skipped: Vec<SkippedFile> = Vec::new();
 
     for result in prepared {
         let file = match result {
             Ok(file) => file,
-            Err(e) => {
-                // Format error with full chain (includes filename from context)
-                parse_errors.push(format!("{:#}", e));
+            Err(file) => {
+                if file.unknown {
+                    warnings.push_id(UNKNOWN_FEATURE, file.error.clone());
+                }
+                skipped.push(file);
                 continue;
             }
         };
@@ -435,7 +478,7 @@ fn merge_trait_files(
             rule_source_files,
         },
         warnings,
-        parse_errors,
+        skipped,
     ))
 }
 
@@ -562,29 +605,31 @@ fn score_precision(
 }
 
 /// Print what the load found and fail it on any problem at or above the
-/// fatal severity, or on any file that failed to parse.
+/// fatal severity, or on any malformed file. A file that uses a feature this
+/// build does not know is among `warnings`, as [`UNKNOWN_FEATURE`].
 fn report_validation(
     warnings: &mut ValidationIssues,
-    parse_errors: &[String],
+    skipped: &[SkippedFile],
     enable_full_validation: bool,
 ) -> Result<()> {
-    // Unparseable files are fatal during validation but only a warning at
-    // analysis time (forward compatibility — see the else branch).
-    if !parse_errors.is_empty() {
-        if enable_full_validation {
-            // Authoring/validation: an unparseable file is a hard error so
-            // typos and malformed rules never ship.
-            eprintln!(
-                "\n❌ ERROR: {} YAML parsing error(s) found:\n",
-                parse_errors.len()
-            );
-            for error in parse_errors {
-                eprintln!("   {}", error);
-            }
-            eprintln!("\n   Fix these issues in the YAML files before continuing.\n");
-        } else {
-            warn_unparseable_traits(parse_errors);
+    let malformed: Vec<&str> = skipped
+        .iter()
+        .filter(|file| !file.unknown)
+        .map(|file| file.error.as_str())
+        .collect();
+    if !enable_full_validation {
+        report_skipped(skipped);
+    } else if !malformed.is_empty() {
+        // Authoring/validation: a malformed file is a hard error so that it
+        // never ships.
+        eprintln!(
+            "\n❌ ERROR: {} YAML parsing error(s) found:\n",
+            malformed.len()
+        );
+        for error in &malformed {
+            eprintln!("   {error}");
         }
+        eprintln!("\n   Fix these issues in the YAML files before continuing.\n");
     }
 
     // `--exclude` is the only switch that silences a validator; drop those
@@ -594,7 +639,7 @@ fn report_validation(
     // One axis decides pass/fail: severity. `validate` rejects any problem;
     // `validate --soft` rejects only Hard ones — those mean a rule won't load
     // or won't fire (detection lost or wrong). Soft problems are still
-    // reported, just not fatal under --soft. Unparseable YAML is always Hard
+    // reported, just not fatal under --soft. Malformed YAML is always Hard
     // (printed above); invalid/unknown file types and uncompilable regex are
     // handled earlier and bail before reaching here.
     let threshold = crate::validation_controls::fatal_severity_threshold();
@@ -615,10 +660,10 @@ fn report_validation(
 
     // Bail only on problems that meet the threshold. Parse errors are Hard, so
     // they fail in both `validate` and `validate --soft`.
-    if enable_full_validation && (fatal_warnings > 0 || !parse_errors.is_empty()) {
+    if enable_full_validation && (fatal_warnings > 0 || !malformed.is_empty()) {
         eprintln!("\n==> Fix all validation errors before continuing.\n");
         let mut details = Vec::new();
-        for e in parse_errors {
+        for e in &malformed {
             details.push(format!("parse error: {e}"));
         }
         for issue in warnings.iter().filter(|w| w.severity >= threshold) {
@@ -642,7 +687,7 @@ fn save_mapper_cache(
     cache_path: &Path,
     dir_path: &Path,
     mapper: &super::CapabilityMapper,
-    parse_errors: &[String],
+    skipped: &[SkippedFile],
 ) {
     let started = std::time::Instant::now();
     let tables = super::tables::Tables::of(mapper)
@@ -661,8 +706,8 @@ fn save_mapper_cache(
         crate::compiled_rules::RuleParts {
             traits,
             composites,
-            drift: mapper.rules.drift(),
-            parse_errors,
+            diff_rules: mapper.rules.diff_rules(),
+            skipped,
         },
         "",
         None,
@@ -759,14 +804,7 @@ fn prepare_trait_file(
         rules: Vec::with_capacity(mappings.composite_rules.len()),
         rule_parsing_warnings: Vec::new(),
     };
-    // Calculate the prefix from the directory path relative to traits/
-    // e.g., traits/credential/java/traits.yaml -> credential/java
-    let trait_prefix = path
-        .strip_prefix(dir_path)
-        .ok()
-        .and_then(|p| p.parent())
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .filter(|s| !s.is_empty());
+    let trait_prefix = id_prefix(path, dir_path);
 
     // Per-file: check for values that should use defaults, and values redundant with defaults
     #[cfg(feature = "lint")]
@@ -1178,11 +1216,11 @@ impl super::CapabilityMapper {
             load_started,
         )?;
 
-        let parse_errors = set.parse_errors;
-        let mapper = Self::from_loaded_rules(set.traits, set.composites, set.drift, dir_path);
+        let skipped = set.skipped;
+        let mapper = Self::from_loaded_rules(set.traits, set.composites, set.diff_rules, dir_path);
         // Save to cache for future runs (only if not in validation mode)
         if use_cache && let Ok(cache_path) = crate::cache::mapper_cache_path_for(dir_path) {
-            save_mapper_cache(&cache_path, dir_path, &mapper, &parse_errors);
+            save_mapper_cache(&cache_path, dir_path, &mapper, &skipped);
         }
         Ok(mapper)
     }
@@ -1241,7 +1279,7 @@ impl super::CapabilityMapper {
         let parse_ms = parse_started.elapsed().as_millis();
         let prepare_started = std::time::Instant::now();
 
-        let (mut rules, mut warnings, parse_errors) = merge_trait_files(
+        let (mut rules, mut warnings, skipped) = merge_trait_files(
             parsed,
             dir_path,
             enable_full_validation,
@@ -1274,6 +1312,7 @@ impl super::CapabilityMapper {
                 dir_path,
                 &yaml_files,
                 &rules,
+                &skipped,
                 enable_full_validation,
                 &mut warnings,
             );
@@ -1284,10 +1323,10 @@ impl super::CapabilityMapper {
             "trait lint complete"
         );
 
-        report_validation(&mut warnings, &parse_errors, enable_full_validation)?;
+        report_validation(&mut warnings, &skipped, enable_full_validation)?;
         if enable_full_validation
             && warnings.is_empty()
-            && parse_errors.is_empty()
+            && skipped.is_empty()
             && let Some(mark) = clean_mark
         {
             mark.set_if_unchanged(dir_path);
@@ -1300,7 +1339,7 @@ impl super::CapabilityMapper {
         } = rules;
         // Pruned before the snapshot is saved, so a cache hit need not prune.
         super::drop_unreferenced_support_rules(&mut trait_definitions, &composite_rules);
-        let drift = crate::capabilities::drift::DriftRules::take(
+        let diff_rules = crate::capabilities::diff_rules::DiffRules::take(
             &mut trait_definitions,
             &mut composite_rules,
         );
@@ -1308,8 +1347,8 @@ impl super::CapabilityMapper {
         Ok(crate::compiled_rules::RuleSet {
             traits: trait_definitions,
             composites: composite_rules,
-            drift,
-            parse_errors,
+            diff_rules,
+            skipped,
         })
     }
 
@@ -1384,8 +1423,8 @@ impl super::CapabilityMapper {
         // The one piece of real state it rebuilt is the `not:` exceptions'
         // pre-lowered memo (#[serde(skip)]), which is cheap string work.
         // The rule set is missing whatever the producing load could not
-        // parse, so say so on every load, not just the one that compiled them.
-        warn_unparseable_traits(&set.parse_errors);
+        // parse, so say what that load said.
+        report_skipped(&set.skipped);
         for trait_def in &mut set.traits {
             if let Some(ref mut exceptions) = trait_def.not {
                 for exc in exceptions.iter_mut() {
@@ -1395,7 +1434,7 @@ impl super::CapabilityMapper {
         }
         let _ = crate::cache::save_rule_stats(set.traits.len(), set.composites.len());
         let assembled = std::time::Instant::now();
-        let mapper = Self::from_loaded_rules(set.traits, set.composites, set.drift, dir_path);
+        let mapper = Self::from_loaded_rules(set.traits, set.composites, set.diff_rules, dir_path);
         match tables {
             Ok(Some(tables)) => {
                 let seeding = std::time::Instant::now();
@@ -1420,7 +1459,7 @@ impl super::CapabilityMapper {
 
     /// A mapper over `set`, as a load of compiled rules builds it.
     pub(crate) fn from_rule_set(set: crate::compiled_rules::RuleSet, dir_path: &Path) -> Self {
-        Self::from_loaded_rules(set.traits, set.composites, set.drift, dir_path)
+        Self::from_loaded_rules(set.traits, set.composites, set.diff_rules, dir_path)
     }
 
     /// Build the mapper over a finished rule set. The match indexes build
@@ -1429,7 +1468,7 @@ impl super::CapabilityMapper {
     fn from_loaded_rules(
         trait_definitions: Vec<TraitDefinition>,
         mut composite_rules: Vec<CompositeTrait>,
-        drift: crate::capabilities::drift::DriftRules,
+        diff_rules: crate::capabilities::diff_rules::DiffRules,
         dir_path: &Path,
     ) -> Self {
         let trait_id_map: super::TraitIdMap = trait_definitions
@@ -1439,7 +1478,8 @@ impl super::CapabilityMapper {
             .collect();
         link_composites(&mut composite_rules, &trait_id_map);
         Self::from_store(
-            super::store::RuleStore::new(trait_definitions, composite_rules).with_drift(drift),
+            super::store::RuleStore::new(trait_definitions, composite_rules)
+                .with_diff_rules(diff_rules),
             trait_id_map,
             dir_path,
         )
@@ -1485,7 +1525,7 @@ impl super::CapabilityMapper {
             composite_index,
             composite_count,
         } = selected;
-        warn_unparseable_traits(&set.parse_errors);
+        report_skipped(&set.skipped);
         let mut traits = set.traits;
         let mut composites = set.composites;
         for trait_def in &mut traits {

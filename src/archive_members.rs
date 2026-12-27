@@ -105,7 +105,8 @@ impl ArchiveMembers {
     }
 
     /// The members' paths, in no order. A tar too large to hold lists none.
-    pub(crate) fn names(&self) -> Vec<String> {
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
         match &self.0 {
             Store::Tar(held) => held.keys().cloned().collect(),
             Store::Zip(zip) => zip

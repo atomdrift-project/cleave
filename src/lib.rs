@@ -211,11 +211,10 @@ pub use types::binary::StringInfo;
 pub use types::code_structure::{BinaryProperties, SourceCodeMetrics};
 pub use types::core::{AnalysisReport, Criticality, TargetInfo};
 pub use types::diff::{
-    Changed, DiffReportV1, DiffSummary, FileDiffEntry, FileStatus, KvChange, MetricChange,
+    Changed, DiffReportV1, DiffSummary, FileDiffEntry, FileStatus, KvChange, MetricChange, Release,
     ScopeDiff, ScopeDiffs, ScopeRocs, SectionChange, StringChange, SymbolChange, SymbolKind,
-    TraitChange,
+    TraitChange, Unit,
 };
-pub use types::drift::{Drift, FileDrift, Release, Unit};
 pub use types::traits_findings::{Evidence, Finding, FindingKind, Trait, TraitKind};
 
 // Re-export cache management functions

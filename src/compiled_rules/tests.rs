@@ -80,8 +80,19 @@ fn defined_in_is_stored_relative_and_joined_to_the_readers_root() {
             defined_in: "/traits/objectives/impact/msdos.yaml".into(),
             ..Default::default()
         }],
-        drift: Default::default(),
-        parse_errors: vec!["objectives/broken.yaml: bad".into()],
+        diff_rules: Default::default(),
+        skipped: vec![
+            SkippedFile {
+                dir: "objectives".into(),
+                error: "objectives/broken.yaml: bad".into(),
+                unknown: false,
+            },
+            SkippedFile {
+                dir: "objectives".into(),
+                error: "objectives/newer.yaml: unknown field".into(),
+                unknown: true,
+            },
+        ],
     };
     let (_dir, path) = write_tmp(&set, Path::new("/traits"));
     let compiled = CompiledRules::open(&path).unwrap();
@@ -96,7 +107,7 @@ fn defined_in_is_stored_relative_and_joined_to_the_readers_root() {
         loaded.composites[0].defined_in,
         Path::new("/elsewhere/objectives/impact/msdos.yaml")
     );
-    assert_eq!(loaded.parse_errors, set.parse_errors);
+    assert_eq!(loaded.skipped, set.skipped);
 }
 
 /// Loaded rules must regain the runtime YARA state serde omits; otherwise
@@ -127,8 +138,8 @@ fn loading_restores_yara_runtime_state() {
     let set = RuleSet {
         traits: vec![atomic],
         composites: vec![composite],
-        drift: Default::default(),
-        parse_errors: Vec::new(),
+        diff_rules: Default::default(),
+        skipped: Vec::new(),
     };
     let (_dir, path) = write_tmp(&set, Path::new("/traits"));
     let loaded = CompiledRules::open(&path)
@@ -229,7 +240,7 @@ fn compiled_output_matches_the_recorded_version() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.join("tests/fixtures/compiled_rules");
     let set = crate::capabilities::CapabilityMapper::compile(&root).unwrap();
-    assert!(set.parse_errors.is_empty(), "{:?}", set.parse_errors);
+    assert!(set.skipped.is_empty(), "{:?}", set.skipped);
     assert!(!set.traits.is_empty() && !set.composites.is_empty());
     let tables = crate::capabilities::RuleTables::of(
         &crate::capabilities::CapabilityMapper::from_rule_set(set.clone(), &root),

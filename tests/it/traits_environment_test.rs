@@ -3,9 +3,10 @@
 //!
 //! Most of this suite asserts real detections from the *installed* traits
 //! checkout — developer-mutable data that usually lives in a separate repo. At
-//! analysis time a trait file cleave cannot parse is only a warning (forward
-//! compatibility: a newer rule pack must not brick an older build), so a single
-//! mid-edit YAML there silently removes every rule in that file. The visible
+//! analysis time a trait file cleave cannot parse is only a warning, and one that
+//! uses a rule feature this build does not know only a log line (a newer rule
+//! pack must not brick an older build), so a single mid-edit YAML there quietly
+//! removes every rule in that file. The visible
 //! result is a few dozen scattered "expected finding X, got none" failures
 //! across unrelated modules, with nothing pointing at the cause.
 //!
@@ -14,9 +15,9 @@
 //! symptoms, not regressions.
 #![allow(clippy::expect_used, clippy::panic)]
 
-/// Marker text from the loader's forward-compatibility warning
+/// What the loader logs of the files it leaves out, whatever the reason
 /// (`capabilities::mapper::loader_directory`).
-const SKIPPED_MARKER: &str = "could not parse";
+const SKIPPED_MARKER: &str = "skipped trait file";
 
 #[test]
 fn installed_traits_all_parse() {
@@ -30,7 +31,10 @@ fn installed_traits_all_parse() {
         .expect("write probe file");
 
     let output = assert_cmd::cargo_bin_cmd!("cleave")
-        .env("RUST_LOG", "error")
+        .env(
+            "RUST_LOG",
+            "cleave::capabilities::mapper::loader_directory=debug",
+        )
         .env("CLEAVE_SKIP_YARA", "1")
         .args([
             "--json",

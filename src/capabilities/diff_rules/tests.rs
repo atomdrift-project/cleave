@@ -1,7 +1,6 @@
 use super::*;
 use crate::capabilities::CapabilityMapper;
-use crate::composite_rules::{FileType, Platform};
-use crate::types::{AnalysisReport, TargetInfo};
+use crate::types::TargetInfo;
 
 /// Ordinary traits on both sides of every test: two HTTP clients in one
 /// directory, a launch, and an obfuscation.
@@ -45,19 +44,29 @@ fn finding(id: &str) -> Finding {
     }
 }
 
+fn javascript() -> AnalysisReport {
+    AnalysisReport::new(TargetInfo {
+        file_type: "javascript".to_owned(),
+        ..TargetInfo::default()
+    })
+}
+
 /// What `rules` find when a file goes from the findings `old` to `new`.
 fn judged(rules: &str, old: &[&str], new: &[&str], delta: &serde_json::Value) -> Vec<String> {
     let (_dir, mapper) = mapper(rules);
     let side = |ids: &[&str]| ids.iter().map(|id| finding(id)).collect::<Vec<_>>();
-    let mut report = AnalysisReport::new(TargetInfo::default());
+    let mut report = javascript();
     report.values_tree = Some(Box::new(serde_json::json!({ "delta": delta })));
     let (old, new) = (side(old), side(new));
-    let (old, new) = (visible(&old), visible(&new));
-    let ctx = context(&report, FileType::JavaScript, &[Platform::All], &old, &new);
+    let record = Record {
+        report,
+        old: visible(&old),
+        new: visible(&new),
+    };
     mapper
         .rules
-        .drift()
-        .evaluate(&ctx)
+        .diff_rules()
+        .evaluate(&record.context())
         .into_iter()
         .map(|f| format!("{}={:?}", f.id.rsplit_once("::").unwrap().1, f.crit))
         .collect()
@@ -97,6 +106,54 @@ fn a_file_gains_what_only_its_new_side_matches() {
     assert!(judged(GAINS, &[FETCH], &[FETCH], &none).is_empty());
 }
 
+/// Files are paired by path, so a renamed one is a removal and an addition.
+#[test]
+fn a_renamed_file_gains_only_what_the_removed_ones_lacked() {
+    const PLAIN: &str = "const plain = 1;\nmodule.exports = plain;\n";
+    const FETCHES: &str = "const get = (u) => fetch(u);\nmodule.exports = get;\n";
+    let (_rules, mapper) = mapper(GAINS);
+    let mapper = std::sync::Arc::new(mapper);
+    let options = crate::AnalysisOptions {
+        yara: false,
+        ..Default::default()
+    };
+    let gained = |old: &[(&str, &str)], new: &[(&str, &str)]| {
+        let side = |files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                std::fs::write(dir.path().join(name), text).unwrap();
+            }
+            dir
+        };
+        let (old, new) = (side(old), side(new));
+        crate::diff::diff_paths_with_mapper(
+            old.path(),
+            new.path(),
+            &options,
+            crate::diff::ScopeMask::all(),
+            0,
+            &mapper,
+        )
+        .unwrap()
+        .diff
+        .unwrap()
+        .files
+        .iter()
+        .flat_map(|file| &file.findings)
+        .any(|finding| finding.id.ends_with("::gains-fetch"))
+    };
+    // Renamed, and edited on the way.
+    let edited = format!("{FETCHES}// build 2\n");
+    assert!(!gained(&[("a.js", FETCHES)], &[("b.js", &edited)]));
+    // Added to a package that keeps its own file, even one that fetches.
+    assert!(gained(
+        &[("a.js", FETCHES)],
+        &[("a.js", FETCHES), ("b.js", FETCHES)]
+    ));
+    // What was removed did not fetch.
+    assert!(gained(&[("a.js", PLAIN)], &[("b.js", FETCHES)]));
+}
+
 /// Swapping one client for another brings no new capability, so a directory
 /// gains nothing, though the rule itself is new.
 #[test]
@@ -110,19 +167,16 @@ fn a_directory_is_gained_only_when_nothing_in_it_was_there() {
 /// Without an old side to compare with, nothing is gained or lost.
 #[test]
 fn an_ordinary_context_gains_nothing() {
-    let report = AnalysisReport::new(TargetInfo::default());
     let findings = [finding(FETCH)];
-    let findings = visible(&findings);
-    let mut ctx = context(
-        &report,
-        FileType::JavaScript,
-        &[Platform::All],
-        &[],
-        &findings,
-    );
+    let record = Record {
+        report: javascript(),
+        old: Vec::new(),
+        new: visible(&findings),
+    };
+    let mut ctx = record.context();
     ctx.old_findings = None;
     let (_dir, mapper) = mapper(GAINS);
-    assert!(mapper.rules.drift().evaluate(&ctx).is_empty());
+    assert!(mapper.rules.diff_rules().evaluate(&ctx).is_empty());
 }
 
 /// `z-context` sorts after the rules that name it, so evaluating in load
@@ -163,10 +217,10 @@ composite_rules:
     );
 }
 
-/// What a rule reads makes it a drift rule, or citing one by id does. Naming
+/// What a rule reads makes it a diff rule, or citing one by id does. Naming
 /// a directory that holds one does not.
 #[test]
-fn the_loader_sets_drift_rules_apart_by_what_they_read() {
+fn the_loader_sets_diff_rules_apart_by_what_they_read() {
     const RULES: &str = r#"
 defaults: {for: [javascript], platforms: [all]}
 traits:
@@ -185,10 +239,13 @@ composite_rules:
     all: [{id: objectives/release}, {id: "micro-behaviors/net/http::fetch"}]
 "#;
     let (_dir, mapper) = mapper(RULES);
-    let drift = mapper.rules.drift();
+    let set_apart = mapper.rules.diff_rules();
     let ids = |rules: &[CompositeTrait]| rules.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
-    assert_eq!(drift.traits[0].id, "objectives/release::small");
-    assert_eq!(ids(&drift.composites), ["objectives/release::cites-small"]);
+    assert_eq!(set_apart.traits[0].id, "objectives/release::small");
+    assert_eq!(
+        ids(&set_apart.composites),
+        ["objectives/release::cites-small"]
+    );
     assert_eq!(
         ids(mapper.rules.all_composites()),
         ["objectives/release::ordinary"]
@@ -203,7 +260,7 @@ composite_rules:
 }
 
 #[test]
-fn a_drift_rule_is_told_what_it_cannot_read() {
+fn a_diff_rule_is_told_what_it_cannot_read() {
     fn problems_of(rules: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let mappings: crate::capabilities::models::TraitMappings =
@@ -231,7 +288,11 @@ fn a_drift_rule_is_told_what_it_cannot_read() {
             .collect();
         problems(&traits, &composites, |field| field == "text.lines")
             .into_iter()
-            .map(|(id, problem)| format!("{id}: {problem}\n"))
+            .map(|p| {
+                // Only a fact by a name not known here may be a newer build's.
+                assert_eq!(p.unknown, p.problem.starts_with("no such"), "{p:?}");
+                format!("{}: {}\n", p.id, p.problem)
+            })
             .collect()
     }
     let clean = "traits:\n  - {id: a, desc: d, if: {type: metrics, field: delta.growth.text.lines, min: 2}}\n";
@@ -273,7 +334,7 @@ fn a_drift_rule_is_told_what_it_cannot_read() {
 
 /// The compiled form carries the rules, their order and their files.
 #[test]
-fn compiled_rules_keep_drift_rules() {
+fn compiled_rules_keep_diff_rules() {
     let (dir, loaded) = mapper(GAINS);
     let set = CapabilityMapper::compile(dir.path()).unwrap();
     let file = dir.path().join("rules.compiled");
@@ -282,16 +343,16 @@ fn compiled_rules_keep_drift_rules() {
         .unwrap()
         .load(dir.path(), |_| true)
         .unwrap();
-    let shape = |rules: &DriftRules| {
+    let shape = |rules: &DiffRules| {
         rules
             .composites
             .iter()
             .map(|r| (r.id.clone(), r.defined_in.clone()))
             .collect::<Vec<_>>()
     };
-    assert_eq!(back.drift.composites.len(), 3);
-    assert_eq!(shape(&back.drift), shape(&set.drift));
-    assert_eq!(back.drift.rounds, loaded.rules.drift().rounds);
+    assert_eq!(back.diff_rules.composites.len(), 3);
+    assert_eq!(shape(&back.diff_rules), shape(&set.diff_rules));
+    assert_eq!(back.diff_rules.rounds, loaded.rules.diff_rules().rounds);
 }
 
 /// The trace says of each condition whether it held, and if not, why.
@@ -311,15 +372,18 @@ composite_rules:
     all: [{id: patch}, {gained: micro-behaviors/net/http}]
 "#;
     let (_dir, mapper) = mapper(RULES);
-    let mut report = AnalysisReport::new(TargetInfo::default());
+    let mut report = javascript();
     report.values_tree = Some(Box::new(serde_json::json!({"delta": {"unit": "minor"}})));
     let (old, new) = ([finding(AXIOS)], [finding(FETCH)]);
-    let (old, new) = (visible(&old), visible(&new));
-    let ctx = context(&report, FileType::JavaScript, &[Platform::All], &old, &new);
+    let record = Record {
+        report,
+        old: visible(&old),
+        new: visible(&new),
+    };
     let said: String = mapper
         .rules
-        .drift()
-        .trace(&ctx, "objectives/release")
+        .diff_rules()
+        .trace(&record.context(), "objectives/release")
         .iter()
         .map(|trace| trace.render("a.js"))
         .collect();

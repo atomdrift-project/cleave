@@ -129,6 +129,11 @@ pub(crate) fn extract_7z_from_data(
     let result = (|| -> Result<()> {
         let mut sz = SevenZReader::new(Cursor::new(data), size, Password::empty())
             .context("Failed to create 7z reader")?;
+        // Some valid empty archives contain a folder but no packed streams.
+        // sevenz-rust indexes the absent first stream during traversal.
+        if sz.archive().files.is_empty() {
+            return Ok(());
+        }
         sz.for_each_entries(|entry, reader| extract_7z_entry_safe(entry, reader, dest_dir, guard))
             .map_err(|e| anyhow::anyhow!(e))
             .context("Failed to extract 7z archive")

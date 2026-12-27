@@ -51,6 +51,14 @@ fn rar_extra_hints_do_not_displace_early_password_candidates() {
 }
 
 #[test]
+fn seven_zip_empty_archive_with_folder_does_not_panic() {
+    let bytes = include_bytes!("../../../../tests/fixtures/empty2.7z");
+    let dest = tempfile::tempdir().unwrap();
+    extract_7z_from_data(bytes, dest.path(), &ExtractionGuard::new(), &[]).unwrap();
+    assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn seven_zip_technical_listing_keeps_names_intact() {
     let out = "Listing archive: t.7z\n\n--\nPath = t.7z\nType = 7z\n\n----------\n\
             Path = d\nSize = 0\nPacked Size = 0\nAttributes = D drwxr-xr-x\n\n\

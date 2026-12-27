@@ -46,8 +46,9 @@ use std::path::{Path, PathBuf};
 /// use it, and the publisher withholds the file from both until they differ.
 // 2: the `tables` section. 3: every trait's id in the tables, so a load of
 // one file type's groups has the whole `TraitIdMap`. 4: a rule that states no
-// confidence gets 0.7, not 1.0.
-pub(crate) const COMPILED_VERSION: u32 = 4;
+// confidence gets 0.7, not 1.0. 5: diff rules and support for skipping unknown
+// rule features.
+pub(crate) const COMPILED_VERSION: u32 = 5;
 
 /// The compiled rules inside an installed feed directory.
 pub(crate) const COMPILED_FILE: &str = "rules.compiled";
@@ -108,9 +109,7 @@ struct Header {
     /// read only by a build whose derivations carry the same version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     derivations: Option<Derivations>,
-    /// The diff rules, whole. Absent when there are none, and from any file
-    /// written before they existed; a build that predates them ignores it, and
-    /// scans exactly as it did, so adding it changed no [`COMPILED_VERSION`].
+    /// The diff rules, whole. Absent when the ruleset has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diff_rules: Option<Range>,
 }

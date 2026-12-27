@@ -162,17 +162,22 @@ impl<'a> Change<'a> {
             architectures: None,
         });
         report.filefacts_metrics = Some(metrics);
-        report.values_tree = Some(Box::new(json!({
+        let old_identity = old.and_then(|old| old.identity.as_ref());
+        let new_identity = new.identity.as_ref();
+        let mut values = json!({
             "delta": {
                 "unit": self.release.unit.as_str(),
                 "status": status,
-                "identity": identity_changes(
-                    old.and_then(|old| old.identity.as_ref()),
-                    new.identity.as_ref(),
-                ),
+                "identity": identity_changes(old_identity, new_identity),
                 "values": moved,
             }
-        })));
+        });
+        for (side, identity) in [("old", old_identity), ("new", new_identity)] {
+            if let Some(version) = identity.and_then(|identity| identity.version.as_ref()) {
+                values["delta"][side] = json!({"identity": {"version": version.value}});
+            }
+        }
+        report.values_tree = Some(Box::new(values));
         Some(Record {
             report,
             old: match (old, self.removed.get(new.file_type.as_str())) {

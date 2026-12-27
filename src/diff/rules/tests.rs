@@ -35,13 +35,16 @@ fn facts(old: Option<DiffUnit>, new: DiffUnit) -> AnalysisReport {
 
 #[test]
 fn a_record_holds_every_fact_a_rule_may_name() {
+    let versioned = |sha, version, lines| {
+        let mut unit = unit("a.js", sha, &[("text.lines", lines), ("file.size", 4.0)]);
+        let mut identity = Identity::default();
+        identity.version = Some(filefacts::Claim::claimed(version, "test"));
+        unit.identity = Some(identity);
+        unit
+    };
     let report = facts(
-        Some(unit(
-            "a.js",
-            "1",
-            &[("text.lines", 10.0), ("file.size", 4.0)],
-        )),
-        unit("a.js", "2", &[("text.lines", 25.0), ("file.size", 4.0)]),
+        Some(versioned("1", "5.4.5", 10.0)),
+        versioned("2", "5.6.0", 25.0),
     );
     let metrics = report.filefacts_metrics.as_ref().unwrap();
     for name in crate::capabilities::diff_rules::METRICS {
@@ -56,11 +59,14 @@ fn a_record_holds_every_fact_a_rule_may_name() {
     );
     let values = report.values_tree.as_ref().unwrap();
     for name in crate::capabilities::diff_rules::VALUES {
-        let key = name.strip_prefix("delta.").unwrap();
-        assert!(!values["delta"][key].is_null(), "{name} is not recorded");
+        let pointer = format!("/{}", name.replace('.', "/"));
+        assert!(values.pointer(&pointer).is_some(), "{name} is not recorded");
     }
     assert_eq!(values["delta"]["unit"], "minor");
     assert_eq!(values["delta"]["status"], "changed");
+    assert_eq!(values["delta"]["identity"], json!([]));
+    assert_eq!(values["delta"]["old"]["identity"]["version"], "5.4.5");
+    assert_eq!(values["delta"]["new"]["identity"]["version"], "5.6.0");
 }
 
 #[test]
@@ -72,10 +78,10 @@ fn an_added_file_has_no_old_measurements() {
             .keys()
             .any(|k| k.starts_with(OLD) || k.starts_with(GROWTH))
     );
-    assert_eq!(
-        report.values_tree.as_ref().unwrap()["delta"]["status"],
-        "added"
-    );
+    let values = report.values_tree.as_ref().unwrap();
+    assert_eq!(values["delta"]["status"], "added");
+    assert!(values.pointer("/delta/old/identity/version").is_none());
+    assert!(values.pointer("/delta/new/identity/version").is_none());
 }
 
 #[test]

@@ -59,6 +59,8 @@ pub(crate) const VALUES: &[&str] = &[
     "delta.unit",
     "delta.status",
     "delta.identity",
+    "delta.old.identity.version",
+    "delta.new.identity.version",
     "delta.values",
 ];
 

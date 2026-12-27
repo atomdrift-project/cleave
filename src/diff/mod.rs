@@ -244,13 +244,47 @@ fn diff_report(
     limit_changes: usize,
     mapper: &crate::CapabilityMapper,
 ) -> Result<AnalysisReport> {
+    let compared = compare(old, new, analyze, scope_mask, limit_changes)?;
+    Ok(finish_diff(old, new, compared, mapper))
+}
+
+/// Compare two files or archives whose original analysis reports are already in memory.
+///
+/// # Errors
+/// When the shared rules cannot be loaded.
+pub fn diff_reports(
+    old: (&Path, &AnalysisReport),
+    new: (&Path, &AnalysisReport),
+    scope_mask: ScopeMask,
+    limit_changes: usize,
+) -> Result<AnalysisReport> {
+    let mapper = crate::shared_resources::capability_mapper()?;
+    let (old_path, old_report) = old;
+    let (new_path, new_report) = new;
+    let compared = compare_units(
+        old_path,
+        new_path,
+        units_from_report(old_report, ROOT),
+        units_from_report(new_report, ROOT),
+        scope_mask,
+        limit_changes,
+    );
+    Ok(finish_diff(old_path, new_path, compared, &mapper))
+}
+
+fn finish_diff(
+    old: &Path,
+    new: &Path,
+    compared: Compared,
+    mapper: &crate::CapabilityMapper,
+) -> AnalysisReport {
     let Compared {
         pairs,
         mut entries,
         summary,
         scopes,
         release,
-    } = compare(old, new, analyze, scope_mask, limit_changes)?;
+    } = compared;
     rules::evaluate(
         mapper.rules.diff_rules(),
         &pairs,
@@ -271,7 +305,7 @@ fn diff_report(
 
     let old_root = old.display().to_string();
     let new_root = new.display().to_string();
-    Ok(build_envelope(
+    build_envelope(
         &old_root,
         &new_root,
         DiffReportV1 {
@@ -282,7 +316,7 @@ fn diff_report(
             scopes,
             files: visible_files,
         },
-    ))
+    )
 }
 
 /// Why each of the rules `ids` about a difference does or does not fire
@@ -351,7 +385,7 @@ fn compare(
     let archive_pair = canonical_root
         && crate::analyzers::detect_file_type(old).is_ok_and(|kind| kind.is_archive())
         && crate::analyzers::detect_file_type(new).is_ok_and(|kind| kind.is_archive());
-    let (mut old_units, mut new_units) = if archive_pair {
+    let (old_units, new_units) = if archive_pair {
         (
             collect_units(old, analyze, canonical_root)?,
             collect_units(new, analyze, canonical_root)?,
@@ -364,6 +398,24 @@ fn compare(
         (old_units?, new_units?)
     };
 
+    Ok(compare_units(
+        old,
+        new,
+        old_units,
+        new_units,
+        scope_mask,
+        limit_changes,
+    ))
+}
+
+fn compare_units(
+    old: &Path,
+    new: &Path,
+    mut old_units: Vec<DiffUnit>,
+    mut new_units: Vec<DiffUnit>,
+    scope_mask: ScopeMask,
+    limit_changes: usize,
+) -> Compared {
     // Release archives conventionally wrap every member in a versioned root
     // directory (`openx-2.8.9/…` → `openx-2.8.10/…`). Pair those roots before
     // computing scopes. Repairing remove/add pairs after the diff is too late:
@@ -397,13 +449,13 @@ fn compare(
     summary.overall_roc = mean_nonempty_rocs(&summary.scope_roc, &scopes);
 
     let release = declared_release(&pairs, old, new);
-    Ok(Compared {
+    Compared {
         pairs,
         entries: file_diffs,
         summary,
         scopes,
         release,
-    })
+    }
 }
 
 /// How large a change the two sides say this is: by the version each one's

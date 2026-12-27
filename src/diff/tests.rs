@@ -299,7 +299,7 @@ fn aggregate_trait_cap_keeps_high_signal_from_later_files() {
         ),
     ];
 
-    let scopes = aggregate_scopes(&entries, ScopeMask::all(), DEFAULT_LIMIT_CHANGES);
+    let scopes = aggregate_scopes(&entries, ScopeMask::all(), DEFAULT_LIMIT_CHANGES, true);
     let traits = scopes.traits.unwrap();
     assert_eq!(traits.added.len(), DEFAULT_LIMIT_CHANGES);
     assert!(traits.truncated);

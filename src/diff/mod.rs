@@ -148,6 +148,7 @@ impl Default for ScopeMask {
 /// File size is not stored here separately — the analyze pipeline writes
 /// it to `metrics.file.size`, so it flows through with the rest of the
 /// metrics scope.
+#[derive(Debug)]
 pub(crate) struct DiffUnit {
     pub(crate) path: String,
     pub(crate) file_type: String,
@@ -248,13 +249,33 @@ fn diff_report(
     Ok(finish_diff(old, new, compared, mapper))
 }
 
-/// Compare two files or archives whose original analysis reports are already in memory.
+/// The fields needed to compare a scanned file or archive.
+#[derive(Debug)]
+pub struct DiffInput(Vec<DiffUnit>);
+
+impl DiffInput {
+    /// Project a raw analysis report before classification consumes it.
+    #[must_use]
+    pub fn from_report(report: &AnalysisReport) -> Self {
+        Self(units_from_report(report, ROOT))
+    }
+
+    /// Digest of the scanned artifact at the root of this report.
+    #[must_use]
+    pub fn sha256(&self) -> &str {
+        &self.0[0].sha
+    }
+}
+
+/// Compare two files or archives without scanning either again.
+/// Keep per-file changes and aggregate weights for the rules and patch.
+/// The aggregate record omits a second copy of every changed item.
 ///
 /// # Errors
 /// When the shared rules cannot be loaded.
 pub fn diff_reports(
     old: (&Path, &AnalysisReport),
-    new: (&Path, &AnalysisReport),
+    new: (&Path, DiffInput),
     scope_mask: ScopeMask,
     limit_changes: usize,
 ) -> Result<AnalysisReport> {
@@ -265,9 +286,10 @@ pub fn diff_reports(
         old_path,
         new_path,
         units_from_report(old_report, ROOT),
-        units_from_report(new_report, ROOT),
+        new_report.0,
         scope_mask,
         limit_changes,
+        false,
     );
     Ok(finish_diff(old_path, new_path, compared, &mapper))
 }
@@ -405,6 +427,7 @@ fn compare(
         new_units,
         scope_mask,
         limit_changes,
+        true,
     ))
 }
 
@@ -415,6 +438,7 @@ fn compare_units(
     mut new_units: Vec<DiffUnit>,
     scope_mask: ScopeMask,
     limit_changes: usize,
+    aggregate_items: bool,
 ) -> Compared {
     // Release archives conventionally wrap every member in a versioned root
     // directory (`openx-2.8.9/…` → `openx-2.8.10/…`). Pair those roots before
@@ -442,7 +466,7 @@ fn compare_units(
         }
     }
 
-    let scopes = aggregate_scopes(&file_diffs, scope_mask, limit_changes);
+    let scopes = aggregate_scopes(&file_diffs, scope_mask, limit_changes, aggregate_items);
     for scope in Scope::ALL {
         summary.scope_roc.set(scope, scopes.view(scope).roc);
     }
@@ -920,7 +944,6 @@ fn diff_pair(pair: &UnitPair, mask: ScopeMask, limit: usize) -> FileDiffEntry {
             .iter()
             .chain(&new.findings)
             .any(|finding| finding.crit == crate::types::Criticality::Hostile);
-    let old_formula = side_formula(&old.findings);
     let new_formula = match resolved {
         FileStatus::Added | FileStatus::Changed => side_formula(&new.findings),
         FileStatus::Unchanged if unchanged_hostile => side_formula(&new.findings),
@@ -928,8 +951,8 @@ fn diff_pair(pair: &UnitPair, mask: ScopeMask, limit: usize) -> FileDiffEntry {
         _ => None,
     };
     let old_formula = match resolved {
-        FileStatus::Removed | FileStatus::Changed => old_formula,
-        FileStatus::Unchanged if unchanged_hostile => old_formula,
+        FileStatus::Removed | FileStatus::Changed => side_formula(&old.findings),
+        FileStatus::Unchanged if unchanged_hostile => side_formula(&old.findings),
         _ => None,
     };
 
@@ -975,9 +998,15 @@ fn visible_diff_file(file: &FileDiffEntry) -> bool {
 ///
 /// The aggregated lists are re-truncated to `limit` so output size stays
 /// bounded even when many files each contribute a few changes.
-fn aggregate_scopes(files: &[FileDiffEntry], mask: ScopeMask, limit: usize) -> ScopeDiffs {
+fn aggregate_scopes(
+    files: &[FileDiffEntry],
+    mask: ScopeMask,
+    limit: usize,
+    items: bool,
+) -> ScopeDiffs {
     fn pool<T: Clone>(
         files: &[FileDiffEntry],
+        items: bool,
         get: impl Fn(&ScopeDiffs) -> Option<&ScopeDiff<T>>,
     ) -> Option<ScopeDiff<T>> {
         let mut out = ScopeDiff::<T>::default();
@@ -985,9 +1014,11 @@ fn aggregate_scopes(files: &[FileDiffEntry], mask: ScopeMask, limit: usize) -> S
         for f in files {
             if let Some(s) = get(&f.scopes) {
                 any = true;
-                out.added.extend(s.added.iter().cloned());
-                out.removed.extend(s.removed.iter().cloned());
-                out.changed.extend(s.changed.iter().cloned());
+                if items {
+                    out.added.extend(s.added.iter().cloned());
+                    out.removed.extend(s.removed.iter().cloned());
+                    out.changed.extend(s.changed.iter().cloned());
+                }
                 out.old_count += s.old_count;
                 out.new_count += s.new_count;
                 // Weights pool linearly across files; ROC is recomputed below
@@ -1009,24 +1040,27 @@ fn aggregate_scopes(files: &[FileDiffEntry], mask: ScopeMask, limit: usize) -> S
     let mut scopes = ScopeDiffs {
         traits: mask
             .traits
-            .then(|| pool(files, |s| s.traits.as_ref()))
+            .then(|| pool(files, items, |s| s.traits.as_ref()))
             .flatten(),
         metrics: mask
             .metrics
-            .then(|| pool(files, |s| s.metrics.as_ref()))
+            .then(|| pool(files, items, |s| s.metrics.as_ref()))
             .flatten(),
-        kv: mask.kv.then(|| pool(files, |s| s.kv.as_ref())).flatten(),
+        kv: mask
+            .kv
+            .then(|| pool(files, items, |s| s.kv.as_ref()))
+            .flatten(),
         symbols: mask
             .symbols
-            .then(|| pool(files, |s| s.symbols.as_ref()))
+            .then(|| pool(files, items, |s| s.symbols.as_ref()))
             .flatten(),
         strings: mask
             .strings
-            .then(|| pool(files, |s| s.strings.as_ref()))
+            .then(|| pool(files, items, |s| s.strings.as_ref()))
             .flatten(),
         sections: mask
             .sections
-            .then(|| pool(files, |s| s.sections.as_ref()))
+            .then(|| pool(files, items, |s| s.sections.as_ref()))
             .flatten(),
     };
 

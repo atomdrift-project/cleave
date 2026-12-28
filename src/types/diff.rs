@@ -538,6 +538,10 @@ pub struct TraitChange {
     /// Match count on this side.
     #[serde(default, skip_serializing_if = "super::is_zero_u32")]
     pub count: u32,
+    /// File-local byte ranges as [offset, length], on this change's side.
+    /// Omitted for inherited archive findings and aggregate scope summaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<[u64; 2]>,
 }
 
 fn default_trait_confidence() -> f32 {

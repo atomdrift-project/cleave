@@ -230,7 +230,8 @@ pub(crate) fn analyze_interpreter_snippet(
             return None;
         }
     }
-    let report = analyzer.analyze_source_as_configured(Path::new(&virtual_path), code);
+    let mut report = analyzer.analyze_source_as_configured(Path::new(&virtual_path), code);
+    capture_layer_context(&mut report, code.as_bytes(), file_type, engine);
     let (leaf, _) = report.into_leaf(engine, virtual_path, depth, code.as_bytes());
     Some(leaf)
 }
@@ -1117,6 +1118,8 @@ fn analyze_embedded_haystack(
     }
 
     let mut report = report;
+    // These offsets refer to the snippet, before any decoded location labels.
+    capture_layer_context(&mut report, source_to_analyze.as_bytes(), file_type, engine);
     if is_encoded {
         // Prefix evidence locations. The decoded layer renders against its own
         // buffer, so offsets stay local (shift 0); preserve them out of

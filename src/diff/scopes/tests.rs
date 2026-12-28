@@ -27,6 +27,35 @@ fn finding(id: &str, crit: Criticality) -> Finding {
 }
 
 #[test]
+fn trait_changes_keep_evidence_in_their_own_byte_space() {
+    let mut old = unit();
+    let mut new = unit();
+    let mut removed = finding("removed", Criticality::Notable);
+    removed.precomputed_spans = Some(vec![[3, 9]]);
+    old.findings.push(removed);
+    let mut added = finding("added", Criticality::Notable);
+    added.precomputed_spans = Some(vec![[15, 5]]);
+    new.findings.push(added);
+    let mut inherited = finding("inherited", Criticality::Notable);
+    inherited.src = Some(2);
+    inherited.precomputed_spans = Some(vec![[4, 7]]);
+    new.findings.push(inherited);
+
+    let mut traits = diff_traits(&old, &new, 0);
+    assert!(traits.added.iter().all(|change| change.spans.is_empty()));
+    let pair = super::super::UnitPair {
+        path: "member".into(),
+        old: Some(old),
+        new: Some(new),
+    };
+    attach_trait_spans(&pair, &mut traits);
+
+    assert_eq!(traits.removed[0].spans, [[3, 9]]);
+    assert_eq!(traits.added[0].spans, [[15, 5]]);
+    assert!(traits.added[1].spans.is_empty());
+}
+
+#[test]
 fn traits_added_removed_changed() {
     let mut old = unit();
     let mut new = unit();
@@ -220,6 +249,7 @@ fn trait_truncation_keeps_late_hostile_findings() {
                 conf: 0.9,
                 desc: "low-signal finding".to_string(),
                 count: 1,
+                spans: Vec::new(),
             })
             .chain(std::iter::once(TraitChange {
                 id: "objectives/command-and-control/remote-shell".to_string(),
@@ -228,6 +258,7 @@ fn trait_truncation_keeps_late_hostile_findings() {
                 conf: 0.99,
                 desc: "hostile composite".to_string(),
                 count: 1,
+                spans: Vec::new(),
             }))
             .collect(),
         new_count: 101,

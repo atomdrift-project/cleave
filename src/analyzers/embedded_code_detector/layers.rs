@@ -271,7 +271,7 @@ pub(super) fn decode_variation_selector_payload(content: &str) -> Option<(String
 /// behavior is readable — reached the report as bare notes, and a view that
 /// draws only code dropped it entirely. Mirrors the embedded-binary path in
 /// `analyzers::utils`.
-fn capture_layer_context(
+pub(super) fn capture_layer_context(
     report: &mut crate::types::AnalysisReport,
     decoded: &[u8],
     file_type: FileType,

@@ -1391,3 +1391,57 @@ fn shortcut_without_inline_script_yields_no_layer() {
         );
     }
 }
+
+#[test]
+fn embedded_snippets_capture_their_own_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("traits.yaml");
+    std::fs::write(
+        &path,
+        r#"
+defaults:
+  for: [javascript]
+  platforms: [unix, windows]
+traits:
+  - id: test/source::shadow
+    desc: Attaches a shadow root
+    crit: notable
+    if: {type: text, substr: attachShadow}
+"#,
+    )
+    .unwrap();
+    let mapper = crate::capabilities::CapabilityMapper::from_yaml(&path).unwrap();
+    let engine = crate::Engine::from_rules(std::sync::Arc::new(mapper));
+    let code = "function mount(node) { return node.attachShadow({mode:'closed'}); }";
+    let quoted = analyze_embedded_haystack(
+        "lib.so",
+        code,
+        0x1000,
+        &[],
+        Some(crate::types::binary::StringType::JavaScriptCode),
+        &engine,
+        0,
+        Some(&FileType::Elf),
+        None,
+    )
+    .unwrap();
+    let inline = analyze_interpreter_snippet(
+        "script",
+        FileType::JavaScript,
+        0x1000,
+        code,
+        &engine,
+        1,
+        Some(&FileType::Shell),
+        None,
+    )
+    .unwrap();
+    for leaf in [quoted, inline] {
+        assert!(leaf.findings.iter().any(|f| f.id == "test/source::shadow"));
+        assert!(
+            leaf.context
+                .iter()
+                .any(|win| win.loc == 0 && win.data == code.as_bytes())
+        );
+    }
+}

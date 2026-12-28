@@ -855,6 +855,36 @@ fn test_analyze_zip_with_shell_script() {
     assert_eq!(report.target.file_type, "zip");
 }
 
+#[test]
+fn source_jar_keeps_sources_past_the_compiled_jar_resource_cap() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let path = temp_dir.path().join("library-sources.jar");
+    let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+    let options =
+        zip::write::FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+
+    zip.start_file("META-INF/MANIFEST.MF", options).unwrap();
+    zip.write_all(b"Manifest-Version: 1.0\n").unwrap();
+    for i in 0..115 {
+        zip.start_file(format!("example/Source{i}.java"), options)
+            .unwrap();
+        zip.write_all(format!("class Source{i} {{}}\n").as_bytes())
+            .unwrap();
+    }
+    zip.start_file("example/ZLast.java", options).unwrap();
+    zip.write_all(b"class ZLast {}\n").unwrap();
+    zip.finish().unwrap();
+
+    let report = ArchiveAnalyzer::new().analyze(&path).unwrap();
+    assert_eq!(report.target.file_type, "jar");
+    assert!(
+        report
+            .files
+            .iter()
+            .any(|file| file.path.ends_with("example/ZLast.java"))
+    );
+}
+
 /// A zip with no bytecode must not be treated as a Java archive.
 ///
 /// `analyze_jar_archive` samples "non-class files" as if they were a JAR's
@@ -899,9 +929,9 @@ fn non_java_zip_keeps_late_sorting_manifest() {
     );
 }
 
-/// The routing predicate keys on bytecode, not on the archive extension.
+/// The compiled-JAR sampler requires a bytecode member.
 #[test]
-fn java_members_detected_by_content() {
+fn compiled_jar_routing_requires_bytecode_members() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("index.js"), b"1").unwrap();
     assert!(!contains_java_members(dir.path()));
@@ -913,7 +943,7 @@ fn java_members_detected_by_content() {
     let meta = manifest_dir.path().join("META-INF");
     std::fs::create_dir_all(&meta).unwrap();
     std::fs::write(meta.join("MANIFEST.MF"), b"Manifest-Version: 1.0\n").unwrap();
-    assert!(contains_java_members(manifest_dir.path()));
+    assert!(!contains_java_members(manifest_dir.path()));
 }
 
 #[test]

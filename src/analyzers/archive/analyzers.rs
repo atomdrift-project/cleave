@@ -158,21 +158,37 @@ fn jar_nest_companion_indices<'a>(
 /// Informational inline YARA must not turn the bounded class sample into a
 /// full walk. Alert definitions only make a class eligible for full analysis;
 /// they are evaluated again there with scope, exclusions and normal evidence.
-fn jar_inline_alert_ids(definitions: &[crate::composite_rules::TraitDefinition]) -> HashSet<&str> {
-    definitions
-        .iter()
-        .filter(|definition| definition.crit >= crate::types::Criticality::Suspicious)
-        .map(|definition| definition.id.as_str())
-        .collect()
+fn jar_inline_trait_ids(
+    definitions: &[crate::composite_rules::TraitDefinition],
+) -> (HashSet<&str>, HashSet<&str>) {
+    use crate::composite_rules::Condition;
+    use crate::types::Criticality;
+
+    let mut alerts = HashSet::new();
+    let mut reviews = HashSet::new();
+    for definition in definitions {
+        if !matches!(definition.r#if, Condition::Yara { .. }) {
+            continue;
+        }
+        match definition.crit {
+            Criticality::Hostile | Criticality::Suspicious => alerts.insert(definition.id.as_str()),
+            Criticality::Notable => reviews.insert(definition.id.as_str()),
+            _ => continue,
+        };
+    }
+    (alerts, reviews)
+}
+
+fn jar_has_inline_trait(scan: &YaraScan, ids: &HashSet<&str>) -> bool {
+    scan.inline_traits.keys().any(|namespace| {
+        namespace
+            .strip_prefix("inline.")
+            .is_some_and(|id| ids.contains(id))
+    })
 }
 
 fn jar_should_retain_class(scan: &YaraScan, alert_ids: &HashSet<&str>) -> bool {
-    !scan.matches.is_empty()
-        || scan.inline_traits.keys().any(|namespace| {
-            namespace
-                .strip_prefix("inline.")
-                .is_some_and(|id| alert_ids.contains(id))
-        })
+    !scan.matches.is_empty() || jar_has_inline_trait(scan, alert_ids)
 }
 
 /// The cheap prepass decides retention; full analysis evaluates the traits.

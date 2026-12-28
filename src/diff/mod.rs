@@ -26,7 +26,7 @@ pub mod format;
 
 use anyhow::{Context, Result, anyhow};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -35,8 +35,8 @@ use crate::types::binary::{Export, Import, Section, StringInfo};
 use crate::types::file_analysis::FileAnalysis;
 use crate::types::traits_findings::Finding;
 use crate::types::{
-    AnalysisReport, DiffReportV1, DiffSummary, FileDiffEntry, FileStatus, Scope, ScopeDiff,
-    ScopeDiffs, ScopeRocs, TargetInfo,
+    AnalysisReport, Criticality, DiffReportV1, DiffSummary, FileDiffEntry, FileStatus, Scope,
+    ScopeDiff, ScopeDiffs, ScopeRocs, TargetInfo,
 };
 
 /// Default limit for the size of each scope's `added` / `removed` / `changed`
@@ -314,6 +314,12 @@ fn finish_diff(
         &summary,
         release,
     );
+    for (pair, entry) in pairs.iter().zip(&mut entries) {
+        if let Some(traits) = &mut entry.scopes.traits {
+            scopes::attach_trait_spans(pair, traits);
+        }
+    }
+    let added_behaviors = added_behavior_families(&pairs, &entries);
     drop(pairs);
 
     let visible_files: Vec<FileDiffEntry> = entries
@@ -327,7 +333,7 @@ fn finish_diff(
 
     let old_root = old.display().to_string();
     let new_root = new.display().to_string();
-    build_envelope(
+    let mut report = build_envelope(
         &old_root,
         &new_root,
         DiffReportV1 {
@@ -338,6 +344,68 @@ fn finish_diff(
             scopes,
             files: visible_files,
         },
+    );
+    if !added_behaviors.is_empty() {
+        report.values_tree = Some(Box::new(serde_json::json!({
+            "delta": { "behavior_families_added": added_behaviors }
+        })));
+    }
+    report
+}
+
+/// Only allocate for candidate additions and check those against the full
+/// baseline, including the byte-identical files absent from the diff.
+fn added_behavior_families(pairs: &[UnitPair], entries: &[FileDiffEntry]) -> Vec<String> {
+    let mut added: FxHashSet<&str> = entries
+        .iter()
+        .filter_map(|entry| entry.scopes.traits.as_ref())
+        .flat_map(|traits| {
+            traits.added.iter().chain(
+                traits
+                    .changed
+                    .iter()
+                    .filter(|change| change.old.crit < Criticality::Notable)
+                    .map(|change| &change.new),
+            )
+        })
+        .filter_map(|gain| behavior_family(&gain.id, gain.crit))
+        .collect();
+    if added.is_empty() {
+        return Vec::new();
+    }
+    for finding in pairs
+        .iter()
+        .filter_map(|pair| pair.old.as_ref())
+        .flat_map(|unit| &unit.findings)
+    {
+        if let Some(family) = behavior_family(&finding.id, finding.crit) {
+            added.remove(family);
+            if added.is_empty() {
+                return Vec::new();
+            }
+        }
+    }
+    let mut added: Vec<String> = added.into_iter().map(str::to_owned).collect();
+    added.sort_unstable();
+    added
+}
+
+fn behavior_family(id: &str, criticality: Criticality) -> Option<&str> {
+    if criticality < Criticality::Notable {
+        return None;
+    }
+    let path = id.split_once("::").map_or(id, |(path, _)| path);
+    let (kind, _) = path.split_once('/')?;
+    if !matches!(kind, "micro-behaviors" | "objectives") {
+        return None;
+    }
+    // Four directories can distinguish HTTP uploads from HTTP downloads
+    // without treating a language or another implementation as a new family.
+    Some(
+        path.match_indices('/')
+            .nth(3)
+            .and_then(|(end, _)| path.get(..end))
+            .unwrap_or(path),
     )
 }
 

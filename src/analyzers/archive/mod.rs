@@ -182,14 +182,17 @@ fn contains_java_members(temp_dir: &Path) -> bool {
         .into_iter()
         .filter_map(std::result::Result::ok)
         .filter(|e| e.file_type().is_file())
-        .any(|e| {
-            let path = e.path();
-            path.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("class") || ext.eq_ignore_ascii_case("dex")
-            }) || path
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("MANIFEST.MF"))
-        })
+        .any(|e| is_java_bytecode_member(e.path()))
+}
+
+/// The compiled-JAR sampler is for bytecode and its surrounding resources.
+/// Source-only JARs use the ordinary ZIP path.
+fn is_java_bytecode_member(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["class", "dex", "phb"]
+            .iter()
+            .any(|kind| ext.eq_ignore_ascii_case(kind))
+    })
 }
 
 /// Drop symlink-escape findings from a container that [`carries_system_symlinks`]:

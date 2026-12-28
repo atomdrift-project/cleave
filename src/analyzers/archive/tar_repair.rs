@@ -48,6 +48,7 @@ pub(crate) struct BlankFieldRepair<R> {
     /// Size override from the last PAX local header, pending its member.
     pax_size: Option<u64>,
     passthrough: bool,
+    concatenated: bool,
     repaired: Arc<AtomicUsize>,
 }
 
@@ -85,19 +86,26 @@ impl<R: Read> BlankFieldRepair<R> {
             pax: None,
             pax_size: None,
             passthrough: false,
+            concatenated: false,
             repaired: Arc::clone(&count.0),
         };
         (reader, count)
+    }
+
+    pub(crate) fn with_concatenated_segments(mut self, concatenated: bool) -> Self {
+        self.concatenated = concatenated;
+        self
     }
 
     /// Repair the header in `block` and work out where the next one starts,
     /// mirroring `tar::Entries::next_entry_raw` and `next_entry`.
     fn inspect_header(&mut self) {
         let h = &mut self.block;
-        // The crate ends the archive at the first zero block (cleave never
-        // sets ignore_zeros); nothing after it is parsed.
+        // APK tar segments can have zero blocks between them. Each segment
+        // starts with fresh PAX state.
         if h.iter().all(|&b| b == 0) {
-            self.passthrough = true;
+            self.passthrough = !self.concatenated;
+            self.pax_size = None;
             return;
         }
         // Only a header that is intact apart from its blank fields is

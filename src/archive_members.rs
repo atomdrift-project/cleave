@@ -3,7 +3,7 @@
 //! A differential consumer needs the *old* text of a changed member to show
 //! which lines a new release added; the diff carries only analysis metadata,
 //! so the bytes have to come from the archive itself. Both entry points reuse
-//! the decoders analysis does (gzip / bzip2 / xz / zstd tarballs and zip),
+//! the decoders analysis does (gzip / bzip2 / xz / zstd tarballs, Alpine APK and zip),
 //! detected by magic rather than extension so a mislabeled archive still
 //! resolves.
 //!
@@ -43,7 +43,8 @@ pub fn extract_member(archive: &Path, member: &str) -> Result<Option<Vec<u8>>> {
             Err(_) => Ok(None),
         };
     }
-    tar_stream(input)?.map_or(Ok(None), |tar| scan(tar, member))
+    let apk = is_alpine_apk(archive, input.fill_buf()?);
+    tar_stream(input, apk)?.map_or(Ok(None), |tar| scan(tar, member, apk))
 }
 
 /// An archive prepared for many member reads. Zip members come from the
@@ -55,7 +56,10 @@ enum Store {
     Zip(Mutex<::zip::ZipArchive<Input>>),
     Tar(Arc<TarMembers>),
     /// Oversize tar, kept as its original open file for one-shot lookups.
-    Stream(Mutex<Input>),
+    Stream {
+        input: Mutex<Input>,
+        apk: bool,
+    },
 }
 
 struct TarMembers {
@@ -162,14 +166,18 @@ impl ArchiveMembers {
                 .ok()
                 .map(|zip| Self(Store::Zip(Mutex::new(zip)))));
         }
-        let Some(tar) = tar_stream(&mut input)? else {
+        let apk = is_alpine_apk(archive, input.fill_buf()?);
+        let Some(tar) = tar_stream(&mut input, apk)? else {
             return Ok(None);
         };
-        let store = match hold(tar, limit, memory_limit, baseline)? {
+        let store = match hold(tar, limit, memory_limit, baseline, apk)? {
             Some(members) => Store::Tar(Arc::new(members)),
             None => {
                 input.seek(SeekFrom::Start(0))?;
-                Store::Stream(Mutex::new(input))
+                Store::Stream {
+                    input: Mutex::new(input),
+                    apk,
+                }
             }
         };
         Ok(Some(Self(store)))
@@ -186,7 +194,7 @@ impl ArchiveMembers {
                 .file_names()
                 .filter_map(|name| Some(name.ok()?.into_owned()))
                 .collect(),
-            Store::Stream(_) => Vec::new(),
+            Store::Stream { .. } => Vec::new(),
         }
     }
 
@@ -239,11 +247,11 @@ impl ArchiveMembers {
                 member,
             )?
             .map(Cow::Owned)),
-            Store::Stream(original) => {
-                let mut original = original.lock().unwrap_or_else(PoisonError::into_inner);
+            Store::Stream { input, apk } => {
+                let mut original = input.lock().unwrap_or_else(PoisonError::into_inner);
                 original.seek(SeekFrom::Start(0))?;
-                Ok(tar_stream(&mut *original)?
-                    .map_or(Ok(None), |tar| scan(tar, member))?
+                Ok(tar_stream(&mut *original, *apk)?
+                    .map_or(Ok(None), |tar| scan(tar, member, *apk))?
                     .map(Cow::Owned))
             }
         }
@@ -255,7 +263,7 @@ impl std::fmt::Debug for ArchiveMembers {
         let store = match &self.0 {
             Store::Zip(_) => "zip",
             Store::Tar(_) => "indexed tar",
-            Store::Stream(_) => "streamed tar",
+            Store::Stream { .. } => "streamed tar",
         };
         f.debug_tuple("ArchiveMembers").field(&store).finish()
     }
@@ -271,10 +279,23 @@ fn is_zip(data: &[u8]) -> bool {
     data.starts_with(b"PK")
 }
 
+fn is_alpine_apk(path: &Path, data: &[u8]) -> bool {
+    data.starts_with(&[0x1f, 0x8b])
+        && filefacts::FileId::from_path_and_bytes(path, data).file_type()
+            == filefacts::FileType::ApkAlpine
+}
+
 /// The uncompressed tar stream, detected by peeking at the file header.
-fn tar_stream<'a>(mut input: impl BufRead + 'a) -> Result<Option<Box<dyn Read + 'a>>> {
+fn tar_stream<'a>(mut input: impl BufRead + 'a, apk: bool) -> Result<Option<Box<dyn Read + 'a>>> {
     let data = input.fill_buf()?;
-    Ok(Some(if data.starts_with(&[0x1f, 0x8b]) {
+    Ok(Some(if apk {
+        // APK v2 concatenates separate gzip members. Bound the decoded bytes
+        // even when zero padding or duplicate entries do not enter the index.
+        Box::new(
+            flate2::bufread::MultiGzDecoder::new(input)
+                .take(crate::analyzers::archive::MAX_TOTAL_SIZE),
+        )
+    } else if data.starts_with(&[0x1f, 0x8b]) {
         Box::new(flate2::bufread::GzDecoder::new(input))
     } else if data.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
         Box::new(xz2::bufread::XzDecoder::new(input))
@@ -373,10 +394,16 @@ fn read_capped_into(entry: impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
+fn tar_archive<R: Read>(data: R, apk: bool) -> ::tar::Archive<BlankFieldRepair<R>> {
+    let (data, _) = BlankFieldRepair::new(data);
+    let mut archive = ::tar::Archive::new(data.with_concatenated_segments(apk));
+    archive.set_ignore_zeros(apk);
+    archive
+}
+
 /// Stream `tar` up to `member`.
-fn scan(tar: impl Read, member: &str) -> Result<Option<Vec<u8>>> {
-    let (tar, _) = BlankFieldRepair::new(tar);
-    let mut archive = ::tar::Archive::new(tar);
+fn scan(tar: impl Read, member: &str, apk: bool) -> Result<Option<Vec<u8>>> {
+    let mut archive = tar_archive(tar, apk);
     let Ok(entries) = archive.entries() else {
         return Ok(None);
     };
@@ -400,14 +427,14 @@ fn hold(
     limit: u64,
     memory_limit: usize,
     baseline: Option<Arc<TarMembers>>,
+    apk: bool,
 ) -> Result<Option<TarMembers>> {
     let mut held = TarMembers {
         names: FxHashMap::default(),
         data: TarData::Memory(Vec::new()),
         baseline,
     };
-    let (tar, _) = BlankFieldRepair::new(tar);
-    let mut archive = ::tar::Archive::new(tar);
+    let mut archive = tar_archive(tar, apk);
     let Ok(entries) = archive.entries() else {
         return Ok(Some(held));
     };
@@ -588,8 +615,51 @@ mod tests {
         let members = ArchiveMembers::open_holding(&path, 8, 8, None)
             .unwrap()
             .unwrap();
-        assert!(matches!(members.0, Store::Stream(_)));
+        assert!(matches!(members.0, Store::Stream { .. }));
         agree(&members, &path);
+    }
+
+    #[test]
+    fn alpine_packages_read_control_and_data_after_the_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package.apk");
+        let mut apk = std::fs::File::create(&path).unwrap();
+        for entries in [
+            &[(".SIGN.RSA256.builder.rsa.pub", "signature")][..],
+            &[(".PKGINFO", "pkgname = test\n"), ("duplicate", "control")][..],
+            &[("usr/bin/tool", "payload"), ("duplicate", "later")][..],
+        ] {
+            let gzip = tarball(dir.path(), entries);
+            apk.write_all(&std::fs::read(gzip).unwrap()).unwrap();
+        }
+        drop(apk);
+
+        let held = ArchiveMembers::open(&path).unwrap().unwrap();
+        let streaming = ArchiveMembers::open_holding(&path, 8, 8, None)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(streaming.0, Store::Stream { .. }));
+        for (name, expected) in [
+            (".PKGINFO", "pkgname = test\n"),
+            ("usr/bin/tool", "payload"),
+            ("duplicate", "control"),
+        ] {
+            assert_eq!(text(held.member(name).unwrap()).as_deref(), Some(expected));
+            assert_eq!(
+                text(streaming.member(name).unwrap()).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                text(extract_member(&path, name).unwrap()).as_deref(),
+                Some(expected)
+            );
+        }
+        let renamed = dir.path().join("renamed.gz");
+        std::fs::rename(&path, &renamed).unwrap();
+        assert_eq!(
+            text(extract_member(&renamed, "usr/bin/tool").unwrap()).as_deref(),
+            Some("payload")
+        );
     }
 
     #[test]

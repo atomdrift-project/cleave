@@ -125,7 +125,46 @@ fn trait_change(f: &Finding) -> TraitChange {
         conf: f.conf,
         desc: f.desc.clone().to_string(),
         count: f.match_count as u32,
+        spans: Vec::new(),
     }
+}
+
+/// Attach offsets to the per-file changes after the output cap and pooling.
+/// The aggregate rows have no file-local coordinates.
+pub(super) fn attach_trait_spans(pair: &super::UnitPair, traits: &mut ScopeDiff<TraitChange>) {
+    fn attach<'a>(unit: Option<&DiffUnit>, changes: impl Iterator<Item = &'a mut TraitChange>) {
+        let (Some(unit), mut changes) = (unit, changes.peekable()) else {
+            return;
+        };
+        if changes.peek().is_none() {
+            return;
+        }
+        let findings: FxHashMap<&str, &Finding> = unit
+            .findings
+            .iter()
+            .map(|finding| (finding.id.as_str(), finding))
+            .collect();
+        for change in changes {
+            if let Some(finding) = findings.get(change.id.as_str()).filter(|f| f.src.is_none()) {
+                change.spans = crate::types::finding_spans(finding);
+            }
+        }
+    }
+
+    attach(
+        pair.old.as_ref(),
+        traits
+            .removed
+            .iter_mut()
+            .chain(traits.changed.iter_mut().map(|pair| &mut pair.old)),
+    );
+    attach(
+        pair.new.as_ref(),
+        traits
+            .added
+            .iter_mut()
+            .chain(traits.changed.iter_mut().map(|pair| &mut pair.new)),
+    );
 }
 
 // =============================================================================

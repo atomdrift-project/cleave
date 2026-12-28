@@ -252,8 +252,8 @@ fn owned_members_release_inputs_before_ordered_fold() {
 }
 
 use super::{
-    ArchiveAnalyzer, is_interesting_jar_resource, jar_class_triage_score, jar_inline_alert_ids,
-    jar_nest_companion_indices, jar_should_retain_class, keep_top_ranked,
+    ArchiveAnalyzer, is_interesting_jar_resource, jar_class_triage_score, jar_has_inline_trait,
+    jar_inline_trait_ids, jar_nest_companion_indices, jar_should_retain_class, keep_top_ranked,
     rebase_nested_archive_entry_path, rebase_nested_file_path,
 };
 use crate::analyzers::FileType;
@@ -324,7 +324,7 @@ fn slim_member_retained_spans_preserve_rendering() {
 
 #[test]
 fn jar_inline_yara_selection_requires_an_alert_definition() {
-    use crate::composite_rules::TraitDefinition;
+    use crate::composite_rules::{Condition, TraitDefinition};
     use crate::types::Criticality;
     let definitions: Vec<_> = [
         ("quiet", Criticality::Notable),
@@ -337,11 +337,23 @@ fn jar_inline_yara_selection_requires_an_alert_definition() {
     .map(|(id, crit)| TraitDefinition {
         id: id.to_string(),
         crit,
+        r#if: Condition::Yara {
+            source: String::new(),
+            compiled: None,
+            namespace: None,
+        },
         ..Default::default()
     })
     .collect();
-    let ids = jar_inline_alert_ids(&definitions);
+    let (ids, review) = jar_inline_trait_ids(&definitions);
     assert_eq!(ids.len(), 2);
+    assert_eq!(review.len(), 1);
+    let notable = crate::yara_engine::YaraScan {
+        inline_traits: [("inline.quiet".to_owned(), Vec::new())].into(),
+        ..crate::yara_engine::YaraScan::default()
+    };
+    assert!(jar_has_inline_trait(&notable, &review));
+    assert!(!jar_should_retain_class(&notable, &ids));
     for (namespaces, regular_match, expected) in [
         (vec!["inline.review"], false, true),
         (vec!["inline.attack"], false, true),

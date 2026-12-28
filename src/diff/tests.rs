@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn new_behavior_families_exclude_the_whole_baseline() {
+    let finding = |id: &str, crit| Finding {
+        id: id.into(),
+        crit,
+        ..Finding::default()
+    };
+    let existing = || {
+        let mut unit = DiffUnit::empty("existing.py".into());
+        unit.sha = "unchanged".into();
+        unit.findings = vec![finding(
+            "micro-behaviors/communications/http/download/client::existing",
+            Criticality::Notable,
+        )];
+        unit
+    };
+    let mut introduced = DiffUnit::empty("new.py".into());
+    introduced.findings = vec![
+        finding(
+            "micro-behaviors/communications/http/download/other-client::new-leaf",
+            Criticality::Notable,
+        ),
+        finding(
+            "micro-behaviors/communications/http/upload/client::new-capability",
+            Criticality::Notable,
+        ),
+        finding(
+            "micro-behaviors/process/create/shell::weak-clue",
+            Criticality::Component,
+        ),
+        finding("metadata/file/name::new-name", Criticality::Notable),
+    ];
+    let pairs = pair_units(vec![existing()], vec![existing(), introduced]);
+    let entries: Vec<_> = pairs
+        .iter()
+        .map(|pair| diff_pair(pair, ScopeMask::all(), 0))
+        .collect();
+    assert_eq!(
+        added_behavior_families(&pairs, &entries),
+        ["micro-behaviors/communications/http/upload"]
+    );
+}
+
+#[test]
 fn versioned_archive_roots_pair_before_scope_diffing() {
     let mut old = vec![DiffUnit::empty("<root>!!openx-2.8.9/adg.js".to_string())];
     let mut new = vec![DiffUnit::empty("<root>!!openx-2.8.10/adg.js".to_string())];

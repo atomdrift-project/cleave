@@ -366,6 +366,10 @@ impl ArchiveAnalyzer {
         indexed_entries: &[ArchiveEntry],
         is_jar: bool,
     ) -> Result<()> {
+        let index_has_bytecode = is_jar
+            && indexed_entries
+                .iter()
+                .any(|entry| super::super::is_java_bytecode_member(Path::new(&entry.path)));
         if self.analyze_zip_archive_from_filefacts_index(
             data,
             archive_path,
@@ -373,7 +377,7 @@ impl ArchiveAnalyzer {
             start,
             guard,
             indexed_entries,
-            is_jar,
+            index_has_bytecode,
         )? {
             return Ok(());
         }
@@ -388,6 +392,12 @@ impl ArchiveAnalyzer {
             );
         }
 
+        let is_jar = is_jar
+            && archive.file_names().any(|name| {
+                name.ok().is_some_and(|name| {
+                    super::super::is_java_bytecode_member(Path::new(name.as_ref()))
+                })
+            });
         let fake_root = Path::new("/__cleave_archive__");
 
         // Members stream through a byte-windowed accumulator: each window is
@@ -994,7 +1004,11 @@ impl ArchiveAnalyzer {
     ) -> Vec<JarClassTriage> {
         let filetypes = FileType::JavaClass.yara_filetypes();
         let filter = (!filetypes.is_empty()).then_some(filetypes.as_slice());
-        let alert_ids = jar_inline_alert_ids(self.engine.rules().trait_definitions());
+        let (alert_ids, review_ids) = if yara_engine.is_some() {
+            jar_inline_trait_ids(self.engine.rules().trait_definitions())
+        } else {
+            Default::default()
+        };
         let indexes: Vec<usize> = (0..classes.len()).collect();
         par_filter_map_members(&indexes, self.members_run_parallel(classes.len()), |&i| {
             if self.is_cancelled() {
@@ -1025,7 +1039,8 @@ impl ArchiveAnalyzer {
             };
             Some(JarClassTriage {
                 index: i,
-                score,
+                // A notable inline match is one signal alongside the raw API markers.
+                score: score + usize::from(jar_has_inline_trait(&scan, &review_ids)),
                 retain: jar_should_retain_class(&scan, &alert_ids),
                 matches: scan.matches,
             })

@@ -506,6 +506,51 @@ composite_rules:
     }
 
     #[test]
+    fn a_patch_gains_a_new_trait_in_a_directory_it_already_matched() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("objectives/patched");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("rules.yaml"),
+            r#"
+defaults: {for: [c], platforms: [unix], crit: notable}
+traits:
+  - id: old
+    desc: File declares an old variable
+    if: {type: text, substr: int old}
+  - id: new
+    desc: File declares a new variable
+    if: {type: text, substr: int new}
+composite_rules:
+  - id: gains-member
+    desc: File gains a trait from this directory
+    all: [{gained: objectives/patched}]
+"#,
+        )
+        .unwrap();
+        let rules = crate::capabilities::CapabilityMapper::from_directory_exact(
+            dir.path(),
+            crate::LoadOptions {
+                full_validation: false,
+                ..crate::LoadOptions::default()
+            },
+        )
+        .unwrap();
+        let diff = b"--- a/x.c\n+++ b/x.c\n@@ -1 +1,2 @@\n int old;\n+int new;\n";
+        let input = AnalysisInput::new(Path::new("x.patch"), diff, FileType::Text);
+        let report = GenericAnalyzer::new(FileType::Text)
+            .with_engine(crate::Engine::from_rules(Arc::new(rules)))
+            .analyze_input(&input)
+            .unwrap();
+        let ids = finding_ids(&report.files[0]);
+        assert!(
+            ids.iter()
+                .any(|id| id == "objectives/patched::gains-member"),
+            "{ids:?}"
+        );
+    }
+
+    #[test]
     fn a_file_a_patch_creates_gains_all_it_has() {
         let diff = "--- /dev/null\n+++ b/x.c\n@@ -0,0 +1 @@\n+int new;\n";
         let report = GenericAnalyzer::new(FileType::Text)

@@ -883,9 +883,8 @@ pub(crate) enum Condition {
         id: String,
     },
 
-    /// What a release brought: the new file matches the reference and the
-    /// old one does not. Read only while judging a diff (see
-    /// `crate::capabilities::diff_rules`).
+    /// At least one matching trait ID appears in the new file only.
+    /// Read only while judging a diff.
     Gained {
         /// A rule id or a directory, as [`Condition::Trait`] takes
         id: String,

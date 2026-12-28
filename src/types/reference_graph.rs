@@ -89,6 +89,11 @@ pub(crate) fn resolve_relative_path(referrer: &str, spec: &str) -> Option<String
     Some(format!("{prefix}{joined}"))
 }
 
+/// Manifest references identify the declaring field as `filename:field`.
+pub(crate) fn local_declaration_source(source: &str) -> Option<&str> {
+    source.split_once(':').map(|_| source)
+}
+
 pub(crate) fn npm_script_hook(source: &str) -> Option<&str> {
     source.strip_prefix("package.json:scripts.")
 }

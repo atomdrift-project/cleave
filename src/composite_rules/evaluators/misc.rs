@@ -8,7 +8,7 @@
 
 use super::symbol_string::validate_match;
 use crate::composite_rules::condition::StringValidator;
-use crate::composite_rules::context::{ConditionResult, EvaluationContext};
+use crate::composite_rules::context::{ConditionResult, EvaluationContext, FindingScope};
 use crate::types::{Criticality, Evidence, MAX_EVIDENCE_PER_TRAIT};
 
 /// Evaluate trait reference condition - check if a trait has already been matched
@@ -21,7 +21,16 @@ use crate::types::{Criticality, Evidence, MAX_EVIDENCE_PER_TRAIT};
 /// - Directory paths (contains `/` but no `::`): matches ANY trait within that directory
 ///   e.g., "anti-static/obfuscation" matches "anti-static/obfuscation::python-hex"
 #[must_use]
-pub(crate) fn eval_trait<'a>(id: &str, ctx: &EvaluationContext<'a>) -> ConditionResult {
+pub(crate) fn eval_trait(id: &str, ctx: &EvaluationContext<'_>) -> ConditionResult {
+    eval_scoped_trait(id, ctx, &ctx.findings, |_| true)
+}
+
+fn eval_scoped_trait(
+    id: &str,
+    ctx: &EvaluationContext<'_>,
+    findings: &FindingScope<'_>,
+    eligible: impl Fn(&str) -> bool,
+) -> ConditionResult {
     // Byte loop, not `trim_end_matches('/')`: this runs per (composite x
     // condition x pass) and the char-pattern searcher's setup was the
     // largest line of `eval_trait` in a benign profile (27 s of pool time).
@@ -35,11 +44,10 @@ pub(crate) fn eval_trait<'a>(id: &str, ctx: &EvaluationContext<'a>) -> Condition
     // `for:` filter: at container level a finding only counts when it came
     // from a file type the composite declared, so a rule about a vsix manifest
     // and its bundled script is not satisfied by a README three members over.
-    if ctx.has_finding_exact(id) && ctx.origin_allows(id) {
+    if findings.contains_id(id) && ctx.origin_allows(id) && eligible(id) {
         // Indexed by id: only the findings carrying `id` are visited, not
         // every finding in scope (a hot leaf on member-heavy archives).
-        let evidence: Vec<_> = ctx
-            .findings
+        let evidence: Vec<_> = findings
             .exact(id)
             .flat_map(|f| f.evidence.iter().cloned())
             .take(MAX_EVIDENCE_PER_TRAIT)
@@ -81,11 +89,10 @@ pub(crate) fn eval_trait<'a>(id: &str, ctx: &EvaluationContext<'a>) -> Condition
             let head = &fid[..fid.len() - id.len()];
             head.ends_with("::") || head.ends_with('/')
         };
-        let matching: Vec<_> = ctx
-            .findings
+        let matching: Vec<_> = findings
             .iter()
             .filter(|f| ends_with_ref(&f.id))
-            .filter(|f| ctx.origin_allows(&f.id))
+            .filter(|f| ctx.origin_allows(&f.id) && eligible(&f.id))
             .collect();
 
         if !matching.is_empty() {
@@ -129,12 +136,11 @@ pub(crate) fn eval_trait<'a>(id: &str, ctx: &EvaluationContext<'a>) -> Condition
                 && fid.starts_with(id)
                 && (fid[id.len()..].starts_with("::") || fid[id.len()..].starts_with('/'))
         };
-        let matching: Vec<_> = ctx
-            .findings
+        let matching: Vec<_> = findings
             .iter()
             .filter(|f| starts_with_ref(&f.id))
             .filter(|f| ctx.parent_is_exception || f.crit != Criticality::Exception)
-            .filter(|f| ctx.origin_allows(&f.id))
+            .filter(|f| ctx.origin_allows(&f.id) && eligible(&f.id))
             .collect();
 
         if !matching.is_empty() {
@@ -168,15 +174,15 @@ pub(crate) fn eval_trait<'a>(id: &str, ctx: &EvaluationContext<'a>) -> Condition
     }
 }
 
-/// `gained:`: the new file matches the reference and the old one does not.
-/// Nothing is gained where there is no old file to compare with.
+/// `gained:` matches IDs present only in the new report.
 #[must_use]
 pub(crate) fn eval_gained(id: &str, ctx: &EvaluationContext<'_>) -> ConditionResult {
-    let new = eval_trait(id, ctx);
-    if !new.matched || old_side(id, ctx).is_none_or(|old| old.matched) {
+    let Some(old) = &ctx.old_findings else {
         return ConditionResult::no_match();
-    }
-    new
+    };
+    eval_scoped_trait(id, ctx, &ctx.findings.without_extra(), |id| {
+        !old.contains_id(id)
+    })
 }
 
 /// `lost:`: the old file matches the reference and the new one does not. The

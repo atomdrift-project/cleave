@@ -208,6 +208,14 @@ impl<'a> FindingScope<'a> {
         scope
     }
 
+    /// Exclude derived diff findings. Indexed positions in `extra` no longer resolve.
+    pub(crate) fn without_extra(&self) -> Self {
+        Self {
+            extra: &[],
+            ..self.clone()
+        }
+    }
+
     /// The same scope with `mid` spliced in between `own` and `extra`,
     /// its ids folded into the index. The id-set clone is a flat `u64` copy —
     /// the cheap alternative to cloning the findings themselves.
@@ -1120,12 +1128,6 @@ impl<'a> EvaluationContext<'a> {
         if let Some(sink) = self.suppressions {
             sink.push(suppression());
         }
-    }
-
-    /// Check if a finding ID exists (exact match only)
-    #[must_use]
-    pub(crate) fn has_finding_exact(&self, id: &str) -> bool {
-        self.findings.contains_id(id)
     }
 
     pub(crate) fn files(&self) -> impl Iterator<Item = &'a crate::types::FileAnalysis> + '_ {

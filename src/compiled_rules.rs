@@ -47,8 +47,8 @@ use std::path::{Path, PathBuf};
 // 2: the `tables` section. 3: every trait's id in the tables, so a load of
 // one file type's groups has the whole `TraitIdMap`. 4: a rule that states no
 // confidence gets 0.7, not 1.0. 5: diff rules and support for skipping unknown
-// rule features.
-pub(crate) const COMPILED_VERSION: u32 = 5;
+// rule features. 6: per-trait gains within a directory.
+pub(crate) const COMPILED_VERSION: u32 = 6;
 
 /// The compiled rules inside an installed feed directory.
 pub(crate) const COMPILED_FILE: &str = "rules.compiled";
@@ -608,7 +608,7 @@ impl CompiledRules {
     }
 
     /// The diff rules, their files joined to `root`.
-    fn diff_rules(&self, root: &Path) -> Result<DiffRules> {
+    pub(crate) fn diff_rules(&self, root: &Path) -> Result<DiffRules> {
         let Some(range) = self.header.diff_rules else {
             return Ok(DiffRules::default());
         };

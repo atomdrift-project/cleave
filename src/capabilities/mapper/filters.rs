@@ -83,6 +83,11 @@ impl super::CapabilityMapper {
         if !self.is_low_value_any_rule(&finding.id) || cited(&finding.id) {
             return false;
         }
+        // Drift evaluates cached reports later and only sees notable or stronger
+        // findings. A wrapper it can name is still evidence at that point.
+        if finding.crit >= Criticality::Notable && self.rules.diff_references_finding(&finding.id) {
+            return false;
+        }
         // `all` over an empty leg list is `true` — a fired composite with no
         // recorded leg is unexplained, so treat it as escalating and keep it.
         let escalates = finding

@@ -172,6 +172,8 @@ pub(crate) struct DiffUnit {
     /// Normalized identity claims for this side, when present. Compared
     /// whole to produce the file's identity headline/diff.
     pub(crate) identity: Option<filefacts::Identity>,
+    /// Manifest-local references as pairs of relative target path and declaring field.
+    local_declarations: Vec<(String, String)>,
 }
 
 impl DiffUnit {
@@ -188,6 +190,7 @@ impl DiffUnit {
             strings: Vec::new(),
             sections: Vec::new(),
             identity: None,
+            local_declarations: Vec::new(),
         }
     }
 }
@@ -865,6 +868,7 @@ fn units_from_report(report: &AnalysisReport, root_rel: &str) -> Vec<DiffUnit> {
         strings: report.strings.clone(),
         sections: report.sections.clone(),
         identity: report.identity.clone(),
+        local_declarations: local_declarations(report.filefacts.as_ref(), None),
     });
     for fa in &report.files {
         out.push(unit_from_member(fa, root_rel, ARCHIVE_DELIMITER));
@@ -898,7 +902,46 @@ fn unit_from_member(fa: &FileAnalysis, root_rel: &str, delim: &str) -> DiffUnit 
         strings: fa.strings.clone(),
         sections: fa.sections.clone(),
         identity: fa.identity.clone(),
+        local_declarations: local_declarations(
+            fa.filefacts.as_ref(),
+            fa.precompact_refs.as_deref(),
+        ),
     }
+}
+
+fn local_declarations(
+    facts: Option<&crate::types::filefacts_view::FilefactsView>,
+    compact: Option<&[crate::types::compact::CompactRef]>,
+) -> Vec<(String, String)> {
+    use crate::types::reference_graph::local_declaration_source;
+
+    let declaration = |path: &str, source: &str| {
+        let source = local_declaration_source(source)?;
+        (!path.starts_with('/') && !path.contains([':', '\\', '!']))
+            .then(|| (path.to_owned(), source.to_owned()))
+    };
+    if let Some(facts) = facts {
+        return facts
+            .references
+            .iter()
+            .filter_map(|reference| {
+                let filefacts::RefLocator::Path(path) = &reference.locator else {
+                    return None;
+                };
+                declaration(path, &reference.source)
+            })
+            .collect();
+    }
+    compact
+        .into_iter()
+        .flatten()
+        .filter_map(|reference| {
+            if reference.kind != "local" {
+                return None;
+            }
+            declaration(&reference.locator, reference.source.as_deref()?)
+        })
+        .collect()
 }
 
 fn file_name_string(p: &Path) -> String {

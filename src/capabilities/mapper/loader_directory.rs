@@ -1497,7 +1497,7 @@ impl super::CapabilityMapper {
         incomplete: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
-        let (selected, tables) = rayon::join(
+        let (selected, (tables, diff_rules)) = rayon::join(
             || {
                 compiled.load_selected(dir_path, |types| {
                     file_types.iter().any(|&file_type| {
@@ -1506,9 +1506,10 @@ impl super::CapabilityMapper {
                 })
             },
             || {
-                compiled
+                let tables = compiled
                     .tables()
-                    .and_then(|bytes| bytes.map(|b| super::tables::Tables::decode(&b)).transpose())
+                    .and_then(|bytes| bytes.map(|b| super::tables::Tables::decode(&b)).transpose());
+                (tables, compiled.diff_rules(dir_path))
             },
         );
         let selected = selected?;
@@ -1543,7 +1544,8 @@ impl super::CapabilityMapper {
                 (traits, trait_index, trait_count),
                 (composites, composite_index, composite_count),
                 incomplete,
-            ),
+            )
+            .with_diff_references(&diff_rules?),
             trait_id_map,
             dir_path,
         );

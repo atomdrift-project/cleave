@@ -332,7 +332,7 @@ pub struct CompactRef {
     pub locator: String,
     /// Coarse kind: `dep`, `cmd`, `url`, `repository`, `local` or `undefined`.
     pub kind: String,
-    /// The npm script field that supplies a literal Node entry point.
+    /// The manifest field that declares a local file reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Byte offset of the reference in this file — the citation anchor.
@@ -1066,8 +1066,10 @@ pub(crate) fn refs_from_file(file: &super::FileAnalysis) -> Vec<CompactRef> {
                     Some(CompactRef {
                         locator,
                         kind: ref_kind_str(r.kind).to_string(),
-                        source: super::reference_graph::npm_script_hook(&r.source)
-                            .map(|_| r.source.clone()),
+                        source: (r.kind == filefacts::RefKind::Local)
+                            .then(|| super::reference_graph::local_declaration_source(&r.source))
+                            .flatten()
+                            .map(str::to_owned),
                         offset: r.offset,
                         // External today; intra-bundle resolution (a report viewer's job for
                         // now) will fill this when it moves into cleave.

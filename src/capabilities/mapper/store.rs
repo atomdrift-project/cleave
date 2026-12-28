@@ -116,6 +116,8 @@ pub(crate) struct RuleStore {
     /// The rules about a difference (see `capabilities::diff_rules`). A subset
     /// does not hold them.
     diff_rules: Arc<DiffRules>,
+    /// Selectors for evidence a later diff can read. Subsets carry these too.
+    diff_references: Option<Arc<super::TraitRefIndex>>,
     /// For a subset: the file types it holds every rule of.
     covers: Option<Vec<FileType>>,
     /// Set by a read the subset could not serve; shared by clones, which
@@ -138,6 +140,7 @@ impl RuleStore {
             traits: Rules::all(traits),
             composites: Rules::all(composites),
             diff_rules: Arc::default(),
+            diff_references: None,
             covers: None,
             incomplete: Arc::default(),
         }
@@ -156,15 +159,30 @@ impl RuleStore {
             traits: Rules::some(traits, trait_index, trait_count),
             composites: Rules::some(composites, composite_index, composite_count),
             diff_rules: Arc::default(),
+            diff_references: None,
             covers: Some(covers),
             incomplete,
         }
     }
 
     /// This store, holding `rules` about a difference too.
-    pub(crate) fn with_diff_rules(mut self, rules: DiffRules) -> Self {
-        self.diff_rules = Arc::new(rules);
+    pub(crate) fn with_diff_rules(self, rules: DiffRules) -> Self {
+        let mut store = self.with_diff_references(&rules);
+        store.diff_rules = Arc::new(rules);
+        store
+    }
+
+    pub(super) fn with_diff_references(mut self, rules: &DiffRules) -> Self {
+        let references = rules.report_references();
+        self.diff_references =
+            (!references.is_empty()).then(|| Arc::new(super::TraitRefIndex::build(references)));
         self
+    }
+
+    pub(super) fn diff_references_finding(&self, id: &str) -> bool {
+        self.diff_references
+            .as_ref()
+            .is_some_and(|references| references.possibly_referenced(id))
     }
 
     /// The rules about a difference. Reading them marks a subset incomplete.

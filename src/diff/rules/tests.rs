@@ -142,3 +142,101 @@ fn a_new_version_from_the_same_signer_keeps_its_identity() {
     );
     assert!(identity_changes(None, Some(&old)).is_empty());
 }
+
+#[test]
+fn an_existing_lockfile_version_requires_both_a_new_origin_and_a_new_pin() {
+    let lockfile = |sha: &str, version: &str, resolved: &str, integrity: &str| DiffUnit {
+        file_type: "package-lock.json".to_owned(),
+        sha: sha.to_owned(),
+        kv_flat: [
+            ("packages.node_modules/tool.version", version),
+            ("packages.node_modules/tool.resolved", resolved),
+            ("packages.node_modules/tool.integrity", integrity),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), json!(value)))
+        .collect(),
+        ..DiffUnit::empty("package-lock.json".to_owned())
+    };
+    let hash = |byte| {
+        use base64::Engine as _;
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode([byte; 64])
+        )
+    };
+    let pin = hash(0);
+    let replaced = hash(1);
+    let registry = "https://registry.npmjs.org/tool/-/tool-1.0.0.tgz";
+    let mirror = "https://mirror.example/tool-1.0.0.tgz";
+    let old = || lockfile("a", "1.0.0", registry, &pin);
+    let changes = |version, url, digest| {
+        let report = facts(Some(old()), lockfile("b", version, url, digest));
+        report.values_tree.unwrap()["delta"]["package_lock"]["origin_pin_changes"].clone()
+    };
+    assert_eq!(
+        changes("1.0.0", mirror, &replaced),
+        json!(["registry.npmjs.org -> mirror.example"])
+    );
+    assert_eq!(changes("1.0.1", mirror, &replaced), json!([]));
+    assert_eq!(changes("1.0.0", mirror, &pin), json!([]));
+    assert_eq!(changes("1.0.0", registry, &replaced), json!([]));
+    assert_eq!(
+        changes("1.0.0", mirror, pin.trim_end_matches('=')),
+        json!([])
+    );
+    assert_eq!(changes("1.0.0", mirror, "not-an-integrity-pin"), json!([]));
+}
+
+#[test]
+fn manifest_declarations_reach_only_the_resolved_diff_member() {
+    use crate::diff::{pair_units, units_from_report};
+    use crate::types::{FileAnalysis, FilefactsView, compact};
+
+    let parsed = filefacts::OpenOptions::new()
+        .path(std::path::Path::new("pyproject.toml"))
+        .open(b"[build-system]\nbuild-backend = 'backend.module'\nbackend-path = ['src']\n");
+    let manifest = FileAnalysis {
+        path: "project!!srcdist/pyproject.toml".into(),
+        file_type: "pyproject.toml".into(),
+        filefacts: Some(FilefactsView {
+            references: parsed.references().to_vec(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let packed = FileAnalysis {
+        precompact_refs: Some(compact::refs_from_file(&manifest)),
+        filefacts: None,
+        ..manifest.clone()
+    };
+    let source = "pyproject.toml:build-system.build-backend";
+    for manifest in [manifest, packed] {
+        let mut report = AnalysisReport::new(TargetInfo::default());
+        report.files = vec![
+            manifest,
+            FileAnalysis {
+                path: "project!!srcdist/src/backend/module.py".into(),
+                file_type: "python".into(),
+                ..Default::default()
+            },
+            FileAnalysis {
+                path: "project!!srcdist/tests/backend/module.py".into(),
+                file_type: "python".into(),
+                ..Default::default()
+            },
+        ];
+        let pairs = pair_units(Vec::new(), units_from_report(&report, "<root>"));
+        let change = Change::of(&pairs, &DiffSummary::default(), Release::default());
+        for pair in &pairs {
+            let entry = diff_pair(pair, ScopeMask::all(), 0);
+            let record = change.record(pair, &entry).unwrap();
+            let delta = &record.report.values_tree.unwrap()["delta"];
+            if pair.path.ends_with("src/backend/module.py") {
+                assert_eq!(delta["local_reference_sources"], json!([source]));
+            } else {
+                assert_eq!(delta["local_reference_sources"], json!([]), "{}", pair.path);
+            }
+        }
+    }
+}

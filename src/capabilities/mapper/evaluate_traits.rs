@@ -1745,18 +1745,16 @@ impl super::CapabilityMapper {
             // consume the presentation budget; required evidence stays bounded
             // by the finite loaded rule set, even when that exceeds 500.
             let references = self.trait_ref_index();
-            let protected = unique_findings
-                .iter()
-                .filter(|f| {
-                    f.crit >= Criticality::Suspicious
-                        || references.possibly_referenced(f.id.as_str())
-                })
-                .count();
+            let protect = |finding: &Finding| {
+                finding.crit >= Criticality::Suspicious
+                    || references.possibly_referenced(finding.id.as_str())
+                    || (finding.crit >= Criticality::Notable
+                        && self.rules.diff_references_finding(finding.id.as_str()))
+            };
+            let protected = unique_findings.iter().filter(|f| protect(f)).count();
             let mut remaining = MAX_FINDINGS_PER_FILE.saturating_sub(protected);
             unique_findings.retain(|f| {
-                if f.crit >= Criticality::Suspicious
-                    || references.possibly_referenced(f.id.as_str())
-                {
+                if protect(f) {
                     true
                 } else if remaining > 0 {
                     remaining -= 1;

@@ -12,12 +12,13 @@ use crate::types::{
     AnalysisReport, Criticality, DiffSummary, FileDiffEntry, FileStatus, Finding, Release, Scope,
     TargetInfo,
 };
+use base64::Engine;
 use filefacts::Identity;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Add to each of `entries` what the rules about a difference find in it.
 /// `pairs` are their sides, in the same order.
@@ -93,13 +94,27 @@ struct Change<'a> {
     /// moving. An attack that adds a file to a package it leaves whole has no
     /// such old side.
     removed: FxHashMap<&'a str, BTreeMap<&'a str, &'a Finding>>,
+    /// Declaring fields for local references in the new side, keyed by the target path.
+    local_reference_sources: FxHashMap<String, BTreeSet<&'a str>>,
 }
 
 impl<'a> Change<'a> {
     fn of(pairs: &'a [UnitPair], summary: &DiffSummary, release: Release) -> Self {
         let mut removed: FxHashMap<&str, BTreeMap<&str, &Finding>> = FxHashMap::default();
+        let mut local_reference_sources = FxHashMap::<String, BTreeSet<&str>>::default();
         for pair in pairs {
-            if let (Some(old), None) = (&pair.old, &pair.new) {
+            if let Some(unit) = &pair.new {
+                for (target, source) in &unit.local_declarations {
+                    if let Some(path) =
+                        crate::types::reference_graph::resolve_relative_path(&unit.path, target)
+                    {
+                        local_reference_sources
+                            .entry(path)
+                            .or_default()
+                            .insert(source);
+                    }
+                }
+            } else if let Some(old) = &pair.old {
                 let of_type = removed.entry(&old.file_type).or_default();
                 for finding in visible(&old.findings) {
                     of_type.entry(&finding.id).or_insert(finding);
@@ -110,6 +125,7 @@ impl<'a> Change<'a> {
             release,
             metrics: release_metrics(pairs, summary, release),
             removed,
+            local_reference_sources,
         }
     }
 
@@ -140,18 +156,28 @@ impl<'a> Change<'a> {
                 }
             }
         }
-        let moved: Vec<&str> = old.map_or_else(Vec::new, |old| {
-            let was: BTreeMap<&str, &Value> = old
-                .kv_flat
-                .iter()
-                .map(|(path, v)| (path.as_str(), v))
-                .collect();
-            new.kv_flat
-                .iter()
-                .filter(|(path, is)| was.get(path.as_str()).is_some_and(|was| *was != is))
-                .map(|(path, _)| path.as_str())
-                .collect()
-        });
+        let (moved, origin_pin_changes) = old.map_or_else(
+            || (Vec::new(), Vec::new()),
+            |old| {
+                let was: BTreeMap<&str, &Value> = old
+                    .kv_flat
+                    .iter()
+                    .map(|(path, v)| (path.as_str(), v))
+                    .collect();
+                let moved: Vec<&str> = new
+                    .kv_flat
+                    .iter()
+                    .filter(|(path, is)| was.get(path.as_str()).is_some_and(|was| *was != is))
+                    .map(|(path, _)| path.as_str())
+                    .collect();
+                let origin_pin_changes = if new.file_type == "package-lock.json" {
+                    lockfile_origin_pin_changes(&was, &new.kv_flat, &moved)
+                } else {
+                    Vec::new()
+                };
+                (moved, origin_pin_changes)
+            },
+        );
         let mut report = AnalysisReport::new(TargetInfo {
             path: entry.path.clone(),
             file_type: new.file_type.clone(),
@@ -164,12 +190,18 @@ impl<'a> Change<'a> {
         report.filefacts_metrics = Some(metrics);
         let old_identity = old.and_then(|old| old.identity.as_ref());
         let new_identity = new.identity.as_ref();
+        let local_reference_sources = self
+            .local_reference_sources
+            .get(&new.path)
+            .map_or_else(|| Value::Array(Vec::new()), |sources| json!(sources));
         let mut values = json!({
             "delta": {
                 "unit": self.release.unit.as_str(),
                 "status": status,
                 "identity": identity_changes(old_identity, new_identity),
                 "values": moved,
+                "local_reference_sources": local_reference_sources,
+                "package_lock": {"origin_pin_changes": origin_pin_changes},
             }
         });
         for (side, identity) in [("old", old_identity), ("new", new_identity)] {
@@ -188,6 +220,89 @@ impl<'a> Change<'a> {
             new: visible(&new.findings),
         })
     }
+}
+
+/// Find registry host and integrity changes on the same locked entry. A
+/// version update or an unchanged pin on a mirror does not replace pinned
+/// bytes at an existing version.
+fn lockfile_origin_pin_changes(
+    was: &BTreeMap<&str, &Value>,
+    new: &[(String, Value)],
+    moved: &[&str],
+) -> Vec<String> {
+    let mut entries = moved
+        .iter()
+        .filter_map(|path| {
+            let entry = path.strip_suffix(".resolved")?;
+            (entry.starts_with("packages.node_modules/") || entry.starts_with("dependencies."))
+                .then_some(entry)
+                .map(|entry| (entry, *path))
+        })
+        .peekable();
+    if entries.peek().is_none() {
+        return Vec::new();
+    }
+
+    let current: FxHashMap<&str, &Value> = new.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let mut changed = BTreeSet::new();
+    for (entry, source) in entries {
+        let version = format!("{entry}.version");
+        if !matches!((was.get(version.as_str()), current.get(version.as_str())),
+            (Some(old), Some(new)) if old.is_string() && old == new)
+        {
+            continue;
+        }
+
+        let integrity = format!("{entry}.integrity");
+        let pins = (
+            was.get(integrity.as_str()).and_then(|v| v.as_str()),
+            current.get(integrity.as_str()).and_then(|v| v.as_str()),
+        );
+        if !matches!(pins, (Some(old), Some(new)) if changed_integrity_pin(old, new)) {
+            continue;
+        }
+
+        let urls = (
+            was.get(source).and_then(|v| v.as_str()).and_then(http_url),
+            current
+                .get(source)
+                .and_then(|v| v.as_str())
+                .and_then(http_url),
+        );
+        if let (Some(old), Some(new)) = urls
+            && let (Some(source), Some(destination)) = (old.host_str(), new.host_str())
+            && source != destination
+        {
+            changed.insert(format!("{source} -> {destination}"));
+        }
+    }
+    changed.into_iter().collect()
+}
+
+fn http_url(value: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+fn changed_integrity_pin(old: &str, new: &str) -> bool {
+    let parse = |pin: &str| {
+        let (algorithm, digest) = pin.split_once('-')?;
+        let expected = match algorithm {
+            "sha1" => 20,
+            "sha256" => 32,
+            "sha384" => 48,
+            "sha512" => 64,
+            _ => return None,
+        };
+        let digest = base64::engine::general_purpose::STANDARD
+            .decode(digest)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(digest))
+            .ok()?;
+        (digest.len() == expected).then_some((expected, digest))
+    };
+    old != new
+        && matches!((parse(old), parse(new)),
+        (Some((old_size, old)), Some((new_size, new))) if old_size == new_size && old != new)
 }
 
 /// The measurements every record of this release carries.

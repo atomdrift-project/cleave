@@ -1,6 +1,6 @@
 use super::*;
 use crate::capabilities::CapabilityMapper;
-use crate::types::TargetInfo;
+use crate::types::{Istr, TargetInfo};
 
 /// Ordinary traits on both sides of every test: two HTTP clients in one
 /// directory, a launch, and an obfuscation.
@@ -15,7 +15,7 @@ traits:
     if: {type: text, substr: "axios("}
 "#;
 
-fn mapper(rules: &str) -> (tempfile::TempDir, CapabilityMapper) {
+fn rule_dir(rules: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     for (path, text) in [
         ("micro-behaviors/net/http/client.yaml", ORDINARY),
@@ -25,6 +25,11 @@ fn mapper(rules: &str) -> (tempfile::TempDir, CapabilityMapper) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
+    dir
+}
+
+fn mapper(rules: &str) -> (tempfile::TempDir, CapabilityMapper) {
+    let dir = rule_dir(rules);
     let mapper = CapabilityMapper::from_directory_exact(
         dir.path(),
         crate::LoadOptions {
@@ -74,6 +79,48 @@ fn judged(rules: &str, old: &[&str], new: &[&str], delta: &serde_json::Value) ->
 
 const FETCH: &str = "micro-behaviors/net/http::fetch";
 const AXIOS: &str = "micro-behaviors/net/http::axios";
+
+#[test]
+fn trait_cap_preserves_a_diff_only_reference() {
+    use std::fmt::Write as _;
+
+    let dir = rule_dir(
+        r#"
+composite_rules:
+  - id: gains-fetch
+    desc: File gains fetch
+    for: [javascript]
+    platforms: [all]
+    crit: suspicious
+    all: [{gained: "micro-behaviors/net/http::fetch"}]
+"#,
+    );
+    let mut crowded = ORDINARY.to_owned();
+    for index in 0..510 {
+        writeln!(
+            crowded,
+            "  - id: a-{index:03}\n    desc: Independent observation\n    if: {{type: text, substr: filler-marker}}"
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.path().join("micro-behaviors/net/http/client.yaml"),
+        crowded,
+    )
+    .unwrap();
+    let mapper = CapabilityMapper::from_directory_exact(
+        dir.path(),
+        crate::LoadOptions {
+            full_validation: false,
+            ..crate::LoadOptions::default()
+        },
+    )
+    .unwrap();
+    let findings = mapper.evaluate_traits(&javascript(), b"filler-marker; axios(); fetch();");
+    assert_eq!(findings.len(), 500);
+    assert!(findings.iter().any(|finding| finding.id == FETCH));
+    assert!(findings.iter().all(|finding| finding.id != AXIOS));
+}
 
 const GAINS: &str = r#"
 defaults: {for: [javascript], platforms: [all]}
@@ -154,13 +201,88 @@ fn a_renamed_file_gains_only_what_the_removed_ones_lacked() {
     assert!(gained(&[("a.js", PLAIN)], &[("b.js", FETCHES)]));
 }
 
-/// Swapping one client for another brings no new capability, so a directory
-/// gains nothing, though the rule itself is new.
 #[test]
-fn a_directory_is_gained_only_when_nothing_in_it_was_there() {
+fn replacing_a_trait_with_its_sibling_is_a_gain() {
     assert_eq!(
         judged(GAINS, &[AXIOS], &[FETCH], &serde_json::json!({})),
-        ["gains-fetch=Suspicious"]
+        ["gains-client=Suspicious", "gains-fetch=Suspicious"]
+    );
+}
+
+#[test]
+fn directory_gains_keep_only_new_ids_and_their_evidence() {
+    use crate::types::Evidence;
+    let with_offset = |id, offset| Finding {
+        evidence: vec![Evidence::default().with_offset(offset)],
+        ..finding(id)
+    };
+    let old = [with_offset(FETCH, 5)];
+    let new = [
+        with_offset(FETCH, 8),
+        with_offset("micro-behaviors/net/http-client::outside", 10),
+        with_offset(AXIOS, 12),
+        with_offset("micro-behaviors/net/http/wrapped::client", 20),
+    ];
+    let record = Record {
+        report: javascript(),
+        old: visible(&old),
+        new: visible(&new),
+    };
+    let (_dir, mapper) = mapper(GAINS);
+    let found = mapper.rules.diff_rules().evaluate(&record.context());
+    assert_eq!(found.len(), 1, "{found:?}");
+    let gained = &found[0];
+    assert!(gained.id.ends_with("::gains-client"));
+    assert_eq!(
+        gained
+            .trait_refs
+            .iter()
+            .map(Istr::as_str)
+            .collect::<Vec<_>>(),
+        [AXIOS, "micro-behaviors/net/http/wrapped::client"]
+    );
+    let mut offsets: Vec<u64> = gained
+        .evidence
+        .iter()
+        .flat_map(|evidence| evidence.offsets.iter().copied())
+        .collect();
+    offsets.sort_unstable();
+    assert_eq!(offsets, [12, 20]);
+}
+
+#[test]
+fn directory_gains_only_depend_on_the_original_reports() {
+    let rules = r#"
+defaults: {for: [javascript], platforms: [all], crit: notable}
+composite_rules:
+  - id: observes-change
+    desc: Record is a change
+    unless: [{lost: "micro-behaviors/net/http::fetch"}]
+    all: [{id: "micro-behaviors/net/http::fetch"}]
+  - id: sees-new-release-trait
+    desc: A new ordinary release trait appeared
+    all: [{id: observes-change}, {gained: objectives/release}]
+  - id: uses-gain
+    desc: A new ordinary release trait appeared alongside a client
+    all: [{id: sees-new-release-trait}, {id: "micro-behaviors/net/http::fetch"}]
+"#;
+    let delta = serde_json::json!({});
+    assert_eq!(
+        judged(rules, &[FETCH], &[FETCH], &delta),
+        ["observes-change=Notable"]
+    );
+    assert_eq!(
+        judged(
+            rules,
+            &[FETCH],
+            &[FETCH, "objectives/release::ordinary-trait"],
+            &delta
+        ),
+        [
+            "observes-change=Notable",
+            "sees-new-release-trait=Notable",
+            "uses-gain=Notable"
+        ]
     );
 }
 
@@ -351,8 +473,127 @@ fn compiled_rules_keep_diff_rules() {
             .collect::<Vec<_>>()
     };
     assert_eq!(back.diff_rules.composites.len(), 3);
+    let old = [finding(FETCH)];
+    let new = [finding(FETCH), finding(AXIOS)];
+    let record = Record {
+        report: javascript(),
+        old: visible(&old),
+        new: visible(&new),
+    };
+    let found = back.diff_rules.evaluate(&record.context());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].id.ends_with("::gains-client"));
     assert_eq!(shape(&back.diff_rules), shape(&set.diff_rules));
     assert_eq!(back.diff_rules.rounds, loaded.rules.diff_rules().rounds);
+}
+
+#[test]
+fn compact_reports_keep_only_pass_through_findings_read_by_drift() {
+    use crate::types::{Facts, compact_from_files};
+    use std::sync::Arc;
+
+    let dir = rule_dir(
+        r#"
+defaults: {for: [javascript], platforms: [all], crit: notable}
+composite_rules:
+  - id: new-client
+    desc: Calls a new HTTP client
+    any: [{id: "micro-behaviors/net/http::axios"}]
+  - id: unused-client
+    desc: Another label for the new client
+    any: [{id: "micro-behaviors/net/http::axios"}]
+  - id: swaps-client
+    desc: The old client disappears when the new client arrives
+    all: [{id: new-client}, {lost: micro-behaviors/net/history/}]
+  - id: gains-client-wrapper
+    desc: The new client appears
+    all: [{gained: new-client}]
+"#,
+    );
+    let old_rules = dir.path().join("micro-behaviors/net/history/old.yaml");
+    std::fs::create_dir_all(old_rules.parent().unwrap()).unwrap();
+    std::fs::write(
+        old_rules,
+        r#"
+defaults: {for: [javascript], platforms: [all], crit: notable}
+composite_rules:
+  - id: old-client
+    desc: Calls the old HTTP client
+    any: [{id: "micro-behaviors/net/http::fetch"}]
+"#,
+    )
+    .unwrap();
+    let old = dir.path().join("before.js");
+    let new = dir.path().join("after.js");
+    std::fs::write(&old, "const load = (url) => fetch(url);\n").unwrap();
+    std::fs::write(&new, "const load = (url) => axios(url);\n").unwrap();
+
+    let set = CapabilityMapper::compile(dir.path()).unwrap();
+    let full = Arc::new(CapabilityMapper::from_rule_set(set.clone(), dir.path()));
+    let tables = crate::capabilities::RuleTables::of(&full)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let path = dir.path().join("rules.compiled");
+    crate::compiled_rules::write(&path, dir.path(), &set, "", None, Some(&tables), None, 1)
+        .unwrap();
+    let compiled = crate::compiled_rules::CompiledRules::open(&path).unwrap();
+    let subset = Arc::new(
+        CapabilityMapper::from_compiled_subset(
+            &compiled,
+            dir.path(),
+            &[FileType::JavaScript],
+            Arc::default(),
+        )
+        .unwrap(),
+    );
+    let options = crate::AnalysisOptions {
+        yara: false,
+        compact_members: true,
+        ..Default::default()
+    };
+    for mapper in [&full, &subset] {
+        for (path, expected) in [
+            (&old, "micro-behaviors/net/history::old-client"),
+            (&new, "objectives/release::new-client"),
+        ] {
+            let mut report = crate::analyze_file_with_mapper(path, &options, mapper).unwrap();
+            report.finalize();
+            report.strip_unmatched_traits();
+            let compact = compact_from_files(&report.files, Facts::Model);
+            let ids: Vec<&str> = compact
+                .files
+                .iter()
+                .flat_map(|file| &file.findings)
+                .map(|finding| finding.id.as_str())
+                .collect();
+            assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+            assert!(!ids.contains(&"objectives/release::unused-client"));
+        }
+    }
+    assert!(!subset.subset_incomplete());
+
+    let report = crate::diff::diff_paths_with_mapper(
+        &old,
+        &new,
+        &options,
+        crate::diff::ScopeMask::all(),
+        0,
+        &full,
+    )
+    .unwrap();
+    let diff = report.diff.unwrap();
+    let ids: FxHashSet<&str> = diff
+        .files
+        .iter()
+        .flat_map(|file| &file.findings)
+        .map(|finding| finding.id.as_str())
+        .collect();
+    assert!(ids.contains("objectives/release::swaps-client"), "{ids:?}");
+    assert!(
+        ids.contains("objectives/release::gains-client-wrapper"),
+        "{ids:?}"
+    );
 }
 
 /// The trace says of each condition whether it held, and if not, why.
@@ -374,7 +615,7 @@ composite_rules:
     let (_dir, mapper) = mapper(RULES);
     let mut report = javascript();
     report.values_tree = Some(Box::new(serde_json::json!({"delta": {"unit": "minor"}})));
-    let (old, new) = ([finding(AXIOS)], [finding(FETCH)]);
+    let (old, new) = ([finding(FETCH)], [finding(FETCH)]);
     let record = Record {
         report,
         old: visible(&old),
@@ -392,7 +633,10 @@ composite_rules:
         "{said}"
     );
     assert!(said.contains("(the new file lacks it)"), "{said}");
-    assert!(said.contains("(the old file has it too)"), "{said}");
+    assert!(
+        said.contains("(no new trait matches the reference)"),
+        "{said}"
+    );
 }
 
 /// A weak finding may or may not have survived its report, so neither side is

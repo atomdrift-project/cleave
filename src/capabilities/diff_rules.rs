@@ -62,6 +62,8 @@ pub(crate) const VALUES: &[&str] = &[
     "delta.old.identity.version",
     "delta.new.identity.version",
     "delta.values",
+    "delta.local_reference_sources",
+    "delta.package_lock.origin_pin_changes",
 ];
 
 /// The rules set apart, each list in the order it is evaluated.
@@ -134,6 +136,20 @@ impl DiffRules {
             found.extend(matched);
         }
         found
+    }
+
+    /// Selectors for findings the diff reads from the old or new report.
+    pub(super) fn report_references(&self) -> BTreeSet<String> {
+        let mut references = BTreeSet::new();
+        for condition in self
+            .traits
+            .iter()
+            .flat_map(trait_conditions)
+            .chain(self.composites.iter().flat_map(composite_conditions))
+        {
+            condition.collect_trait_refs(&mut references);
+        }
+        references
     }
 
     /// Whether any rule here is for files of this type.
@@ -280,11 +296,7 @@ fn met(condition: &Condition, ctx: &EvaluationContext<'_>) -> Result<(), String>
         Condition::Trait { id } => is(eval_trait(id, ctx).matched, "the new file lacks it"),
         Condition::Gained { id } => is(
             eval_gained(id, ctx).matched,
-            if eval_trait(id, ctx).matched {
-                "the old file has it too"
-            } else {
-                "the new file lacks it"
-            },
+            "no new trait matches the reference",
         ),
         Condition::Lost { id } => is(
             eval_lost(id, ctx).matched,
@@ -412,7 +424,10 @@ fn in_rounds(mut rules: Vec<CompositeTrait>) -> (Vec<CompositeTrait>, Vec<usize>
         let mut ready = extract(&mut rules, |rule| {
             let mut cited = BTreeSet::new();
             for condition in composite_conditions(rule) {
-                condition.collect_trait_refs(&mut cited);
+                // Gains only read the original reports.
+                if !matches!(condition, Condition::Gained { .. }) {
+                    condition.collect_trait_refs(&mut cited);
+                }
             }
             !cited.iter().any(|reference| {
                 waiting

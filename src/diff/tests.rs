@@ -38,8 +38,8 @@ fn new_behavior_families_exclude_the_whole_baseline() {
         .map(|pair| diff_pair(pair, ScopeMask::all(), 0))
         .collect();
     assert_eq!(
-        added_behavior_families(&pairs, &entries),
-        ["micro-behaviors/communications/http/upload"]
+        delta_facts(&pairs, &entries)["behavior_families_added"],
+        serde_json::json!(["micro-behaviors/communications/http/upload"])
     );
 }
 
@@ -391,4 +391,101 @@ fn diff_entry_keeps_content_detected_file_type() {
     );
 
     assert_eq!(entry.file_type.as_deref(), Some("elf"));
+}
+
+#[test]
+fn compact_member_and_full_symbols_compare_identically() {
+    let mut file = FileAnalysis {
+        path: "pkg/entry.js".into(),
+        imports: vec![
+            Import::new("widget", None),
+            Import::new("widget", None),
+            Import::new("get", Some("net".into())),
+        ],
+        exports: vec![Export::new("run", None)],
+        ..Default::default()
+    };
+    let full = unit_from_member(&file, ROOT, "!!");
+    file.precompact_facts = Some(crate::types::compact::compact_facts_from_parts(
+        &file, false,
+    ));
+    file.imports.clear();
+    file.exports.clear();
+    let compact = unit_from_member(&file, ROOT, "!!");
+    let same = scopes::diff_symbols(&full, &compact, 0);
+    assert_eq!((same.old_count, same.new_count), (3, 3));
+    assert!(same.added.is_empty() && same.removed.is_empty());
+    let added = scopes::diff_symbols(&DiffUnit::empty(String::new()), &compact, 0);
+    assert_eq!(added.added.len(), 3);
+    assert_eq!(added.added[1].library.as_deref(), Some("net"));
+    assert_eq!(added.added[2].kind, SymbolKind::Export);
+    assert_eq!(added.added[2].symbol, "run");
+}
+
+#[test]
+fn changed_entrypoints_resolve_declared_and_implicit_modules_in_their_package() {
+    let module = |path: &str| DiffUnit::empty(format!("<root>!!{path}"));
+    let mut default = module("a/package.json");
+    default.file_type = "package.json".into();
+    let mut explicit = module("b/package.json");
+    explicit.file_type = "package.json".into();
+    explicit
+        .local_declarations
+        .push(("./lib/main".into(), "package.json:main".into()));
+    let pairs = pair_units(
+        Vec::new(),
+        vec![
+            default,
+            explicit,
+            module("a/index.js"),
+            module("b/index.js"),
+            module("b/lib/main.js"),
+        ],
+    );
+    let entries: Vec<_> = pairs
+        .iter()
+        .map(|p| diff_pair(p, ScopeMask::all(), 0))
+        .collect();
+    let selected = changed_entrypoints(&pairs, &entries);
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[0]["path"], "<root>!!a/index.js");
+    assert_eq!(selected[1]["path"], "<root>!!b/lib/main.js");
+}
+
+#[test]
+fn behavior_totals_include_unchanged_members_but_require_a_whole_inventory() {
+    let mut root = DiffUnit::empty(ROOT.into());
+    root.sha = "same".into();
+    let before = DiffUnit::empty(ROOT.into());
+    let mut added = DiffUnit::empty("<root>!!lib".into());
+    let finding = |id: &str| Finding {
+        id: id.into(),
+        crit: Criticality::Notable,
+        ..Default::default()
+    };
+    added
+        .findings
+        .push(finding("objectives/example/operation/target::first"));
+    added
+        .findings
+        .push(finding("objectives/example/operation/target::second"));
+    let member = || {
+        let mut unit = DiffUnit::empty("<root>!!existing".into());
+        unit.sha = "same".into();
+        unit.findings
+            .push(finding("micro-behaviors/fs/write/file::example"));
+        unit
+    };
+    let mut pairs = pair_units(vec![before, member()], vec![root, member(), added]);
+    let entries: Vec<_> = pairs
+        .iter()
+        .map(|p| diff_pair(p, ScopeMask::all(), 0))
+        .collect();
+    let delta = delta_facts(&pairs, &entries);
+    assert_eq!(delta["behavior_families_before"], 1);
+    assert_eq!(delta["behavior_families_after"], 2);
+    for unit in pairs.iter_mut().filter_map(|p| p.old.as_mut()) {
+        unit.complete = false;
+    }
+    assert!(!delta_facts(&pairs, &entries).contains_key("behavior_families_after"));
 }

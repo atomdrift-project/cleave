@@ -828,3 +828,25 @@ fn hostile_input_takes_linear_time() {
         assert!(start.elapsed().as_secs() < 20, "{piece}");
     }
 }
+
+#[test]
+fn saved_systemd_unit_heredoc_is_carved() {
+    let host = "\
+cat > /etc/systemd/system/node-z.service <<EOF2
+[Unit]
+Description=node
+After=network.target
+[Service]
+ExecStart=/bin/sh $D/wd.sh
+Restart=always
+RestartSec=30
+[Install]
+WantedBy=multi-user.target
+EOF2
+";
+    let found = extract_interpreter_snippets(host);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, FileType::SystemdService);
+    assert!(found[0].2.starts_with("[Unit]\n"));
+    assert!(found[0].2.contains("ExecStart=/bin/sh $D/wd.sh"));
+}

@@ -36,7 +36,7 @@ use crate::types::file_analysis::FileAnalysis;
 use crate::types::traits_findings::Finding;
 use crate::types::{
     AnalysisReport, Criticality, DiffReportV1, DiffSummary, FileDiffEntry, FileStatus, Scope,
-    ScopeDiff, ScopeDiffs, ScopeRocs, TargetInfo,
+    ScopeDiff, ScopeDiffs, ScopeRocs, SymbolChange, SymbolKind, TargetInfo,
 };
 
 /// Default limit for the size of each scope's `added` / `removed` / `changed`
@@ -165,8 +165,8 @@ pub(crate) struct DiffUnit {
     /// construction so `diff_kv` can hash directly without re-walking
     /// the JSON. See [`scopes::flatten_kv_for_diff`].
     pub(crate) kv_flat: Vec<(String, Value)>,
-    pub(crate) imports: Vec<Import>,
-    pub(crate) exports: Vec<Export>,
+    symbols: Vec<SymbolChange>,
+    complete: bool,
     pub(crate) strings: Vec<StringInfo>,
     pub(crate) sections: Vec<Section>,
     /// Normalized identity claims for this side, when present. Compared
@@ -185,8 +185,8 @@ impl DiffUnit {
             findings: Vec::new(),
             filefacts_metrics: None,
             kv_flat: Vec::new(),
-            imports: Vec::new(),
-            exports: Vec::new(),
+            symbols: Vec::new(),
+            complete: true,
             strings: Vec::new(),
             sections: Vec::new(),
             identity: None,
@@ -322,7 +322,7 @@ fn finish_diff(
             scopes::attach_trait_spans(pair, traits);
         }
     }
-    let added_behaviors = added_behavior_families(&pairs, &entries);
+    let delta = delta_facts(&pairs, &entries);
     drop(pairs);
 
     let visible_files: Vec<FileDiffEntry> = entries
@@ -348,17 +348,98 @@ fn finish_diff(
             files: visible_files,
         },
     );
-    if !added_behaviors.is_empty() {
-        report.values_tree = Some(Box::new(serde_json::json!({
-            "delta": { "behavior_families_added": added_behaviors }
-        })));
+    if !delta.is_empty() {
+        report.values_tree = Some(Box::new(serde_json::json!({"delta": delta})));
     }
     report
 }
 
-/// Only allocate for candidate additions and check those against the full
-/// baseline, including the byte-identical files absent from the diff.
-fn added_behavior_families(pairs: &[UnitPair], entries: &[FileDiffEntry]) -> Vec<String> {
+// An unresolved flow query does not mean any file or trait was skipped.
+fn inventory_complete(gaps: &crate::types::AnalysisGaps) -> bool {
+    use crate::types::AnalysisGap::*;
+    gaps.is_empty()
+        || gaps.iter().all(|gap| {
+            matches!(
+                gap,
+                FlowUnavailable
+                    | FlowSchemaUnsupported
+                    | FlowGraphLimited
+                    | FlowCallUnavailable
+                    | FlowFieldUnavailable
+                    | FlowQueryIncomplete
+                    | ReportRetentionLimited
+            )
+        })
+}
+
+fn delta_facts(pairs: &[UnitPair], entries: &[FileDiffEntry]) -> serde_json::Map<String, Value> {
+    let mut delta = serde_json::Map::new();
+    record_behavior_families(pairs, entries, &mut delta);
+    let entries = changed_entrypoints(pairs, entries);
+    if !entries.is_empty() {
+        delta.insert("entrypoints".into(), entries.into());
+    }
+    delta
+}
+
+// Pairing already normalized versioned archive roots. Keep the declaring
+// manifest alongside each changed entrypoint to prevent cross-package joins.
+fn changed_entrypoints(pairs: &[UnitPair], entries: &[FileDiffEntry]) -> Vec<Value> {
+    use crate::types::reference_graph::{resolve_local_target, resolve_node_script_target};
+    // pair_units sorts the paths. Reuse that index even for large archives.
+    let find = |path: &str| {
+        let i = pairs.binary_search_by(|p| p.path.as_str().cmp(path)).ok()?;
+        pairs[i].new.as_ref()?;
+        u32::try_from(i).ok()
+    };
+    let mut result = Vec::new();
+    for manifest in pairs.iter().filter_map(|pair| pair.new.as_ref()) {
+        let npm = manifest.file_type == "package.json";
+        if !npm
+            && (manifest.local_declarations.is_empty()
+                || !filefacts::FileType::from_label(&manifest.file_type)
+                    .is_some_and(|kind| kind.is_structured_data()))
+        {
+            continue;
+        }
+        let mut record = |target: &str, source: &str| {
+            let id = if source.starts_with("package.json:scripts.") {
+                resolve_node_script_target(&manifest.path, target, find)
+            } else {
+                resolve_local_target(&manifest.path, target, find)
+            };
+            if let Some(entry) = id.and_then(|i| entries.get(i as usize))
+                && matches!(entry.status, FileStatus::Added | FileStatus::Changed)
+            {
+                result.push(
+                    serde_json::json!({"manifest":manifest.path,"path":entry.path,"source":source}),
+                );
+            }
+        };
+        for (target, source) in &manifest.local_declarations {
+            record(target, source);
+        }
+        if npm
+            && !manifest.local_declarations.iter().any(|(_, s)| {
+                matches!(
+                    s.as_str(),
+                    "package.json:main" | "package.json:module" | "package.json:exports"
+                )
+            })
+        {
+            record("./index.js", "package.json:default");
+        }
+    }
+    result
+}
+
+// Check additions against the full baseline, including identical members
+// omitted from the visible diff. Count each directory once across all files.
+fn record_behavior_families(
+    pairs: &[UnitPair],
+    entries: &[FileDiffEntry],
+    delta: &mut serde_json::Map<String, Value>,
+) {
     let mut added: FxHashSet<&str> = entries
         .iter()
         .filter_map(|entry| entry.scopes.traits.as_ref())
@@ -367,30 +448,51 @@ fn added_behavior_families(pairs: &[UnitPair], entries: &[FileDiffEntry]) -> Vec
                 traits
                     .changed
                     .iter()
-                    .filter(|change| change.old.crit < Criticality::Notable)
-                    .map(|change| &change.new),
+                    .filter(|c| c.old.crit < Criticality::Notable)
+                    .map(|c| &c.new),
             )
         })
         .filter_map(|gain| behavior_family(&gain.id, gain.crit))
         .collect();
     if added.is_empty() {
-        return Vec::new();
+        return;
     }
-    for finding in pairs
+
+    // Only complete artifacts have a meaningful denominator. Directory
+    // comparisons can omit untouched files altogether.
+    let whole = pairs
         .iter()
-        .filter_map(|pair| pair.old.as_ref())
-        .flat_map(|unit| &unit.findings)
-    {
-        if let Some(family) = behavior_family(&finding.id, finding.crit) {
-            added.remove(family);
-            if added.is_empty() {
-                return Vec::new();
-            }
+        .any(|p| p.path == ROOT && p.old.is_some() && p.new.is_some())
+        && pairs
+            .iter()
+            .all(|p| p.old.iter().chain(&p.new).all(|unit| unit.complete))
+        && !entries
+            .iter()
+            .any(|e| e.scopes.traits.as_ref().is_some_and(|s| s.truncated));
+    let mut before = FxHashSet::default();
+    for family in families(pairs.iter().filter_map(|p| p.old.as_ref())) {
+        added.remove(family);
+        if added.is_empty() {
+            return;
+        }
+        if whole {
+            before.insert(family);
         }
     }
-    let mut added: Vec<String> = added.into_iter().map(str::to_owned).collect();
+    if whole {
+        let after: FxHashSet<_> = families(pairs.iter().filter_map(|p| p.new.as_ref())).collect();
+        delta.insert("behavior_families_before".into(), before.len().into());
+        delta.insert("behavior_families_after".into(), after.len().into());
+    }
+    let mut added: Vec<_> = added.into_iter().collect();
     added.sort_unstable();
-    added
+    delta.insert("behavior_families_added".into(), serde_json::json!(added));
+}
+
+fn families<'a>(units: impl Iterator<Item = &'a DiffUnit>) -> impl Iterator<Item = &'a str> {
+    units
+        .flat_map(|unit| &unit.findings)
+        .filter_map(|f| behavior_family(&f.id, f.crit))
 }
 
 fn behavior_family(id: &str, criticality: Criticality) -> Option<&str> {
@@ -863,8 +965,8 @@ fn units_from_report(report: &AnalysisReport, root_rel: &str) -> Vec<DiffUnit> {
             .as_deref()
             .map(scopes::flatten_kv_for_diff)
             .unwrap_or_default(),
-        imports: report.imports.clone(),
-        exports: report.exports.clone(),
+        symbols: symbols(&report.imports, &report.exports, None),
+        complete: inventory_complete(&report.analysis_gaps),
         strings: report.strings.clone(),
         sections: report.sections.clone(),
         identity: report.identity.clone(),
@@ -874,6 +976,38 @@ fn units_from_report(report: &AnalysisReport, root_rel: &str) -> Vec<DiffUnit> {
         out.push(unit_from_member(fa, root_rel, ARCHIVE_DELIMITER));
     }
     out
+}
+
+// Compact members release their typed vectors after projecting them. Keep
+// only the fields used by diff, including on a replay from the compact wire.
+fn symbols(
+    imports: &[Import],
+    exports: &[Export],
+    compact: Option<&crate::types::compact::CompactFacts>,
+) -> Vec<SymbolChange> {
+    let import = |symbol: &str, library: Option<&str>| SymbolChange {
+        symbol: symbol.to_owned(),
+        kind: SymbolKind::Import,
+        library: library.filter(|lib| !lib.is_empty()).map(str::to_owned),
+    };
+    let export = |symbol: &str| SymbolChange {
+        symbol: symbol.to_owned(),
+        kind: SymbolKind::Export,
+        library: None,
+    };
+    if let Some(facts) = compact {
+        return facts
+            .imports
+            .iter()
+            .map(|i| import(&i.name, Some(&i.library)))
+            .chain(facts.exports.iter().map(|e| export(&e.name)))
+            .collect();
+    }
+    imports
+        .iter()
+        .map(|i| import(&i.symbol, i.library.as_deref()))
+        .chain(exports.iter().map(|e| export(&e.symbol)))
+        .collect()
 }
 
 fn unit_from_member(fa: &FileAnalysis, root_rel: &str, delim: &str) -> DiffUnit {
@@ -897,8 +1031,8 @@ fn unit_from_member(fa: &FileAnalysis, root_rel: &str, delim: &str) -> DiffUnit 
         // `FileAnalysis.kv` — the per-file nested values tree is no longer
         // retained.
         kv_flat: scopes::kv_flat_from_map(&fa.kv),
-        imports: fa.imports.clone(),
-        exports: fa.exports.clone(),
+        symbols: symbols(&fa.imports, &fa.exports, fa.precompact_facts.as_ref()),
+        complete: inventory_complete(&fa.analysis_gaps),
         strings: fa.strings.clone(),
         sections: fa.sections.clone(),
         identity: fa.identity.clone(),

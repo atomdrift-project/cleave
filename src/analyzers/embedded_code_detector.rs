@@ -220,17 +220,28 @@ pub(crate) fn analyze_interpreter_snippet(
     cancelled: Option<&AtomicBool>,
 ) -> Option<FileAnalysis> {
     let virtual_path = leaf_path(parent_path, file_type.label(), offset);
-    let analyzer = UnifiedSourceAnalyzer::for_file_type(&file_type)?
-        .with_engine(engine.clone())
-        .without_embedded_detection()
-        .with_parent(host_file_type.copied().unwrap_or(FileType::Unknown), None);
     if let Some(flag) = cancelled {
         // UnifiedSourceAnalyzer takes Arc<AtomicBool>; callers with an Arc pass it via declared_sources.
         if flag.load(Ordering::Acquire) {
             return None;
         }
     }
-    let mut report = analyzer.analyze_source_as_configured(Path::new(&virtual_path), code);
+    let parent = host_file_type.copied().unwrap_or(FileType::Unknown);
+    let mut report = if let Some(analyzer) = UnifiedSourceAnalyzer::for_file_type(&file_type) {
+        analyzer
+            .with_engine(engine.clone())
+            .without_embedded_detection()
+            .with_parent(parent, None)
+            .analyze_source_as_configured(Path::new(&virtual_path), code)
+    } else if matches!(file_type, FileType::SystemdService) {
+        super::generic::GenericAnalyzer::new(file_type)
+            .with_engine(engine.clone())
+            .without_embedded_detection()
+            .with_parent(parent, None)
+            .analyze_source_as_configured(Path::new(&virtual_path), code)
+    } else {
+        return None;
+    };
     capture_layer_context(&mut report, code.as_bytes(), file_type, engine);
     let (leaf, _) = report.into_leaf(engine, virtual_path, depth, code.as_bytes());
     Some(leaf)

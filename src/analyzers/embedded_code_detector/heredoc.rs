@@ -207,11 +207,14 @@ impl<'a> Script<'a> {
     }
 
     /// The language of a script saved as `name`: what its first line says, or
-    /// else its extension, or else what runs it.
+    /// else systemd unit structure, or else its extension, or else what runs it.
     fn script_language(&mut self, name: &str, body: &str) -> Option<FileType> {
         let first = body.lines().next().unwrap_or_default().trim_start();
         if let Some(shebang) = first.strip_prefix("#!") {
             return Interpreter::mentioned(shebang).map(|found| found.language(&[]));
+        }
+        if looks_like_systemd_unit(body) {
+            return Some(FileType::SystemdService);
         }
         let extension = base_name(name)
             .rsplit_once('.')
@@ -377,6 +380,33 @@ fn line_after(text: &str, at: usize) -> usize {
 /// The file a command name or path ends in.
 fn base_name(word: &str) -> &str {
     word.rsplit(['/', '\\']).next().unwrap_or(word)
+}
+
+/// Whether a saved heredoc body is a Linux systemd unit (`.service`, `.timer`,
+/// `.socket`, `.path`).
+fn looks_like_systemd_unit(body: &str) -> bool {
+    let Some(first) = body
+        .lines()
+        .map(str::trim_start)
+        .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
+    else {
+        return false;
+    };
+    let has_header = first.starts_with("[Unit]")
+        || first.starts_with("[Service]")
+        || first.starts_with("[Timer]")
+        || first.starts_with("[Socket]")
+        || first.starts_with("[Path]");
+    if !has_header {
+        return false;
+    }
+    (body.contains("[Service]") && (body.contains("ExecStart=") || body.contains("ExecStartPre=")))
+        || (body.contains("[Timer]")
+            && (body.contains("OnCalendar=")
+                || body.contains("OnBootSec=")
+                || body.contains("OnUnitActiveSec=")))
+        || (body.contains("[Socket]")
+            && (body.contains("ListenStream=") || body.contains("ListenDatagram=")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

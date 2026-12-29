@@ -8,11 +8,11 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
-use crate::types::binary::{Export, Import, Section, StringInfo};
+use crate::types::binary::{Section, StringInfo};
 use crate::types::traits_findings::Finding;
 use crate::types::{
     Changed, KvChange, MetricChange, ScopeDiff, SectionChange, StringChange, SymbolChange,
-    SymbolKind, TraitChange,
+    TraitChange,
 };
 
 use super::DiffUnit;
@@ -623,54 +623,12 @@ pub(super) fn diff_symbols(
     new: &DiffUnit,
     limit: usize,
 ) -> ScopeDiff<SymbolChange> {
-    // Some upstream extractors emit the same symbol multiple times (e.g.
-    // each call site of an import). Dedupe by `(kind, library, symbol)`
-    // before diffing so the output doesn't repeat the same entry.
-    // Tuple-keyed dedup. Replaces an earlier `format!("{:?}:{}:{}",...)`
-    // hot path that allocated a `String` per symbol (~10K-50K
-    // allocations on shared-library imports on a typical binary).
-    fn key(c: &SymbolChange) -> (SymbolKind, String, String) {
-        (
-            c.kind,
-            c.library.clone().unwrap_or_default(),
-            c.symbol.clone(),
-        )
-    }
-    let to_changes = |imports: &[Import], exports: &[Export]| -> Vec<SymbolChange> {
-        let mut seen: FxHashSet<(SymbolKind, String, String)> = FxHashSet::default();
-        let mut v: Vec<SymbolChange> = Vec::with_capacity(imports.len() + exports.len());
-        let mut push = |v: &mut Vec<SymbolChange>, c: SymbolChange| {
-            if seen.insert(key(&c)) {
-                v.push(c);
-            }
-        };
-        for i in imports {
-            push(
-                &mut v,
-                SymbolChange {
-                    symbol: i.symbol.clone(),
-                    kind: SymbolKind::Import,
-                    library: i.library.clone(),
-                },
-            );
-        }
-        for e in exports {
-            push(
-                &mut v,
-                SymbolChange {
-                    symbol: e.symbol.clone(),
-                    kind: SymbolKind::Export,
-                    library: None,
-                },
-            );
-        }
-        v
-    };
-
-    let old_v = to_changes(&old.imports, &old.exports);
-    let new_v = to_changes(&new.imports, &new.exports);
-
-    set_diff(&old_v, &new_v, key, limit)
+    set_diff(
+        &old.symbols,
+        &new.symbols,
+        |s| (s.kind, s.library.as_deref(), s.symbol.as_str()),
+        limit,
+    )
 }
 
 // =============================================================================
@@ -684,7 +642,7 @@ pub(super) fn diff_strings(
 ) -> ScopeDiff<StringChange> {
     let old_v: Vec<StringChange> = unique_strings(&old.strings);
     let new_v: Vec<StringChange> = unique_strings(&new.strings);
-    set_diff(&old_v, &new_v, |c| c.value.clone(), limit)
+    set_diff(&old_v, &new_v, |c| c.value.as_str(), limit)
 }
 
 fn unique_strings(strings: &[StringInfo]) -> Vec<StringChange> {
@@ -766,30 +724,30 @@ fn section_neq(a: &Section, b: &Section) -> bool {
 /// Set-difference helper for scopes whose items have no field-level "changed"
 /// semantics — every item is either present or absent. Caller supplies a key
 /// function used for identity.
-fn set_diff<T, K, F>(old: &[T], new: &[T], key: F, limit: usize) -> ScopeDiff<T>
+fn set_diff<'a, T, K, F>(old: &'a [T], new: &'a [T], key: F, limit: usize) -> ScopeDiff<T>
 where
     T: Clone,
     K: std::hash::Hash + Eq,
-    F: Fn(&T) -> K,
+    F: Fn(&'a T) -> K,
 {
-    let old_keys: FxHashSet<K> = old.iter().map(&key).collect();
-    let new_keys: FxHashSet<K> = new.iter().map(&key).collect();
-
+    // Repeated import sites count once. Borrow the keys and clone only the
+    // differences, after the byte-identical member fast path.
+    let mut old_keys: FxHashSet<K> = old.iter().map(&key).collect();
+    let mut new_keys = FxHashSet::default();
     let mut diff = ScopeDiff::<T> {
-        old_count: old.len() as u32,
-        new_count: new.len() as u32,
-        old_weight: old.len() as f32,
-        new_weight: new.len() as f32,
+        old_count: old_keys.len() as u32,
         ..Default::default()
     };
-
     for item in new {
-        if !old_keys.contains(&key(item)) {
+        if new_keys.insert(key(item)) && !old_keys.contains(&key(item)) {
             diff.added.push(item.clone());
         }
     }
+    diff.new_count = new_keys.len() as u32;
+    diff.old_weight = diff.old_count as f32;
+    diff.new_weight = diff.new_count as f32;
     for item in old {
-        if !new_keys.contains(&key(item)) {
+        if !new_keys.contains(&key(item)) && old_keys.remove(&key(item)) {
             diff.removed.push(item.clone());
         }
     }

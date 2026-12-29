@@ -225,7 +225,7 @@ fn softpeak_live_real_sample_is_hostile_by_behavior() {
     };
 
     let hostile =
-        "objectives/execution/trigger/document::htmlhelp-hidden-bypass-scripted-execution";
+        "objectives/execution/trigger/document/htmlhelp::htmlhelp-hidden-bypass-scripted-execution";
     assert_eq!(
         crit(hostile),
         Some(HOSTILE),

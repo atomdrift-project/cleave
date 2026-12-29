@@ -235,13 +235,6 @@ pub(super) fn graft_reference_outcome_container(
     });
     container.findings = parent.findings.clone();
     container.filefacts_metrics = parent.filefacts_metrics.clone();
-    let mut origins = rustc_hash::FxHashMap::default();
-    let bit = crate::composite_rules::FileType::from_str(&parent.file_type).type_bit();
-    // After finalize, a finding copied up from a child names it in `src`;
-    // only the parent's own findings carry the parent's type.
-    for finding in parent.findings.iter().filter(|f| f.src.is_none()) {
-        *origins.entry(finding.id.to_string()).or_default() |= bit;
-    }
     let members: Vec<_> = report
         .files
         .iter()
@@ -251,12 +244,31 @@ pub(super) fn graft_reference_outcome_container(
                 .is_some_and(|(p, _)| p == parent.path)
         })
         .collect();
+    let mut origins = rustc_hash::FxHashMap::default();
     crate::types::core::stamp_child_origins(
         &container.target,
         &report.files,
         members.iter().copied(),
         &mut origins,
     );
+    let bit = crate::composite_rules::FileType::from_str(&parent.file_type).type_bit();
+    // Native parent findings (`src.is_none()`) always carry the parent's type.
+    // Container-level composites whose evidence cites a member get tagged with
+    // `src = Some(member_id)` during finalize while living only on `parent`;
+    // when no member produced that id, it still belongs to `parent` (mirroring
+    // `pipeline::container_origins`).
+    for finding in &parent.findings {
+        if finding.src.is_none() {
+            match origins.get_mut(finding.id.as_str()) {
+                Some(mask) => *mask |= bit,
+                None => {
+                    origins.insert(finding.id.to_string(), bit);
+                }
+            }
+        } else if !origins.contains_key(finding.id.as_str()) {
+            origins.insert(finding.id.to_string(), bit);
+        }
+    }
     let nested: Vec<_> = members.iter().flat_map(|member| &member.findings).collect();
     // Grafting runs after analysis, when the member's bytes are gone; rules
     // that read container bytes see none here, as they would in a report.

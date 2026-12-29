@@ -21,6 +21,7 @@
 mod release;
 mod rules;
 mod scopes;
+mod stored;
 
 pub mod format;
 
@@ -71,6 +72,25 @@ impl ScopeMask {
             symbols: true,
             strings: true,
             sections: true,
+        }
+    }
+
+    /// Scopes reliably preserved in Hopper's stored version 8 results.
+    ///
+    /// Stored results retain full traits, identity, and model-projected facts,
+    /// omitting KV trees, string tables, sections, and non-model metrics/symbols.
+    /// Enabling only `traits` avoids spurious additions when comparing a stored
+    /// baseline against a freshly analyzed artifact; diff rules still read
+    /// `delta.old.*` / `delta.growth.*` for metrics present on both sides.
+    #[must_use]
+    pub const fn stored_report() -> Self {
+        Self {
+            traits: true,
+            metrics: false,
+            kv: false,
+            symbols: false,
+            strings: false,
+            sections: false,
         }
     }
 
@@ -263,11 +283,65 @@ impl DiffInput {
         Self(units_from_report(report, ROOT))
     }
 
+    /// Reconstruct diff inputs from a decompressed Hopper version 8 NDJSON
+    /// result body.
+    ///
+    /// # Errors
+    /// When the body is not valid UTF-8, uses a schema other than version 8,
+    /// or is malformed or truncated.
+    pub fn from_v8_result(ndjson: &[u8]) -> Result<Self> {
+        stored::units_from_v8_result(ndjson).map(Self)
+    }
+
     /// Digest of the scanned artifact at the root of this report.
     #[must_use]
     pub fn sha256(&self) -> &str {
         &self.0[0].sha
     }
+}
+
+/// Compare two pre-built [`DiffInput`]s without scanning either side again.
+///
+/// Works for both fresh [`DiffInput::from_report`] inputs and stored version 8
+/// results decoded via [`DiffInput::from_v8_result`].
+///
+/// # Errors
+/// When the shared rules cannot be loaded.
+pub fn diff_inputs(
+    old: (&Path, DiffInput),
+    new: (&Path, DiffInput),
+    scope_mask: ScopeMask,
+    limit_changes: usize,
+) -> Result<AnalysisReport> {
+    let mapper = crate::shared_resources::capability_mapper()?;
+    Ok(diff_inputs_with_mapper(
+        old,
+        new,
+        scope_mask,
+        limit_changes,
+        &mapper,
+    ))
+}
+
+fn diff_inputs_with_mapper(
+    old: (&Path, DiffInput),
+    new: (&Path, DiffInput),
+    scope_mask: ScopeMask,
+    limit_changes: usize,
+    mapper: &crate::CapabilityMapper,
+) -> AnalysisReport {
+    let (old_path, old_input) = old;
+    let (new_path, new_input) = new;
+    let compared = compare_units(
+        old_path,
+        new_path,
+        old_input.0,
+        new_input.0,
+        scope_mask,
+        limit_changes,
+        false,
+    );
+    finish_diff(old_path, new_path, compared, mapper)
 }
 
 /// Compare two files or archives without scanning either again.
@@ -282,19 +356,12 @@ pub fn diff_reports(
     scope_mask: ScopeMask,
     limit_changes: usize,
 ) -> Result<AnalysisReport> {
-    let mapper = crate::shared_resources::capability_mapper()?;
-    let (old_path, old_report) = old;
-    let (new_path, new_report) = new;
-    let compared = compare_units(
-        old_path,
-        new_path,
-        units_from_report(old_report, ROOT),
-        new_report.0,
+    diff_inputs(
+        (old.0, DiffInput::from_report(old.1)),
+        new,
         scope_mask,
         limit_changes,
-        false,
-    );
-    Ok(finish_diff(old_path, new_path, compared, &mapper))
+    )
 }
 
 fn finish_diff(

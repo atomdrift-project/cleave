@@ -2,6 +2,24 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.8.0 (2026-12-28)
+
+### Features
+
+- Rules can now judge what a patch or release changed, matching gained or lost traits and `delta.` facts.
+- Diff reports now classify version jumps, print diff findings first, and carry byte `spans` on trait changes.
+- Pass a second path to `test-rules` to debug diff rules; fixture validation now judges old/new diff pairs too.
+- Library users can compare already-scanned artifacts in memory with `diff_reports`, instead of scanning them twice.
+
+### Fixes
+
+- Empty 7z archives with a folder and no packed streams no longer panic during extraction.
+- Source-only JARs now take the ordinary ZIP path, and decoded snippets carry source context instead of arriving bare.
+
+### Optimizations
+
+- Differential tarball reads now reuse unchanged members from the baseline and spill large archives to disk.
+
 ## 3.7.1 (2026-12-25)
 
 ### Security

@@ -427,7 +427,7 @@ dependencies = [
 [[package]]
 name = "binform"
 version = "1.0.1"
-source = "git+https://github.com/atomdrift-project/binform.git#bb1581de2513d9c48e165a4fffa2a2a78293257b"
+source = "git+https://github.com/atomdrift-project/binform.git#3b0c15b251efb1e921a172dc04763139c887c143"
 dependencies = [
  "gimli 0.32.3",
  "iced-x86",
@@ -1811,7 +1811,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.6.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#8b2b9cff94168bf152543357c4c853dae9e40fcd"
+source = "git+https://github.com/atomdrift-project/filefacts.git#0f55b99ac82e0bb6a439a933b667df84fa7bf7b5"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -4740,7 +4740,7 @@ dependencies = [
 [[package]]
 name = "stng"
 version = "3.2.2"
-source = "git+https://github.com/atomdrift-project/stng.git#f43a2cecfac28729774eb84a7e0b139d935654bb"
+source = "git+https://github.com/atomdrift-project/stng.git#3a5688b3f26fec6a6801f4e67dfd673012617957"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -5298,7 +5298,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#8b2b9cff94168bf152543357c4c853dae9e40fcd"
+source = "git+https://github.com/atomdrift-project/filefacts.git#0f55b99ac82e0bb6a439a933b667df84fa7bf7b5"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5558,7 +5558,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "1.0.1"
-source = "git+https://github.com/atomdrift-project/unpack.git#892f3532ab9fcbbe93caf2257c57073c4640242d"
+source = "git+https://github.com/atomdrift-project/unpack.git#c6bebcede211e050bbd22afdf9dd54b9e3e26511"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -6488,7 +6488,7 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 [[package]]
 name = "xz2"
 version = "0.1.7"
-source = "git+https://github.com/atomdrift-project/filefacts.git#8b2b9cff94168bf152543357c4c853dae9e40fcd"
+source = "git+https://github.com/atomdrift-project/filefacts.git#0f55b99ac82e0bb6a439a933b667df84fa7bf7b5"
 dependencies = [
  "liblzma",
 ]

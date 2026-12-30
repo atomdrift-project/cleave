@@ -48,10 +48,18 @@ pub fn read(input: &str) -> Result<LoadedReport> {
     decode(&bytes).with_context(|| format!("decoding report {input}"))
 }
 
-/// Decode supported reports or a scan envelope without a whole-document DOM.
-/// Version dispatch borrows only the envelope's raw JSON, then parses directly
-/// into the selected typed format. Unknown versions fail explicitly.
+/// Decode supported reports (`CompactReport` v8/v9, Hopper/beamline v8
+/// NDJSON, raw v3, or a scan envelope) without a whole-document DOM.
+/// Version dispatch inspects the header before parsing directly into the
+/// selected typed format. Unknown versions fail explicitly.
 pub fn decode(bytes: &[u8]) -> Result<LoadedReport> {
+    if crate::v8_result::looks_like_v8_ndjson(bytes) {
+        let decoded = crate::v8_result::decode(bytes, None)?;
+        let loaded = from_compact(decoded.compact)?;
+        validate(&loaded.report)?;
+        return Ok(loaded);
+    }
+
     #[derive(serde::Deserialize)]
     struct Header<'a> {
         #[serde(default, borrow)]
@@ -97,7 +105,9 @@ pub fn decode(bytes: &[u8]) -> Result<LoadedReport> {
                 warnings,
             }
         }
-        _ => bail!("unsupported report version {version:?}; expected compact v8 or v9, or raw v3"),
+        _ => bail!(
+            "unsupported report version {version:?}; expected compact v8 or v9, v8 NDJSON, or raw v3"
+        ),
     };
     validate(&loaded.report)?;
     Ok(loaded)
@@ -355,5 +365,37 @@ mod tests {
         let loaded = decode(&serde_json::to_vec(&value).expect("encode")).expect("decodes");
         validate(&loaded.report).expect("renderable");
         assert_eq!(loaded.report.files[0].findings[0].src, Some(78));
+    }
+
+    #[test]
+    fn decodes_and_renders_v8_ndjson_consistently_with_diff_input() {
+        let v8 = concat!(
+            r#"{"v":8,"files":2,"scan":{"at":"2026-12-28T00:00:00Z","engine":"3.4.2","ruleset":"abc12"}}"#,
+            "\n",
+            r#"{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":512,"type":"zip","report":"r0","ident":{"name":{"value":"demo","source":"package.json","verified":false},"trust":"unsigned"},"contents":{"children":[1],"paths":["index.js"]}}"#,
+            "\n",
+            r#"{"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":12,"type":"javascript","report":"r1"}"#,
+            "\n",
+            r#"{"traits":[{"id":"micro-behaviors/process::eval","crit":3,"desc":"Evaluates received code","conf":0.95,"from":[{"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}]}"#,
+            "\n",
+            r#"{"ctx":[{"col":1,"line":1,"ln":0,"s":"eval(data);\n"}],"traits":[{"id":"micro-behaviors/process::eval","crit":3,"desc":"Evaluates received code","conf":0.95,"spans":[[0,4]]}]}"#,
+            "\n",
+        );
+
+        let loaded = decode(v8.as_bytes()).expect("v8 NDJSON decodes in report_input");
+        assert_eq!(loaded.traits_version.as_deref(), Some("abc12"));
+        assert_eq!(loaded.report.files.len(), 2);
+        assert_eq!(loaded.report.files[0].path, "demo");
+        assert_eq!(loaded.report.files[0].findings[0].src, Some(1));
+        assert_eq!(loaded.report.files[1].path, "demo!!index.js");
+        assert!(rendered(&loaded.report).contains("eval(data)"));
+
+        // Same wire document must decode cleanly through the diff path too.
+        let diff_input = crate::diff::DiffInput::from_v8_result(v8.as_bytes())
+            .expect("v8 NDJSON decodes in diff");
+        assert_eq!(
+            diff_input.sha256(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
     }
 }

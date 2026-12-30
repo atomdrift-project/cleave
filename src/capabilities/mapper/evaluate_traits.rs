@@ -1249,31 +1249,144 @@ impl super::CapabilityMapper {
         let trait_sigs = &indexes.signatures;
         let mut doomed_indices: Vec<usize> = Vec::new();
         let mut rest_indices: Vec<usize> = Vec::with_capacity(filtered_indices.len() / 8);
-        for &idx in filtered_indices {
-            let tf = eval_flags[idx];
-            if use_string_prefilters {
-                if !dependent_only
-                    && !is_raw_text
-                    && (tf & (super::flags::SIMPLE_EXACT | super::flags::SIMPLE_SUBSTR)) != 0
-                    && (tf & super::flags::TEXT_ENCODING_NONE) == 0
-                    && !cache
-                        .cached_evidence
-                        .get(&idx)
-                        .is_some_and(|e| !e.is_empty())
-                {
+
+        // Fast path: full worklist with dense bitsets and no per-trait telemetry.
+        // Evaluates 64 traits per word against the pre-computed gate bitsets so
+        // ~95% of traits are eliminated in L1 cache without touching `eval_flags`,
+        // `trait_sigs`, or `doomed_index`. Surviving indices visit in identical
+        // ascending order.
+        if !gate_stats
+            && changed_ids.is_none()
+            && let Some(b) = bits
+        {
+            let all_words = worklist.all_bits.words();
+            let exact_words = worklist.exact_gated.words();
+            let substr_words = worklist.substr_gated.words();
+            let regex_words = worklist.regex_gated.words();
+            let symbol_words = worklist.symbol_gated.words();
+            let literal_words = worklist.literal_gated.words();
+            let hex_words = worklist.hex_gated.words();
+            let raw_gated_words = if can_gate_raw_text {
+                worklist.raw_or_text_gated.words()
+            } else {
+                worklist.raw_only_gated.words()
+            };
+            let non_ascii_words = if can_gate_raw_text {
+                worklist.non_ascii_raw_or_text.words()
+            } else {
+                worklist.non_ascii_raw_only.words()
+            };
+            let str_matched_words = b.string_matched.words();
+            let regex_cand_words = b.regex_candidates.words();
+            let sym_matched_words = b.symbol_matched.words();
+            let lit_cand_words = b
+                .literal_candidates
+                .as_ref()
+                .map(crate::capabilities::indexes::TraitBitSet::words);
+            let hex_matched_words = b
+                .hex_matched
+                .as_ref()
+                .map(crate::capabilities::indexes::TraitBitSet::words);
+            let raw_matched_words = b
+                .raw_regex_matches
+                .as_ref()
+                .map(crate::capabilities::indexes::TraitBitSet::words);
+            let check_simple_evidence = use_string_prefilters && !dependent_only && !is_raw_text;
+
+            for (w, &all_word) in all_words.iter().enumerate() {
+                let mut mask = all_word;
+                if mask == 0 {
                     continue;
                 }
-                if tf & super::flags::IDX_EXACT != 0 {
-                    let hit = match bits {
-                        Some(b) => b.string_matched.contains(idx),
-                        None => cache.string_matched_traits.contains(&idx),
-                    };
-                    if !hit {
-                        continue;
+                if use_string_prefilters {
+                    let sm = str_matched_words.get(w).copied().unwrap_or(0);
+                    mask &= !exact_words.get(w).copied().unwrap_or(0) | sm;
+                    if !is_raw_text {
+                        let rc = regex_cand_words.get(w).copied().unwrap_or(0);
+                        mask &= !substr_words.get(w).copied().unwrap_or(0) | sm;
+                        mask &= !regex_words.get(w).copied().unwrap_or(0) | rc;
                     }
                 }
-                if !is_raw_text {
-                    if tf & super::flags::IDX_SUBSTR != 0 {
+                if !dependent_only {
+                    let sym = sym_matched_words.get(w).copied().unwrap_or(0);
+                    mask &= !symbol_words.get(w).copied().unwrap_or(0) | sym;
+                }
+                if let Some(lit) = lit_cand_words {
+                    let lc = lit.get(w).copied().unwrap_or(0);
+                    mask &= !literal_words.get(w).copied().unwrap_or(0) | lc;
+                }
+                if let Some(hex) = hex_matched_words {
+                    let hm = hex.get(w).copied().unwrap_or(0);
+                    mask &= !hex_words.get(w).copied().unwrap_or(0) | hm;
+                }
+                if raw_regex_prefilter_enabled && let Some(raw) = raw_matched_words {
+                    let rm = raw.get(w).copied().unwrap_or(0);
+                    mask &= !raw_gated_words.get(w).copied().unwrap_or(0) | rm;
+                }
+                if cache.content_is_ascii {
+                    mask &= !non_ascii_words.get(w).copied().unwrap_or(0);
+                }
+                let base = w * 64;
+                while mask != 0 {
+                    let tz = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let idx = base + tz;
+                    if check_simple_evidence {
+                        let tf = eval_flags[idx];
+                        if (tf & (super::flags::SIMPLE_EXACT | super::flags::SIMPLE_SUBSTR)) != 0
+                            && (tf & super::flags::TEXT_ENCODING_NONE) == 0
+                            && !cache
+                                .cached_evidence
+                                .get(&idx)
+                                .is_some_and(|e| !e.is_empty())
+                        {
+                            continue;
+                        }
+                    }
+                    let req = trait_sigs[idx].get_or_init(|| {
+                        super::content_signature::Requirement::of(self.rules.trait_def(idx))
+                    });
+                    if !matches!(req, super::content_signature::Requirement::None) {
+                        let file_sigs = init_file_sigs();
+                        if !req.accepts(
+                            file_sigs.raw.as_ref(),
+                            file_sigs.source.as_ref(),
+                            file_sigs.path.as_ref(),
+                            file_sigs.literals.as_ref(),
+                        ) {
+                            continue;
+                        }
+                    }
+                    if doomed_index.should_skip(
+                        idx,
+                        &self.rules,
+                        &self.platforms,
+                        &ctx,
+                        indexes,
+                        cache,
+                    ) {
+                        doomed_indices.push(idx);
+                    } else {
+                        rest_indices.push(idx);
+                    }
+                }
+            }
+        } else {
+            for &idx in filtered_indices {
+                let tf = eval_flags[idx];
+                if use_string_prefilters {
+                    if !dependent_only
+                        && !is_raw_text
+                        && (tf & (super::flags::SIMPLE_EXACT | super::flags::SIMPLE_SUBSTR)) != 0
+                        && (tf & super::flags::TEXT_ENCODING_NONE) == 0
+                        && !cache
+                            .cached_evidence
+                            .get(&idx)
+                            .is_some_and(|e| !e.is_empty())
+                    {
+                        continue;
+                    }
+                    if tf & super::flags::IDX_EXACT != 0 {
                         let hit = match bits {
                             Some(b) => b.string_matched.contains(idx),
                             None => cache.string_matched_traits.contains(&idx),
@@ -1282,100 +1395,112 @@ impl super::CapabilityMapper {
                             continue;
                         }
                     }
-                    if tf & super::flags::IDX_REGEX != 0 {
-                        let hit = match bits {
-                            Some(b) => b.regex_candidates.contains(idx),
-                            None => cache.regex_candidates.contains(&idx),
-                        };
-                        if !hit {
-                            continue;
+                    if !is_raw_text {
+                        if tf & super::flags::IDX_SUBSTR != 0 {
+                            let hit = match bits {
+                                Some(b) => b.string_matched.contains(idx),
+                                None => cache.string_matched_traits.contains(&idx),
+                            };
+                            if !hit {
+                                continue;
+                            }
+                        }
+                        if tf & super::flags::IDX_REGEX != 0 {
+                            let hit = match bits {
+                                Some(b) => b.regex_candidates.contains(idx),
+                                None => cache.regex_candidates.contains(&idx),
+                            };
+                            if !hit {
+                                continue;
+                            }
                         }
                     }
                 }
-            }
-            if !dependent_only && tf & super::flags::IDX_SYMBOL != 0 {
-                let hit = match bits {
-                    Some(b) => b.symbol_matched.contains(idx),
-                    None => cache.symbol_matched_traits.contains(&idx),
-                };
-                if !hit {
-                    continue;
-                }
-            }
-            if tf & super::flags::IDX_LITERAL != 0 {
-                let miss = match bits {
-                    Some(b) => b
-                        .literal_candidates
-                        .as_ref()
-                        .is_some_and(|bs| !bs.contains(idx)),
-                    None => cache
-                        .literal_candidates
-                        .is_some_and(|cands| !cands.contains_key(&idx)),
-                };
-                if miss {
-                    continue;
-                }
-            }
-            if tf & super::flags::IDX_HEX != 0 {
-                let miss = match bits {
-                    Some(b) => b.hex_matched.as_ref().is_some_and(|bs| !bs.contains(idx)),
-                    None => cache
-                        .hex_matched_traits
-                        .is_some_and(|hits| !hits.contains(&idx)),
-                };
-                if miss {
-                    continue;
-                }
-            }
-            let has_content_regex = tf & super::flags::CONTENT_RAW != 0
-                || (tf & super::flags::CONTENT_TEXT != 0 && can_gate_raw_text);
-            if has_content_regex {
-                if gate_stats {
-                    RAW_GATE_ELIGIBLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if tf & super::flags::RAW_INDEXED != 0 {
-                        RAW_GATE_INDEXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !dependent_only && tf & super::flags::IDX_SYMBOL != 0 {
+                    let hit = match bits {
+                        Some(b) => b.symbol_matched.contains(idx),
+                        None => cache.symbol_matched_traits.contains(&idx),
+                    };
+                    if !hit {
+                        continue;
                     }
                 }
-                if raw_regex_prefilter_enabled && tf & super::flags::RAW_INDEXED != 0 {
+                if tf & super::flags::IDX_LITERAL != 0 {
                     let miss = match bits {
                         Some(b) => b
-                            .raw_regex_matches
+                            .literal_candidates
                             .as_ref()
                             .is_some_and(|bs| !bs.contains(idx)),
-                        None => cache.raw_regex_matches.is_some_and(|s| !s.contains(&idx)),
+                        None => cache
+                            .literal_candidates
+                            .is_some_and(|cands| !cands.contains_key(&idx)),
                     };
                     if miss {
+                        continue;
+                    }
+                }
+                if tf & super::flags::IDX_HEX != 0 {
+                    let miss = match bits {
+                        Some(b) => b.hex_matched.as_ref().is_some_and(|bs| !bs.contains(idx)),
+                        None => cache
+                            .hex_matched_traits
+                            .is_some_and(|hits| !hits.contains(&idx)),
+                    };
+                    if miss {
+                        continue;
+                    }
+                }
+                let has_content_regex = tf & super::flags::CONTENT_RAW != 0
+                    || (tf & super::flags::CONTENT_TEXT != 0 && can_gate_raw_text);
+                if has_content_regex {
+                    if gate_stats {
+                        RAW_GATE_ELIGIBLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if tf & super::flags::RAW_INDEXED != 0 {
+                            RAW_GATE_INDEXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    if raw_regex_prefilter_enabled && tf & super::flags::RAW_INDEXED != 0 {
+                        let miss = match bits {
+                            Some(b) => b
+                                .raw_regex_matches
+                                .as_ref()
+                                .is_some_and(|bs| !bs.contains(idx)),
+                            None => cache.raw_regex_matches.is_some_and(|s| !s.contains(&idx)),
+                        };
+                        if miss {
+                            if gate_stats {
+                                RAW_GATE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                    }
+                    if cache.content_is_ascii && tf & super::flags::REQUIRES_NON_ASCII != 0 {
                         if gate_stats {
                             RAW_GATE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         continue;
                     }
                 }
-                if cache.content_is_ascii && tf & super::flags::REQUIRES_NON_ASCII != 0 {
-                    if gate_stats {
-                        RAW_GATE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let req = trait_sigs[idx].get_or_init(|| {
+                    super::content_signature::Requirement::of(self.rules.trait_def(idx))
+                });
+                if !matches!(req, super::content_signature::Requirement::None) {
+                    let file_sigs = init_file_sigs();
+                    if !req.accepts(
+                        file_sigs.raw.as_ref(),
+                        file_sigs.source.as_ref(),
+                        file_sigs.path.as_ref(),
+                        file_sigs.literals.as_ref(),
+                    ) {
+                        continue;
                     }
-                    continue;
                 }
-            }
-            let req = trait_sigs[idx].get_or_init(|| {
-                super::content_signature::Requirement::of(self.rules.trait_def(idx))
-            });
-            if !matches!(req, super::content_signature::Requirement::None) {
-                let file_sigs = init_file_sigs();
-                if !req.accepts(
-                    file_sigs.raw.as_ref(),
-                    file_sigs.source.as_ref(),
-                    file_sigs.path.as_ref(),
-                    file_sigs.literals.as_ref(),
-                ) {
-                    continue;
+                if doomed_index.should_skip(idx, &self.rules, &self.platforms, &ctx, indexes, cache)
+                {
+                    doomed_indices.push(idx);
+                } else {
+                    rest_indices.push(idx);
                 }
-            }
-            if doomed_index.should_skip(idx, &self.rules, &self.platforms, &ctx, indexes, cache) {
-                doomed_indices.push(idx);
-            } else {
-                rest_indices.push(idx);
             }
         }
 

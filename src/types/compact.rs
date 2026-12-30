@@ -301,10 +301,18 @@ pub struct CompactDep {
 }
 
 /// One member a cross-file composite drew from, in compact form.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompactSource {
-    /// Contributing member's `files[]` id.
+    /// Contributing member's `files[]` id in scan-local compact reports.
+    ///
+    /// Omitted in content-addressed (Hopper v8) report lines, which replace
+    /// scan-local ids with [`Self::sha256`] (or omit both for self-citations).
+    #[serde(default)]
     pub file: u32,
+    /// Contributing member's SHA-256 hex digest in content-addressed
+    /// (Hopper v8) report lines. Omitted in scan-local compact reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     /// 1-based source line of the component match, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
@@ -341,9 +349,13 @@ pub struct CompactRef {
     pub offset: Option<u64>,
     /// When the reference resolves to another file in this bundle, that file's
     /// `files[]` id — the intra-bundle (file→file) edge. Absent for external
-    /// references.
-    #[serde(rename = "file", skip_serializing_if = "Option::is_none")]
+    /// references and content-addressed (Hopper v8) report lines.
+    #[serde(rename = "file", default, skip_serializing_if = "Option::is_none")]
     pub target_file: Option<u32>,
+    /// Target member's SHA-256 hex digest when a Hopper v8 report line rewrote
+    /// [`Self::target_file`] to a content-addressed citation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// Dense filefacts-backed fact block for compact v7.
@@ -909,6 +921,7 @@ fn convert_file(file: &super::file_analysis::FileAnalysis, id: u32, facts: Facts
                     srcs.iter()
                         .map(|s| CompactSource {
                             file: s.file,
+                            sha256: None,
                             line: s.line,
                             offset: s.offset,
                         })
@@ -916,6 +929,7 @@ fn convert_file(file: &super::file_analysis::FileAnalysis, id: u32, facts: Facts
                 } else if let Some(src_id) = finding.src {
                     vec![CompactSource {
                         file: src_id,
+                        sha256: None,
                         line: None,
                         offset: None,
                     }]
@@ -1074,6 +1088,7 @@ pub(crate) fn refs_from_file(file: &super::FileAnalysis) -> Vec<CompactRef> {
                         // External today; intra-bundle resolution (a report viewer's job for
                         // now) will fill this when it moves into cleave.
                         target_file: None,
+                        sha256: None,
                     })
                 })
                 .collect()

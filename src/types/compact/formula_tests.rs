@@ -142,6 +142,7 @@ fn sanitize_strips_only_dangling_references() {
     ];
     let src = |f: u32| CompactSource {
         file: f,
+        sha256: None,
         line: None,
         offset: None,
     };

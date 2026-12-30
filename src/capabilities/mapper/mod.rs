@@ -20,7 +20,7 @@
 //! - **imports**: Import finding generation and ecosystem detection
 //! - **filters**: Low-value rule filtering
 //! - **helpers**: Utility functions (file type detection, validation helpers)
-//! - **builder**: Constructor methods (empty, new, with_platforms)
+//! - **prefilter**: String and symbol prefilter builders for trait evaluation
 
 use std::sync::{Arc, OnceLock};
 
@@ -33,6 +33,8 @@ mod byte_sweeps_tests;
 #[cfg(test)]
 mod compiled_text_tests;
 mod content_signature;
+#[cfg(test)]
+mod proximity_offset_tests;
 #[cfg(test)]
 mod rule_shape_tests;
 #[cfg(test)]
@@ -68,6 +70,10 @@ pub(super) struct MatchIndexes {
     pub(super) path_inputs_by_type: parking_lot::RwLock<
         rustc_hash::FxHashMap<RuleFileType, Arc<[crate::composite_rules::PathInput]>>,
     >,
+    /// `parent.type` values that at least one rule matches by value (not just
+    /// `exists`). `None` means a rule uses a non-exact predicate on
+    /// `parent.type`, so every parent type must stay distinct.
+    pub(super) distinguished_parent_types: OnceLock<Option<rustc_hash::FxHashSet<Box<str>>>>,
     /// Every trait's string and symbol classification (exact, substr, regex,
     /// symbol), for the users that judge the whole rule set (`eval_flags`,
     /// `doomed_skip`). Built without automata: matching goes through
@@ -182,6 +188,7 @@ impl MatchIndexes {
             signatures: (0..traits.trait_count()).map(|_| OnceLock::new()).collect(),
             ast_kind_plans: Default::default(),
             path_inputs_by_type: Default::default(),
+            distinguished_parent_types: OnceLock::new(),
             trait_index,
             kinds,
             raw_content_regex_index,
@@ -256,11 +263,24 @@ impl UnlessIndex {
 
 /// Static atomic-trait worklist for one `(file_type, dependent_only)` pair,
 /// plus a reverse `trait_idx -> position` map on dependent passes so fixed-point
-/// rescans intersect nominated indices in `O(|nominated|)` while preserving order.
+/// rescans intersect nominated indices in `O(|nominated|)` while preserving order,
+/// and dense L1-resident gate bitsets so per-file filtering evaluates 64 traits
+/// per bitwise word instead of branching per trait.
 #[derive(Debug, Default)]
 pub(super) struct TraitWorklist {
     pub(super) indices: Vec<usize>,
     pub(super) positions: rustc_hash::FxHashMap<u32, u32>,
+    pub(super) all_bits: crate::capabilities::indexes::TraitBitSet,
+    pub(super) exact_gated: crate::capabilities::indexes::TraitBitSet,
+    pub(super) substr_gated: crate::capabilities::indexes::TraitBitSet,
+    pub(super) regex_gated: crate::capabilities::indexes::TraitBitSet,
+    pub(super) symbol_gated: crate::capabilities::indexes::TraitBitSet,
+    pub(super) literal_gated: crate::capabilities::indexes::TraitBitSet,
+    pub(super) hex_gated: crate::capabilities::indexes::TraitBitSet,
+    pub(super) raw_only_gated: crate::capabilities::indexes::TraitBitSet,
+    pub(super) raw_or_text_gated: crate::capabilities::indexes::TraitBitSet,
+    pub(super) non_ascii_raw_only: crate::capabilities::indexes::TraitBitSet,
+    pub(super) non_ascii_raw_or_text: crate::capabilities::indexes::TraitBitSet,
 }
 
 impl std::ops::Deref for TraitWorklist {
@@ -1047,7 +1067,79 @@ impl CapabilityMapper {
         } else {
             rustc_hash::FxHashMap::default()
         };
-        let arc = Arc::new(TraitWorklist { indices, positions });
+        let num_traits = self.rules.trait_count();
+        let eval_flags = self.trait_eval_flags();
+        let mut all_bits = crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut exact_gated = crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut substr_gated = crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut regex_gated = crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut symbol_gated = crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut literal_gated =
+            crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut hex_gated = crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut raw_only_gated =
+            crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut raw_or_text_gated =
+            crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut non_ascii_raw_only =
+            crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        let mut non_ascii_raw_or_text =
+            crate::capabilities::indexes::TraitBitSet::with_capacity(num_traits);
+        for &idx in &indices {
+            all_bits.insert(idx);
+            let tf = eval_flags[idx];
+            if tf & flags::IDX_EXACT != 0 {
+                exact_gated.insert(idx);
+            }
+            if tf & flags::IDX_SUBSTR != 0 {
+                substr_gated.insert(idx);
+            }
+            if tf & flags::IDX_REGEX != 0 {
+                regex_gated.insert(idx);
+            }
+            if tf & flags::IDX_SYMBOL != 0 {
+                symbol_gated.insert(idx);
+            }
+            if tf & flags::IDX_LITERAL != 0 {
+                literal_gated.insert(idx);
+            }
+            if tf & flags::IDX_HEX != 0 {
+                hex_gated.insert(idx);
+            }
+            let raw_content = tf & flags::CONTENT_RAW != 0;
+            let raw_or_text = raw_content || (tf & flags::CONTENT_TEXT != 0);
+            if tf & flags::RAW_INDEXED != 0 {
+                if raw_content {
+                    raw_only_gated.insert(idx);
+                }
+                if raw_or_text {
+                    raw_or_text_gated.insert(idx);
+                }
+            }
+            if tf & flags::REQUIRES_NON_ASCII != 0 {
+                if raw_content {
+                    non_ascii_raw_only.insert(idx);
+                }
+                if raw_or_text {
+                    non_ascii_raw_or_text.insert(idx);
+                }
+            }
+        }
+        let arc = Arc::new(TraitWorklist {
+            indices,
+            positions,
+            all_bits,
+            exact_gated,
+            substr_gated,
+            regex_gated,
+            symbol_gated,
+            literal_gated,
+            hex_gated,
+            raw_only_gated,
+            raw_or_text_gated,
+            non_ascii_raw_only,
+            non_ascii_raw_or_text,
+        });
         self.trait_worklists.write().insert(key, Arc::clone(&arc));
         arc
     }
@@ -1371,6 +1463,50 @@ impl CapabilityMapper {
         self.warm_fan_out(true);
     }
 
+    /// Pre-warm per-file-type raw-content regex sets, trait/composite worklists,
+    /// and AST kind plans for the common package-ecosystem file types. Intended
+    /// for long-running interactive servers at startup so the first burst of
+    /// requests never stalls on cold Aho-Corasick builds while avoiding the RAM
+    /// cost of warming all 150+ niche formats.
+    pub fn warm_server_file_types(&self) {
+        const COMMON: [RuleFileType; 26] = [
+            RuleFileType::Go,
+            RuleFileType::Rust,
+            RuleFileType::JavaScript,
+            RuleFileType::TypeScript,
+            RuleFileType::Python,
+            RuleFileType::Shell,
+            RuleFileType::Json,
+            RuleFileType::Yaml,
+            RuleFileType::Markdown,
+            RuleFileType::Text,
+            RuleFileType::Html,
+            RuleFileType::Xml,
+            RuleFileType::C,
+            RuleFileType::Cpp,
+            RuleFileType::Java,
+            RuleFileType::Perl,
+            RuleFileType::Ruby,
+            RuleFileType::Php,
+            RuleFileType::Data,
+            RuleFileType::PackageJson,
+            RuleFileType::PackageLockJson,
+            RuleFileType::CargoToml,
+            RuleFileType::CargoLock,
+            RuleFileType::GoMod,
+            RuleFileType::GoSum,
+            RuleFileType::GithubActions,
+        ];
+        let indexes = self.match_indexes();
+        COMMON.par_iter().for_each(|&ft| {
+            indexes.raw_content_regex_index.warm_type(&ft);
+            let _ = self.trait_worklist(ft, false);
+            let _ = self.trait_worklist(ft, true);
+            let _ = self.composite_worklists(ft);
+            let _ = self.ast_kind_cache_plan(ft);
+        });
+    }
+
     fn warm_fan_out(&self, every_file_type: bool) {
         rayon::join(
             // One string and symbol index over every trait: a fan-out meets
@@ -1452,295 +1588,9 @@ mod path_ref_tests {
     }
 }
 
-/// Build the synthetic `StringInfo` entries for the string-match haystack —
-/// import and export symbol names surfaced as strings so `type: text`/`string`
-/// traits can match them. The caller chains these (cheap, bounded by symbol
-/// count) after `report.strings`, which is borrowed by reference rather than
-/// deep-copied into the haystack.
-pub(super) fn build_string_pseudo_entries(
-    report: &crate::types::AnalysisReport,
-) -> Vec<crate::types::StringInfo> {
-    let mut all_strings = Vec::with_capacity(report.imports.len() + report.exports.len());
-    for imp in &report.imports {
-        let offset = imp.offset.as_ref().and_then(|s| {
-            let s = s.trim().trim_start_matches("0x").trim_start_matches("0X");
-            u64::from_str_radix(s, 16).ok()
-        });
-        all_strings.push(crate::types::StringInfo {
-            value: imp.symbol.clone().into(),
-            offset,
-            encoding: "symbol".to_string(),
-            string_type: Some(crate::types::StringType::Import),
-            section: None,
-            encoding_chain: Vec::new(),
-            fragments: None,
-        });
-    }
-    for exp in &report.exports {
-        let offset = exp.offset.as_ref().and_then(|s| {
-            let s = s.trim().trim_start_matches("0x").trim_start_matches("0X");
-            u64::from_str_radix(s, 16).ok()
-        });
-        all_strings.push(crate::types::StringInfo {
-            value: exp.symbol.clone().into(),
-            offset,
-            encoding: "symbol".to_string(),
-            string_type: Some(crate::types::StringType::Export),
-            section: None,
-            encoding_chain: Vec::new(),
-            fragments: None,
-        });
-    }
-    all_strings
-}
-
-/// String-index skip sets for one file.
-///
-/// On source (`uses_raw_text_search`), `source_text_prefiltered` is set only
-/// when the raw file was scanned as one haystack. Exact/substr/regex-prefix
-/// skips are then sound because `eval_text` searches those same bytes.
-/// Cached evidence stays empty on that path — do not take the PE fast path
-/// that would emit extracted-string evidence in place of `eval_raw`.
-pub(super) struct StringPrefilter {
-    pub matched: rustc_hash::FxHashSet<usize>,
-    pub evidence: rustc_hash::FxHashMap<usize, Vec<crate::types::Evidence>>,
-    pub regex_candidates: rustc_hash::FxHashSet<usize>,
-    /// Per regex trait, the `report.strings` indices holding its prefix
-    /// literal (see `StringMatchIndex::find_regex_candidate_strings`).
-    /// Empty on the raw-source path.
-    pub regex_candidate_strings: RegexCandidateStrings,
-    pub source_text_prefiltered: bool,
-}
-
-/// Candidate string lists for literal-bearing regex `type: text` traits,
-/// valid for a `report.strings` of exactly `native_len` entries.
-#[derive(Default)]
-pub(crate) struct RegexCandidateStrings {
-    pub lists: rustc_hash::FxHashMap<usize, Vec<u32>>,
-    pub native_len: usize,
-}
-
-/// Whether the prefilters of the file `binary_data` are built side by side:
-/// from a megabyte, when this thread may hand work to the pool. Below that
-/// each is done before a second thread could take another.
-pub(super) fn prefilters_side_by_side(binary_data: &[u8]) -> bool {
-    binary_data.len() >= 1 << 20 && crate::rayon_nest::inner_work_parallel()
-}
-
-pub(super) fn build_string_prefilter(
-    index: &StringMatchIndex,
-    file_type: &RuleFileType,
-    binary_data: &[u8],
-    report: &crate::types::AnalysisReport,
-) -> StringPrefilter {
-    if file_type.uses_raw_text_search_in(report) {
-        if let Some((mut matched, regex_candidates)) = index.find_matches_in_raw_source(binary_data)
-        {
-            let decoded: Vec<&crate::types::StringInfo> = report
-                .strings
-                .iter()
-                .filter(|s| !s.encoding_chain.is_empty())
-                .collect();
-            if !decoded.is_empty() {
-                let (decoded_matched, _) = index.find_matches_with_evidence(&decoded);
-                matched.extend(decoded_matched);
-            }
-            return StringPrefilter {
-                matched,
-                evidence: rustc_hash::FxHashMap::default(),
-                regex_candidates,
-                regex_candidate_strings: RegexCandidateStrings::default(),
-                source_text_prefiltered: true,
-            };
-        }
-        return StringPrefilter {
-            matched: rustc_hash::FxHashSet::default(),
-            evidence: rustc_hash::FxHashMap::default(),
-            regex_candidates: rustc_hash::FxHashSet::default(),
-            regex_candidate_strings: RegexCandidateStrings::default(),
-            source_text_prefiltered: false,
-        };
-    }
-
-    if report.strings.is_empty() && report.imports.is_empty() && report.exports.is_empty() {
-        return StringPrefilter {
-            matched: rustc_hash::FxHashSet::default(),
-            evidence: rustc_hash::FxHashMap::default(),
-            regex_candidates: rustc_hash::FxHashSet::default(),
-            regex_candidate_strings: RegexCandidateStrings::default(),
-            source_text_prefiltered: false,
-        };
-    }
-
-    let _mp = crate::mem_profile::phase(crate::mem_profile::Phase::Prefilter);
-    let t_prefilter = std::time::Instant::now();
-    let pseudo_strings = build_string_pseudo_entries(report);
-    let all_strings: Vec<&crate::types::StringInfo> =
-        report.strings.iter().chain(pseudo_strings.iter()).collect();
-    let matches = || {
-        if index.has_patterns() {
-            index.find_matches_with_evidence(&all_strings)
-        } else {
-            Default::default()
-        }
-    };
-    let candidates = || {
-        let t_lists = std::time::Instant::now();
-        let lists = index.find_regex_candidate_strings(&all_strings, report.strings.len());
-        (lists, t_lists.elapsed())
-    };
-    // Two sweeps of the same strings, each into a set of its own.
-    let ((matched, evidence), ((regex_candidates, lists), lists_elapsed)) =
-        if prefilters_side_by_side(binary_data) {
-            rayon::join(matches, candidates)
-        } else {
-            (matches(), candidates())
-        };
-    let total_ms = t_prefilter.elapsed().as_millis();
-    if total_ms >= 100 {
-        tracing::info!(
-            strings = all_strings.len(),
-            bytes = all_strings.iter().map(|s| s.value.len()).sum::<usize>(),
-            lists = lists.len(),
-            list_entries = lists.values().map(Vec::len).sum::<usize>(),
-            lists_ms = lists_elapsed.as_millis() as u64,
-            total_ms = total_ms as u64,
-            "slow string prefilter"
-        );
-    }
-    StringPrefilter {
-        matched,
-        evidence,
-        regex_candidates,
-        regex_candidate_strings: RegexCandidateStrings {
-            lists,
-            native_len: report.strings.len(),
-        },
-        source_text_prefiltered: false,
-    }
-}
-
-/// Build the symbol-prefilter haystack the `SymbolMatchIndex` runs over to
-/// decide which `type: symbol` traits are candidates for evaluation.
-///
-/// Includes import/export symbol names (binary symbol tables) *and* every
-/// source-AST projection filefacts extracted — call targets, member-access
-/// chains, bind targets, and identifiers (`Symbol::name()` yields the
-/// matchable name for each kind). Without the filefacts names a
-/// `kind: member`/`bind`/`identifier` trait could never become a candidate
-/// (its literal would never appear in the haystack) and would be silently
-/// skipped — the prefilter must see the same facts the evaluators do.
-pub(super) fn build_all_symbols<'a>(report: &'a crate::types::AnalysisReport) -> Vec<&'a str> {
-    let filefacts_len = report.filefacts.as_ref().map_or(0, |v| v.symbols.len());
-    let cap = report.imports.len() + report.exports.len() + report.functions.len() + filefacts_len;
-    let mut all = Vec::with_capacity(cap.min(4096));
-    let mut seen =
-        rustc_hash::FxHashSet::with_capacity_and_hasher(cap.min(4096), rustc_hash::FxBuildHasher);
-    let mut push = |sym: &'a str| {
-        if !sym.is_empty() && seen.insert(sym) {
-            all.push(sym);
-        }
-    };
-    for i in &report.imports {
-        push(i.symbol.as_str());
-    }
-    for e in &report.exports {
-        push(e.symbol.as_str());
-    }
-    // Binary function names come from the typed `report.functions` (the view
-    // only mirrors source-AST kinds); source-AST names come from the view.
-    for f in &report.functions {
-        push(f.name.as_str());
-    }
-    if let Some(view) = report.filefacts.as_ref() {
-        for sym in view.symbols.iter().filter_map(|s| s.name()) {
-            push(sym);
-        }
-        // Provenance predicates also match canonical targets (for example
-        // net/http.Post behind a Go import alias). The candidate index must
-        // include them or it can discard a rule before its evaluator runs.
-        if let Some(flow) = &view.flow {
-            for sym in flow
-                .values
-                .iter()
-                .filter_map(|value| value.target.as_deref())
-            {
-                push(sym);
-            }
-        }
-    }
-    all
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod flow_prefilter_tests;
-
-/// Map a symbol name to its file-offset (hex string such as `"0x1234"`),
-/// drawn from the report's imports and exports. The symbol-match index works
-/// on names alone, so its evidence is anchored back to the symbol's real
-/// location via this map (an import's offset is its `.dynstr` name offset; an
-/// export's is its `st_value`). Used by `fill_symbol_evidence_locations`.
-pub(super) fn build_symbol_offset_map(
-    report: &crate::types::AnalysisReport,
-) -> rustc_hash::FxHashMap<&str, String> {
-    let mut map: rustc_hash::FxHashMap<&str, String> = rustc_hash::FxHashMap::default();
-    for i in &report.imports {
-        if let Some(off) = i.offset.as_ref() {
-            map.entry(i.symbol.as_str()).or_insert_with(|| off.clone());
-        }
-    }
-    for e in &report.exports {
-        if let Some(off) = e.offset.as_ref() {
-            map.entry(e.symbol.as_str()).or_insert_with(|| off.clone());
-        }
-    }
-    // Function offsets come from the typed `report.functions` — the view no
-    // longer mirrors `Function` symbols (see `FilefactsView::retained_symbols`).
-    for f in &report.functions {
-        if let Some(off) = f.offset.as_ref() {
-            map.entry(f.name.as_str()).or_insert_with(|| off.clone());
-        }
-    }
-    if let Some(view) = report.filefacts.as_ref() {
-        for symbol in &view.symbols {
-            let Some(name) = symbol.name() else {
-                continue;
-            };
-            let offset = match symbol {
-                filefacts::Symbol::Import { offset, .. }
-                | filefacts::Symbol::Export { offset, .. }
-                | filefacts::Symbol::Function { offset, .. }
-                | filefacts::Symbol::Call { offset, .. }
-                | filefacts::Symbol::Member { offset, .. }
-                | filefacts::Symbol::Identifier { offset, .. } => *offset,
-                filefacts::Symbol::Bind { offset, .. } => Some(*offset),
-                _ => None,
-            };
-            if let Some(offset) = offset {
-                map.entry(name).or_insert_with(|| format!("{:#x}", offset));
-            }
-        }
-    }
-    map
-}
-
-/// Anchor symbol-index evidence at the matched symbol's file offset.
-///
-/// The symbol-match index emits evidence whose `value` is the symbol name but
-/// with no `location` (it sees names, not offsets). Fill each such item from
-/// `offsets`. Callers discard any item that remains unanchored so cached
-/// symbol evidence never fabricates a file-start location.
-pub(super) fn fill_symbol_evidence_locations(
-    evidence: &mut [crate::types::Evidence],
-    offsets: &rustc_hash::FxHashMap<&str, String>,
-) {
-    for ev in evidence.iter_mut() {
-        if ev.location.is_none() {
-            ev.location = offsets.get(ev.value.as_str()).cloned();
-        }
-    }
-}
 
 /// Trait id to its index in `trait_definitions`. FxHash: built from ~100k
 /// ids on every load, where SipHash cost ~8 ms; the ids are rule names, not
@@ -1769,229 +1619,14 @@ mod load_validators;
 pub(crate) mod loader_directory;
 pub(crate) mod loader_yaml;
 pub(crate) mod lookup;
+mod prefilter;
+pub(crate) use prefilter::RegexCandidateStrings;
+use prefilter::{
+    build_all_symbols, build_string_prefilter, build_symbol_offset_map,
+    fill_symbol_evidence_locations, prefilters_side_by_side,
+};
 pub(crate) mod store;
 pub(crate) mod tables;
 mod text_indexes;
 
 pub(super) use helpers::flags;
-
-#[cfg(test)]
-mod proximity_offset_tests {
-    use super::*;
-    use crate::composite_rules::{Condition, EvaluationContext, TextQuery};
-    use crate::types::{AnalysisReport, TargetInfo};
-
-    #[test]
-    #[allow(clippy::expect_used)]
-    fn raw_regex_proximity_uses_later_calls_in_mapper() {
-        let mut mapper = CapabilityMapper::empty();
-        for (id, pattern) in [
-            ("test::run", r"task\.(run|execute)\(\)"),
-            ("test::remote", r"remote\.install\(\)"),
-        ] {
-            mapper.rules.push_trait(TraitDefinition {
-                id: id.into(),
-                desc: id.into(),
-                r#if: Condition::Text(TextQuery {
-                    regex: Some(pattern.into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-        }
-        mapper
-            .rules
-            .push_composite(crate::composite_rules::CompositeTrait {
-                id: "test::cluster".into(),
-                all: Some(vec![
-                    Condition::Trait {
-                        id: "test::run".into(),
-                    },
-                    Condition::Trait {
-                        id: "test::remote".into(),
-                    },
-                ]),
-                near_bytes: Some(64),
-                ..Default::default()
-            });
-        for (suffix, expected) in [
-            ("remote.install(); task.run();", true),
-            ("remote.install(); task.execute();", true),
-            ("remote.install();", false),
-        ] {
-            let source = format!("{}{}{suffix}", "task.run();".repeat(40), " ".repeat(256));
-            let mut report = AnalysisReport::new(TargetInfo {
-                path: "bundle.js".into(),
-                file_type: "javascript".into(),
-                size_bytes: source.len() as u64,
-                sha256: String::new(),
-                architectures: None,
-            });
-            report.findings = mapper.evaluate_traits(&report, source.as_bytes());
-            let ctx = EvaluationContext::new(
-                &report,
-                source.as_bytes(),
-                RuleFileType::JavaScript,
-                &[Platform::All],
-                None,
-                None,
-            );
-            let matched = mapper.rules.composite(0).evaluate(&ctx);
-            assert_eq!(matched.is_some(), expected);
-            if let Some(finding) = matched {
-                for item in finding.evidence.iter().filter(|item| item.method == "raw") {
-                    assert_eq!(item.count, item.offsets.len());
-                    for offset in &item.offsets {
-                        let offset =
-                            usize::try_from(*offset).expect("test source offsets fit in usize");
-                        assert_eq!(
-                            &source.as_bytes()[offset..offset + item.value.len()],
-                            item.value.as_bytes(),
-                            "winning-window evidence must describe its actual match"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Evaluates `rev ∧ b85` under `near_bytes`/`near_lines` over a Python
-    /// `source`. With `whole_file_layer`, the report also carries a decoded
-    /// layer holding the whole file at offset 0 — what `unicode-escape`
-    /// extraction yields for a minified one-liner — so the text legs also
-    /// match inside that layer.
-    fn reverse_near_decode(
-        source: &str,
-        whole_file_layer: bool,
-        near_bytes: Option<usize>,
-        near_lines: Option<usize>,
-    ) -> bool {
-        let mut mapper = CapabilityMapper::empty();
-        for (id, query) in [
-            (
-                "test::rev",
-                TextQuery {
-                    regex: Some(r"\[::\s*-\s*1\]".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "test::b85",
-                TextQuery {
-                    substr: Some("b85decode".into()),
-                    ..Default::default()
-                },
-            ),
-        ] {
-            mapper.rules.push_trait(TraitDefinition {
-                id: id.into(),
-                desc: id.into(),
-                r#if: Condition::Text(query),
-                ..Default::default()
-            });
-        }
-        mapper
-            .rules
-            .push_composite(crate::composite_rules::CompositeTrait {
-                id: "test::rev-near-b85".into(),
-                all: Some(vec![
-                    Condition::Trait {
-                        id: "test::rev".into(),
-                    },
-                    Condition::Trait {
-                        id: "test::b85".into(),
-                    },
-                ]),
-                near_bytes,
-                near_lines,
-                ..Default::default()
-            });
-        let mut report = AnalysisReport::new(TargetInfo {
-            path: "x.py".into(),
-            file_type: "python".into(),
-            size_bytes: source.len() as u64,
-            sha256: String::new(),
-            architectures: None,
-        });
-        if whole_file_layer {
-            report.strings.push(crate::types::StringInfo {
-                value: source.into(),
-                offset: Some(0),
-                encoding: "utf8".into(),
-                string_type: None,
-                section: None,
-                encoding_chain: vec!["unicode-escape".into()],
-                fragments: None,
-            });
-        }
-        report.findings = mapper.evaluate_traits(&report, source.as_bytes());
-        let ctx = EvaluationContext::new(
-            &report,
-            source.as_bytes(),
-            RuleFileType::Python,
-            &[Platform::All],
-            None,
-            None,
-        );
-        mapper.rules.composite(0).evaluate(&ctx).is_some()
-    }
-
-    #[test]
-    fn near_bytes_measures_real_distance_on_one_long_line() {
-        let pad = "x".repeat(400);
-        let far = format!("import base64;a=base64.b85decode(s);{pad}b=s[::-1];print(a,b)\n");
-        let near = format!("import base64;{pad}a=base64.b85decode(s[::-1]);print(a)\n");
-        for layer in [false, true] {
-            assert!(
-                !reverse_near_decode(&far, layer, Some(16), None),
-                "far-apart legs on one line must not satisfy near_bytes (layer={layer})"
-            );
-            assert!(
-                reverse_near_decode(&near, layer, Some(16), None),
-                "adjacent legs on one line must satisfy near_bytes (layer={layer})"
-            );
-        }
-    }
-
-    #[test]
-    fn near_lines_measures_real_distance_across_lines() {
-        let far = format!(
-            "import base64\na=base64.b85decode(s)\n{}b=s[::-1]\n",
-            "y=1\n".repeat(50)
-        );
-        let near = format!("{}a=base64.b85decode(s)\nb=s[::-1]\n", "y=1\n".repeat(50));
-        for layer in [false, true] {
-            assert!(
-                !reverse_near_decode(&far, layer, None, Some(3)),
-                "legs 51 lines apart must not satisfy near_lines (layer={layer})"
-            );
-            assert!(
-                reverse_near_decode(&near, layer, None, Some(3)),
-                "legs on adjacent lines must satisfy near_lines (layer={layer})"
-            );
-            assert!(
-                !reverse_near_decode(&far, layer, Some(16), None),
-                "legs on distant lines must not satisfy near_bytes (layer={layer})"
-            );
-        }
-    }
-
-    /// A literal leg (`substr:`) whose first occurrence lies far outside the
-    /// window must still pair with a later occurrence inside it: proximity
-    /// reads every location, not just the first.
-    #[test]
-    fn near_lines_uses_later_occurrence_of_literal_leg() {
-        let source = format!(
-            "# uses b85decode below\n{}a=base64.b85decode(s[::-1])\n",
-            "y=1\n".repeat(50)
-        );
-        assert!(
-            reverse_near_decode(&source, false, None, Some(1)),
-            "a later b85decode beside the reversal must satisfy near_lines"
-        );
-        assert!(
-            reverse_near_decode(&source, false, Some(32), None),
-            "a later b85decode beside the reversal must satisfy near_bytes"
-        );
-    }
-}

@@ -128,6 +128,25 @@ impl Lineage {
             },
         }
     }
+
+    /// Rule-aware cache key for a member: when no rule in `rules` distinguishes
+    /// the member's parent type by value (e.g. `zip` vs `tar`), fold it to one
+    /// canonical `"member"` label so identical files shared across a release's
+    /// wheel and sdist reuse the same cache entry.
+    #[must_use]
+    pub(crate) fn cache_key_for_rules(
+        lineage: Option<&Self>,
+        file_type_key: &str,
+        rules: &crate::capabilities::CapabilityMapper,
+    ) -> String {
+        match lineage {
+            Some(l) if l.member => {
+                let parent = rules.canonical_member_parent_label(l.parent.label());
+                format!("{file_type_key}<{parent}!!")
+            }
+            _ => Self::cache_key(lineage, file_type_key),
+        }
+    }
 }
 
 impl<'a> AnalysisInput<'a> {

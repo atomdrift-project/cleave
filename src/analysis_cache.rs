@@ -1296,7 +1296,7 @@ mod memo {
         static LIMIT: OnceLock<usize> = OnceLock::new();
         *LIMIT.get_or_init(|| {
             crate::env::parse::<usize>("CLEAVE_ANALYSIS_MEMO_MB")
-                .unwrap_or(64)
+                .unwrap_or(192)
                 .saturating_mul(1024 * 1024)
                 / 4
         })

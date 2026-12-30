@@ -58,6 +58,71 @@ pub(crate) fn eval_call<'a>(
         || args_filters.is_some_and(|fs| fs.iter().any(|f| f.from.is_some()))
         || site.needs_flow();
 
+    // Fast path: when a required `from:` filter names a source call pattern
+    // (e.g. `GetProcAddress`, `MapViewOfFile`, `\.accept$`) and no flow node
+    // in the file has a matching target, no call in this file can ever match.
+    // Checking the file's cached distinct targets once here avoids building
+    // `sites.resolved`, running broad call regexes like `.` over every call,
+    // and walking `Flow::origins` for every argument on files that never call
+    // the source function.
+    if needs_flow {
+        let required_origins = arg_filter
+            .and_then(|f| f.from.as_ref())
+            .into_iter()
+            .chain(
+                args_filters
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f.from.as_ref()),
+            )
+            .chain(site.receiver);
+        let has_call_origin = required_origins.clone().any(|o| !o.call.is_empty());
+        if has_call_origin {
+            let has_any_call = view
+                .symbols
+                .iter()
+                .any(|s| matches!(s, filefacts::Symbol::Call { .. }));
+            if !has_any_call {
+                return ConditionResult::no_match();
+            }
+            let Some(flow_graph) = flow(ctx) else {
+                return ConditionResult::no_match();
+            };
+            // Empty flow graph with calls present must still reach the loop so
+            // `FlowCallUnavailable` is recorded.
+            if !flow_graph.values.is_empty() {
+                let flow_targets = ctx.flow_targets.get_or_init(|| {
+                    flow_graph
+                        .values
+                        .iter()
+                        .filter_map(|v| v.target.clone())
+                        .collect::<std::collections::BTreeSet<String>>()
+                        .into_iter()
+                        .collect()
+                });
+                for origin in required_origins {
+                    if origin.call.is_empty()
+                        || origin.value.is_some()
+                        || origin.whole_value.is_some()
+                        || origin.whole_number.is_some()
+                        || origin.field_exists
+                        || origin.field_absent
+                    {
+                        continue;
+                    }
+                    let Some(source_re) =
+                        crate::composite_rules::condition::cached_regex(&origin.call)
+                    else {
+                        return ConditionResult::no_match();
+                    };
+                    if !flow_targets.iter().any(|t| source_re.is_match(t)) {
+                        return ConditionResult::no_match();
+                    }
+                }
+            }
+        }
+    }
+
     // A minified bundle holds tens of thousands of calls and meets thousands
     // of call rules: a rule reads the calls its name selects, not every one.
     // A flow rule also matches a call's canonical target, which only the flow

@@ -144,6 +144,42 @@ pub(crate) fn restamp_path_derived_values(report: &mut AnalysisReport, path: &Pa
     }
 }
 
+/// Re-stamp `parent.type` metadata when an archive member's cached report is
+/// reused across two undistinguished archive formats (e.g. a `.whl` zip and a
+/// `.tar.gz` sdist sharing identical `.py` bytes).
+pub(crate) fn restamp_lineage_parent(
+    report: &mut AnalysisReport,
+    lineage: Option<&crate::analyzers::Lineage>,
+) {
+    let Some(lineage) = lineage else { return };
+    let parent_ft = crate::composite_rules::FileType::from_str(lineage.parent.label());
+    let parent_label = parent_ft.label();
+    report.parent_type = Some(parent_ft);
+    if let Some(kv) = report.cached_member_kv.as_mut()
+        && let Some(value) = kv.get_mut("parent.type")
+    {
+        *value = serde_json::Value::String(parent_label.to_string());
+    }
+    if let Some(parent_values) = report
+        .values_tree
+        .as_deref_mut()
+        .and_then(|tree| tree.get_mut("parent"))
+        .and_then(serde_json::Value::as_object_mut)
+        && let Some(value) = parent_values.get_mut("type")
+    {
+        *value = serde_json::Value::String(parent_label.to_string());
+    }
+    for finding in &mut report.findings {
+        for evidence in &mut finding.evidence {
+            if evidence.location.as_deref() == Some("value:parent.type")
+                && evidence.method == "value"
+            {
+                evidence.value = parent_label.to_string();
+            }
+        }
+    }
+}
+
 /// Synthesize an `AnalysisReport` from a cached `FileAnalysis` (cross-context file cache hit).
 pub(crate) fn report_from_file_analysis(
     fa: types::FileAnalysis,

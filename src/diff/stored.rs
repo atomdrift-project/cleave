@@ -1,162 +1,47 @@
 //! Reconstruct [`DiffUnit`]s from Hopper's version 8 NDJSON stored result body.
 //!
-//! Used when the previous release's raw bytes cannot be fetched (for example
-//! during an upstream registry outage) so drift analysis can still compare the
-//! newly analyzed artifact against the baseline's stored findings, metrics,
-//! symbols, sections, and identity.
+//! Delegates wire decoding to [`crate::v8_result`] so diffing and offline
+//! rendering ([`crate::report_input`]) share one canonical parser.
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context as _, Result, anyhow, ensure};
-use serde::Deserialize;
+use anyhow::Result;
 use serde_json::Value;
 
+use crate::types::Criticality;
 use crate::types::binary::Section;
-use crate::types::compact::{CompactFacts, CompactRef, CompactSection, CompactTrait};
-use crate::types::file_analysis::ARCHIVE_DELIMITER;
+use crate::types::compact::{CompactFile, CompactSection, CompactSource, CompactTrait};
 use crate::types::traits_findings::{Finding, FindingKind};
-use crate::types::{AnalysisGaps, Criticality};
 
 use super::{DiffUnit, ROOT, inventory_complete, local_declarations, symbols};
-
-/// Maximum archive nesting depth traversed when rebuilding paths from v8
-/// `contents` edges.
-const MAX_NESTING_DEPTH: usize = 32;
-
-/// Cap on file lines accepted in a single stored result body (matches Hopper's
-/// `scanresult.MaxFiles`).
-const MAX_V8_FILES: usize = 1_000_000;
-
-#[derive(Deserialize)]
-struct HeaderLine {
-    v: u8,
-    files: usize,
-}
-
-#[derive(Deserialize)]
-struct ContentsLine {
-    #[serde(default)]
-    children: Vec<usize>,
-    #[serde(default)]
-    paths: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct FileLine {
-    sha256: String,
-    #[serde(default)]
-    size: u64,
-    #[serde(rename = "type", default)]
-    file_type: String,
-    #[serde(default)]
-    report: String,
-    #[serde(default)]
-    ident: Option<Value>,
-    #[serde(default)]
-    contents: Option<ContentsLine>,
-}
-
-/// Report line stripped of placement keys (`id`, `path`, `type`, `sha`, `size`,
-/// `ident`) — those live on the corresponding [`FileLine`].
-#[derive(Default, Deserialize)]
-struct ReportLine {
-    #[serde(default)]
-    analysis_gaps: AnalysisGaps,
-    #[serde(rename = "traits", default)]
-    findings: Vec<CompactTrait>,
-    #[serde(default)]
-    refs: Vec<CompactRef>,
-    #[serde(default)]
-    facts: CompactFacts,
-}
 
 /// Parse a decompressed version 8 NDJSON result body into [`DiffUnit`]s rooted
 /// at `<root>`.
 pub(super) fn units_from_v8_result(ndjson: &[u8]) -> Result<Vec<DiffUnit>> {
-    let text = std::str::from_utf8(ndjson).context("stored v8 result is not valid UTF-8")?;
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-
-    let header_raw = lines
-        .next()
-        .ok_or_else(|| anyhow!("stored v8 result is empty"))?;
-    let header: HeaderLine =
-        serde_json::from_str(header_raw).context("stored v8 result header is malformed")?;
-    ensure!(
-        header.v == 8,
-        "unsupported stored result version {}; expected 8",
-        header.v
-    );
-    ensure!(
-        header.files >= 1 && header.files <= MAX_V8_FILES,
-        "stored v8 result file count {} out of bounds",
-        header.files
-    );
-
-    let mut files = Vec::with_capacity(header.files);
-    for idx in 0..header.files {
-        let raw = lines
-            .next()
-            .ok_or_else(|| anyhow!("stored v8 result truncated at file line {idx}"))?;
-        let file: FileLine = serde_json::from_str(raw)
-            .with_context(|| format!("stored v8 result file line {idx} is malformed"))?;
-        files.push(file);
-    }
-
-    let mut reports: Vec<Option<ReportLine>> = Vec::with_capacity(files.len());
-    for (idx, file) in files.iter().enumerate() {
-        if file.report.is_empty() {
-            reports.push(None);
-            continue;
-        }
-        let raw = lines
-            .next()
-            .ok_or_else(|| anyhow!("stored v8 result truncated at report line for file {idx}"))?;
-        let report: ReportLine = serde_json::from_str(raw)
-            .with_context(|| format!("stored v8 result report line for file {idx} is malformed"))?;
-        reports.push(Some(report));
-    }
-
-    let mut units = Vec::with_capacity(files.len());
-    let mut stack = Vec::new();
-    emit_tree(0, ROOT, &files, &reports, &mut stack, &mut units);
-    Ok(units)
+    let decoded = crate::v8_result::decode(ndjson, Some(ROOT))?;
+    Ok(decoded
+        .compact
+        .files
+        .into_iter()
+        .zip(decoded.has_report)
+        .map(|(file, has_report)| unit_from_compact(file, has_report))
+        .collect())
 }
 
-fn emit_tree(
-    idx: usize,
-    path: &str,
-    files: &[FileLine],
-    reports: &[Option<ReportLine>],
-    stack: &mut Vec<usize>,
-    out: &mut Vec<DiffUnit>,
-) {
-    if idx >= files.len() || stack.len() >= MAX_NESTING_DEPTH || stack.contains(&idx) {
-        return;
-    }
-    let file = &files[idx];
-    let report = reports.get(idx).and_then(Option::as_ref);
-    out.push(unit_from_stored(path, file, report));
-
-    let Some(contents) = &file.contents else {
-        return;
-    };
-    stack.push(idx);
-    for (&child_idx, member_path) in contents.children.iter().zip(&contents.paths) {
-        let child_path = format!("{path}{ARCHIVE_DELIMITER}{member_path}");
-        emit_tree(child_idx, &child_path, files, reports, stack, out);
-    }
-    stack.pop();
-}
-
-fn unit_from_stored(path: &str, file: &FileLine, report: Option<&ReportLine>) -> DiffUnit {
-    let (findings, facts, refs, complete) = match report {
-        Some(r) => (
-            r.findings.iter().map(finding_from_compact).collect(),
-            Some(&r.facts),
-            Some(r.refs.as_slice()),
-            inventory_complete(&r.analysis_gaps),
-        ),
-        None => (Vec::new(), None, None, false),
+fn unit_from_compact(file: CompactFile, has_report: bool) -> DiffUnit {
+    let own_id = file.id;
+    let (findings, facts, refs, complete) = if has_report {
+        (
+            file.findings
+                .iter()
+                .map(|tr| finding_from_compact(tr, own_id))
+                .collect(),
+            Some(&file.facts),
+            Some(file.refs.as_slice()),
+            inventory_complete(&file.analysis_gaps),
+        )
+    } else {
+        (Vec::new(), None, None, false)
     };
 
     let mut metrics = BTreeMap::new();
@@ -171,9 +56,9 @@ fn unit_from_stored(path: &str, file: &FileLine, report: Option<&ReportLine>) ->
     let filefacts_metrics = (!metrics.is_empty()).then_some(metrics);
 
     DiffUnit {
-        path: path.to_owned(),
-        file_type: file.file_type.clone(),
-        sha: file.sha256.clone(),
+        path: file.path,
+        file_type: file.file_type,
+        sha: file.sha,
         findings,
         filefacts_metrics,
         kv_flat: Vec::new(),
@@ -183,15 +68,12 @@ fn unit_from_stored(path: &str, file: &FileLine, report: Option<&ReportLine>) ->
         sections: facts
             .map(|f| sections_from_compact(&f.sections))
             .unwrap_or_default(),
-        identity: file
-            .ident
-            .as_ref()
-            .and_then(|v| serde_json::from_value::<filefacts::Identity>(v.clone()).ok()),
+        identity: file.identity,
         local_declarations: local_declarations(None, refs),
     }
 }
 
-fn finding_from_compact(tr: &CompactTrait) -> Finding {
+fn finding_from_compact(tr: &CompactTrait, own_id: u32) -> Finding {
     let mut finding = Finding::new(
         tr.id.as_str(),
         FindingKind::Capability,
@@ -211,8 +93,20 @@ fn finding_from_compact(tr: &CompactTrait) -> Finding {
     } else {
         finding.match_count = 1;
     }
-    finding.src = tr.from.first().map(|s| s.file);
+    finding.src = resolve_source_file(&tr.from, own_id);
     finding
+}
+
+fn resolve_source_file(from: &[CompactSource], own_id: u32) -> Option<u32> {
+    if from.is_empty() {
+        return None;
+    }
+    // Prefer a cross-file citation when a composite lists both self and child
+    // legs; `v8_result::decode` already resolved `sha256` into `src.file`.
+    if let Some(src) = from.iter().find(|s| s.sha256.is_some() || s.file != own_id) {
+        return Some(src.file);
+    }
+    Some(from[0].file)
 }
 
 const fn crit_from_rank(rank: u8) -> Criticality {
@@ -377,5 +271,76 @@ mod tests {
 {"sha256":"aaaa","size":10,"type":"text","report":"r0"}
 "#;
         assert!(DiffInput::from_v8_result(truncated).is_err());
+    }
+
+    #[test]
+    fn decodes_v8_sha256_and_self_citations_encoding_paths_and_legacy_keys() {
+        let body = concat!(
+            r#"{"v":8,"files":3,"scan":{"at":"2026-12-28T00:00:00Z","engine":"3.4.2","ruleset":"r1"}}"#,
+            "\n",
+            r#"{"sha256":"rootsha","size":2048,"type":"deb","report":"r0","contents":{"children":[1],"paths":["data/etc/cron.d/job"]}}"#,
+            "\n",
+            r###"{"sha256":"membersha","size":290,"type":"shell","report":"r1","contents":{"children":[2],"paths":["##shell@0xa6"]}}"###,
+            "\n",
+            r#"{"sha256":"carvedsha","size":123,"type":"shell","report":"r2"}"#,
+            "\n",
+            // Root report: inherited from retained member via sha256, inherited from dropped member via sha256,
+            // self-cited composite leg + child leg, legacy numeric file id, and native finding.
+            r#"{"traits":["#,
+            r#"{"id":"micro-behaviors/fs/read","crit":3,"desc":"from member","conf":0.8,"from":[{"sha256":"membersha"}]},"#,
+            r#"{"id":"metadata/lang/shebang::sh","crit":2,"desc":"from dropped","conf":1.0,"from":[{"sha256":"droppedsha"}]},"#,
+            r#"{"id":"objectives/composite","crit":4,"desc":"mixed","conf":0.9,"from":[{"line":1,"off":0},{"line":4,"off":20,"sha256":"membersha"}]},"#,
+            r#"{"id":"objectives/self","crit":3,"desc":"self only","conf":0.7,"from":[{}]},"#,
+            r#"{"id":"objectives/legacy","crit":3,"desc":"legacy","conf":0.7,"from":[{"file":2}]},"#,
+            r#"{"id":"metadata/native","crit":3,"desc":"native","conf":0.95}"#,
+            r#"],"refs":[{"to":"./helper.sh","kind":"local","source":"package.json:main","sha256":"membersha"}]}"#,
+            "\n",
+            // Legacy v7 `"find"` spelling on member.
+            r#"{"find":[{"id":"micro-behaviors/fs/read","crit":3,"desc":"from find","conf":0.8}]}"#,
+            "\n",
+            // Legacy v4-v6 `"ts"` spelling on carved child.
+            r#"{"ts":[{"i":"micro-behaviors/process/replace::shell-exec","l":3,"d":"exec","c":0.5}]}"#,
+            "\n",
+        );
+
+        let input = DiffInput::from_v8_result(body.as_bytes()).expect("v8 with citations decodes");
+        assert_eq!(input.0.len(), 3);
+
+        // Root findings resolve sha256 -> member index, unretained sha256 -> u32::MAX,
+        // self-citation -> own_idx (0), legacy -> 2, native -> None.
+        let root = &input.0[0];
+        let src_of = |id: &str| {
+            root.findings
+                .iter()
+                .find(|f| f.id == id)
+                .expect("finding present")
+                .src
+        };
+        assert_eq!(src_of("micro-behaviors/fs/read"), Some(1));
+        assert_eq!(src_of("metadata/lang/shebang::sh"), Some(u32::MAX));
+        assert_eq!(src_of("objectives/composite"), Some(1));
+        assert_eq!(src_of("objectives/self"), Some(0));
+        assert_eq!(src_of("objectives/legacy"), Some(2));
+        assert_eq!(src_of("metadata/native"), None);
+        assert_eq!(
+            root.local_declarations,
+            vec![("./helper.sh".to_owned(), "package.json:main".to_owned())]
+        );
+
+        // Member uses `"find"` alias.
+        let member = &input.0[1];
+        assert_eq!(member.path, "<root>!!data/etc/cron.d/job");
+        assert_eq!(member.findings.len(), 1);
+        assert_eq!(member.findings[0].id, "micro-behaviors/fs/read");
+
+        // Carved child uses `##` without an extra `!!`, and decodes legacy `"ts"`.
+        let carved = &input.0[2];
+        assert_eq!(carved.path, "<root>!!data/etc/cron.d/job##shell@0xa6");
+        assert_eq!(carved.findings.len(), 1);
+        assert_eq!(
+            carved.findings[0].id,
+            "micro-behaviors/process/replace::shell-exec"
+        );
+        assert_eq!(carved.findings[0].crit, Criticality::Notable);
     }
 }

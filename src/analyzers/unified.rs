@@ -1083,6 +1083,38 @@ impl UnifiedSourceAnalyzer {
         nodes_by_kind: &mut crate::composite_rules::context::AstNodesByKind<'a>,
         seen_strings: &mut SeenStrings,
     ) {
+        const F_FUNCTION: u8 = 1 << 0;
+        const F_STRING: u8 = 1 << 1;
+        const F_NUMERIC: u8 = 1 << 2;
+        const F_COMMENT: u8 = 1 << 3;
+        const F_AST_COMMENT: u8 = 1 << 4;
+        const F_FOR_STMT: u8 = 1 << 5;
+        const F_PAIR: u8 = 1 << 6;
+        const F_INDEXED_TEXT: u8 = 1 << 7;
+        const NODE_TEXT_MASK: u8 = F_AST_COMMENT | F_FOR_STMT | F_PAIR | F_INDEXED_TEXT;
+
+        let language = cursor.node().language();
+        let kind_flags = cached_kind_flags(&self.config, &language);
+        let kind_count = kind_flags.len();
+        let word_count = kind_count.div_ceil(64);
+        let mut seen_kids = vec![0u64; word_count];
+        let mut req_mask = vec![0u64; word_count];
+        let mut req_overflow = false;
+        for req in required_node_types {
+            let mut matched_id = false;
+            for named in [true, false] {
+                let id = language.id_for_node_kind(req, named) as usize;
+                if id < kind_count && language.node_kind_for_id(id as u16) == Some(req.as_str()) {
+                    req_mask[id >> 6] |= 1u64 << (id & 63);
+                    matched_id = true;
+                }
+            }
+            if !matched_id {
+                req_overflow = true;
+            }
+        }
+
+        let is_python = self.config.name == "python";
         let byte_limit = source
             .len()
             .min(crate::composite_rules::evaluators::AST_QUERY_BYTE_LIMIT);
@@ -1092,73 +1124,101 @@ impl UnifiedSourceAnalyzer {
             if node.start_byte() < byte_limit && node.is_named() {
                 nodes_by_kind.record_named(node);
             }
-            let kind = node.kind();
-            node_text.record_node(kind, &node, source);
-            record_ast_kind_node(
-                kind,
-                &node,
-                source,
-                required_node_types,
-                call_node_types,
-                kind_cache,
-            );
+            let kid = node.kind_id() as usize;
+            let (f, is_req) = if kid < kind_count {
+                let w = kid >> 6;
+                let bit = 1u64 << (kid & 63);
+                seen_kids[w] |= bit;
+                (kind_flags[kid], req_overflow || (req_mask[w] & bit) != 0)
+            } else {
+                let kind = node.kind();
+                node_text.insert_kind(kind);
+                (
+                    compute_kind_flag(&self.config, kind),
+                    required_node_types.contains(kind),
+                )
+            };
 
-            if self.config.function_node_types.contains(&kind) {
-                let name = self
-                    .extract_function_name(&node, source)
-                    .unwrap_or_else(|| "anonymous".to_string());
+            if f != 0 || is_req {
+                let kind = node.kind();
+                if f & NODE_TEXT_MASK != 0 {
+                    node_text.record_node_flagged(
+                        kind,
+                        &node,
+                        source,
+                        f & F_AST_COMMENT != 0,
+                        f & F_FOR_STMT != 0,
+                        f & F_PAIR != 0,
+                        f & F_INDEXED_TEXT != 0,
+                    );
+                }
+                if is_req {
+                    record_ast_kind_node(
+                        kind,
+                        &node,
+                        source,
+                        required_node_types,
+                        call_node_types,
+                        kind_cache,
+                    );
+                }
+                if f & F_FUNCTION != 0 {
+                    let name = self
+                        .extract_function_name(&node, source)
+                        .unwrap_or_else(|| "anonymous".to_string());
 
-                report.functions.push(Function {
-                    name,
-                    offset: Some(format!("0x{:x}", node.start_byte())),
-                    size: Some((node.end_byte() - node.start_byte()) as u64),
-                    complexity: None,
-                    calls: Vec::new(),
-                    control_flow: None,
-                    register_usage: None,
-                    constants: Vec::new(),
-                    signature: None,
-                    nesting: None,
-                    call_patterns: None,
-                });
-            }
-
-            if self.config.string_node_types.contains(&kind) || kind.contains("string") {
-                self.collect_string_node(
-                    &node,
-                    source,
-                    report,
-                    seen_strings,
-                    self.config.name == "python" && is_python_docstring_literal(cursor),
-                );
-            } else if is_numeric_node_kind(kind) {
-                if let Ok(text) = node.utf8_text(source)
-                    && let Some((value, radix)) = parse_numeric_literal(text)
-                {
-                    report.strings.push(StringInfo {
-                        value: value.to_string().into(),
-                        offset: Some(node.start_byte() as u64),
-                        string_type: None,
-                        encoding: radix.to_string(),
-                        section: Some("ast-number".to_string()),
-                        encoding_chain: Vec::new(),
-                        fragments: None,
+                    report.functions.push(Function {
+                        name,
+                        offset: Some(format!("0x{:x}", node.start_byte())),
+                        size: Some((node.end_byte() - node.start_byte()) as u64),
+                        complexity: None,
+                        calls: Vec::new(),
+                        control_flow: None,
+                        register_usage: None,
+                        constants: Vec::new(),
+                        signature: None,
+                        nesting: None,
+                        call_patterns: None,
                     });
                 }
-            } else if kind.contains("comment")
-                && let Ok(text) = node.utf8_text(source)
-            {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() && trimmed.len() < 10000 {
-                    report.comments.push(StringInfo {
-                        value: trimmed.to_string().into(),
-                        offset: Some(node.start_byte() as u64),
-                        string_type: None,
-                        encoding: "utf-8".to_string(),
-                        section: Some("comment".to_string()),
-                        encoding_chain: Vec::new(),
-                        fragments: None,
-                    });
+
+                if f & F_STRING != 0 {
+                    self.collect_string_node(
+                        &node,
+                        source,
+                        report,
+                        seen_strings,
+                        is_python && is_python_docstring_literal(cursor),
+                    );
+                } else if f & F_NUMERIC != 0 {
+                    if let Ok(text) = node.utf8_text(source)
+                        && let Some((value, radix)) = parse_numeric_literal(text)
+                    {
+                        report.strings.push(StringInfo {
+                            value: value.to_string().into(),
+                            offset: Some(node.start_byte() as u64),
+                            string_type: None,
+                            encoding: radix.to_string(),
+                            section: Some("ast-number".to_string()),
+                            encoding_chain: Vec::new(),
+                            fragments: None,
+                        });
+                    }
+                } else if f & F_COMMENT != 0
+                    && let Ok(text) = node.utf8_text(source)
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && trimmed.len() < 10000 {
+                        report.comments.push(StringInfo {
+                            value: trimmed.to_string().into(),
+                            offset: Some(node.start_byte() as u64),
+                            string_type: None,
+                            encoding: "utf-8".to_string(),
+                            section: Some("comment".to_string()),
+                            encoding_chain: Vec::new(),
+                            fragments: None,
+                        });
+                    }
                 }
             }
 
@@ -1172,6 +1232,17 @@ impl UnifiedSourceAnalyzer {
             }
             loop {
                 if !cursor.goto_parent() {
+                    for (w, &bits) in seen_kids.iter().enumerate() {
+                        let mut rem = bits;
+                        let base = w * 64;
+                        while rem != 0 {
+                            let tz = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            if let Some(kind) = language.node_kind_for_id((base + tz) as u16) {
+                                node_text.insert_kind(kind);
+                            }
+                        }
+                    }
                     return;
                 }
                 depth -= 1;
@@ -1547,6 +1618,61 @@ fn decode_printable_base64_literal(value: &str) -> Option<String> {
     }
 
     String::from_utf8(decoded).ok()
+}
+
+fn compute_kind_flag(config: &LanguageConfig, kind: &str) -> u8 {
+    let mut flag = 0u8;
+    if config.function_node_types.contains(&kind) {
+        flag |= 1 << 0;
+    }
+    if config.string_node_types.contains(&kind) || kind.contains("string") {
+        flag |= 1 << 1;
+    }
+    if is_numeric_node_kind(kind) {
+        flag |= 1 << 2;
+    }
+    if kind.contains("comment") {
+        flag |= 1 << 3;
+    }
+    if matches!(kind, "comment" | "line_comment" | "block_comment") {
+        flag |= 1 << 4;
+    }
+    if kind == "for_statement" {
+        flag |= 1 << 5;
+    }
+    if kind == "pair" {
+        flag |= 1 << 6;
+    }
+    if crate::composite_rules::evaluators::indexed_kind(kind) {
+        flag |= 1 << 7;
+    }
+    flag
+}
+
+/// Precomputed per-`kind_id` classification flags for one `(config, grammar)`
+/// pair so `walk_ast_facts` classifies every AST node in one array load
+/// instead of running string-contains and linear scans on millions of nodes.
+fn cached_kind_flags(config: &LanguageConfig, language: &tree_sitter::Language) -> Arc<[u8]> {
+    static CACHE: std::sync::OnceLock<
+        parking_lot::RwLock<FxHashMap<(&'static str, tree_sitter::Language), Arc<[u8]>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.read().get(&(config.name, language.clone())) {
+        return Arc::clone(hit);
+    }
+    let count = language.node_kind_count();
+    let table: Arc<[u8]> = (0..count)
+        .map(|id| {
+            language
+                .node_kind_for_id(id as u16)
+                .map_or(0, |kind| compute_kind_flag(config, kind))
+        })
+        .collect();
+    cache
+        .write()
+        .entry((config.name, language.clone()))
+        .or_insert_with(|| Arc::clone(&table));
+    table
 }
 
 /// Heuristic: tree-sitter node names that correspond to integer

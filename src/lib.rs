@@ -100,6 +100,7 @@ pub mod types;
 pub(crate) mod typo_validator;
 pub mod update_check;
 pub(crate) mod update_manifest;
+pub mod v8_result;
 mod yaml;
 pub mod yara_engine;
 
@@ -937,6 +938,16 @@ pub fn prefetch_capability_mapper() {
         // skip this prefetch, so a cache-hit scan never builds the indexes at all.
         Ok(mapper) => mapper.warm_indexes(),
         Err(e) => tracing::warn!(error = %e, "capability mapper prefetch failed"),
+    }
+}
+
+/// Pre-warm per-file-type indexes for common package-ecosystem file types.
+/// Called during server startup before reporting ready so early interactive
+/// requests do not stall building Aho-Corasick automata on demand.
+pub fn warm_server_file_types() {
+    match shared_resources::capability_mapper() {
+        Ok(mapper) => mapper.warm_server_file_types(),
+        Err(e) => tracing::warn!(error = %e, "server file-type warmup failed"),
     }
 }
 

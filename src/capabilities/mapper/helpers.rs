@@ -119,6 +119,91 @@ impl super::CapabilityMapper {
         cache.write().insert(rule_ft, arc);
         ok
     }
+
+    /// Canonical cache-key label for a named archive member's parent type.
+    ///
+    /// Rules that read `parent.type` mostly distinguish source/document/binary
+    /// parents or check `exists: true`. Archive formats such as `zip` and `tar`
+    /// that no rule matches by value produce identical member findings (apart
+    /// from re-stamped `parent.type` metadata), so folding them into one
+    /// `"member"` bucket lets identical files shared across a release's wheel
+    /// and sdist hit the in-process analysis memo.
+    pub(crate) fn canonical_member_parent_label<'a>(&self, parent_label: &'a str) -> &'a str {
+        let distinguished = self
+            .match_indexes()
+            .distinguished_parent_types
+            .get_or_init(|| self.collect_distinguished_parent_types());
+        match distinguished {
+            Some(set) if !set.contains(parent_label) => "member",
+            _ => parent_label,
+        }
+    }
+
+    fn collect_distinguished_parent_types(&self) -> Option<rustc_hash::FxHashSet<Box<str>>> {
+        let mut set = rustc_hash::FxHashSet::default();
+        let mut inspect = |cond: &Condition| -> bool {
+            let Condition::Kv(kv) = cond else {
+                return true;
+            };
+            if kv.path != "parent.type" {
+                return true;
+            }
+            if kv.substr.is_some()
+                || kv.regex.is_some()
+                || kv.eq.is_some()
+                || kv.ne.is_some()
+                || kv.length_min.is_some()
+                || kv.length_max.is_some()
+                || kv.is_check.is_some()
+                || kv.not.is_some()
+                || kv.case_insensitive
+            {
+                return false;
+            }
+            if let Some(exact) = &kv.exact {
+                set.insert(exact.as_str().into());
+            }
+            true
+        };
+        for (_, t) in self.rules.loaded_traits() {
+            if !inspect(&t.r#if) {
+                return None;
+            }
+            for c in t.unless.iter().flatten() {
+                if !inspect(c) {
+                    return None;
+                }
+            }
+            if let Some(d) = &t.downgrade {
+                for c in d.any.iter().flatten().chain(d.all.iter().flatten()) {
+                    if !inspect(c) {
+                        return None;
+                    }
+                }
+            }
+        }
+        for (_, r) in self.rules.loaded_composites() {
+            for c in r
+                .all
+                .iter()
+                .flatten()
+                .chain(r.any.iter().flatten())
+                .chain(r.unless.iter().flatten())
+            {
+                if !inspect(c) {
+                    return None;
+                }
+            }
+            if let Some(d) = &r.downgrade {
+                for c in d.any.iter().flatten().chain(d.all.iter().flatten()) {
+                    if !inspect(c) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(set)
+    }
 }
 
 /// Validate trait and composite conditions for problematic patterns.

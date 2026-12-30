@@ -104,8 +104,12 @@ impl ArchiveAnalyzer {
         }
         // A member is a leaf of its archive: its findings depend on that, so
         // its cache entries do too.
-        let file_type_key =
-            crate::analyzers::Lineage::cache_key(self.member_lineage().as_ref(), file_type.label());
+        let member_lineage = self.member_lineage();
+        let file_type_key = crate::analyzers::Lineage::cache_key_for_rules(
+            member_lineage.as_ref(),
+            file_type.label(),
+            self.engine.rules(),
+        );
         let file_type_key = file_type_key.as_str();
         // The settings this member is analyzed under: the engine's. They key
         // the cache and the in-process sharing below.
@@ -130,6 +134,7 @@ impl ArchiveAnalyzer {
                 relative_path,
                 || Some(self.engine.rules().as_ref()),
             ) {
+                crate::pipeline::restamp_lineage_parent(&mut report, member_lineage.as_ref());
                 report.analysis_timestamp = Some(chrono::Utc::now());
                 tracing::debug!(
                     sha256,
@@ -149,6 +154,7 @@ impl ArchiveAnalyzer {
             ) {
                 let mut report = crate::report_from_file_analysis(fa, relative_path.to_string());
                 crate::restamp_path_derived_values(&mut report, Path::new(relative_path));
+                crate::pipeline::restamp_lineage_parent(&mut report, member_lineage.as_ref());
                 tracing::debug!(sha256, relative_path, "Archive member cache hit");
                 return Ok(Some(report));
             }
@@ -365,6 +371,7 @@ impl ArchiveAnalyzer {
                     });
                 }
                 crate::restamp_path_derived_values(&mut report, Path::new(relative_path));
+                crate::pipeline::restamp_lineage_parent(&mut report, member_lineage.as_ref());
                 if isolated_wait {
                     tracing::info!(target: "cleave::source_flights", relative_path, sha256, "reused isolated member");
                 }

@@ -471,7 +471,7 @@ pub(crate) struct NodeTextIndex<'src> {
     comments: Vec<tree_sitter::Range>,
 }
 
-fn indexed_kind(kind: &str) -> bool {
+pub(crate) fn indexed_kind(kind: &str) -> bool {
     matches!(
         kind,
         "pair:key" // synthetic domain: complete text of object keys
@@ -508,6 +508,49 @@ impl<'src> NodeTextIndex<'src> {
 
     pub(super) fn comment_ranges(&self) -> Option<&[tree_sitter::Range]> {
         self.complete.then_some(&self.comments)
+    }
+
+    pub(crate) fn insert_kind(&mut self, kind: &str) {
+        if !self.kinds.contains(kind) {
+            self.kinds.insert(kind.into());
+        }
+    }
+
+    /// Record comment/for/pair/indexed-text facts for a node whose static
+    /// kind flags were already resolved by `kind_id`. Caller records
+    /// `self.kinds` once per distinct `kind_id` at the end of the walk.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_node_flagged(
+        &mut self,
+        kind: &str,
+        node: &tree_sitter::Node<'_>,
+        source: &'src [u8],
+        is_ast_comment: bool,
+        is_for_stmt: bool,
+        is_pair: bool,
+        is_indexed: bool,
+    ) {
+        if is_ast_comment
+            && node.is_extra()
+            && self
+                .comments
+                .last()
+                .is_none_or(|last| last.end_byte <= node.start_byte())
+        {
+            self.comments.push(node.range());
+        }
+        if is_for_stmt {
+            self.for_statements.push(node.byte_range());
+        }
+        if is_pair
+            && let Some(key) = node.child_by_field_name("key")
+            && let Ok(text) = key.utf8_text(source)
+        {
+            self.record("pair:key", text);
+        }
+        if is_indexed && let Ok(text) = node.utf8_text(source) {
+            self.record(kind, text);
+        }
     }
 
     pub(crate) fn record_node(

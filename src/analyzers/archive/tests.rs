@@ -4340,9 +4340,10 @@ fn a_member_analyzed_under_a_rule_subset_is_not_cached() {
     let cached = |analyzer: &ArchiveAnalyzer| {
         crate::analysis_cache::file_analysis_cache_lookup(
             &sha,
-            &crate::analyzers::Lineage::cache_key(
+            &crate::analyzers::Lineage::cache_key_for_rules(
                 analyzer.member_lineage().as_ref(),
                 FileType::Perl.label(),
+                analyzer.engine.rules(),
             ),
             analyzer.options_or_default().as_ref(),
             analyzer.engine.settings(),

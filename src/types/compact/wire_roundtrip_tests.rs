@@ -335,3 +335,35 @@ fn facts_roundtrips_sparse_and_populated() {
     assert!(obj.contains_key("funcs") && obj.contains_key("tgt") && obj.contains_key("mbr"));
     assert!(!obj.contains_key("exp"), "empty fields stay omitted");
 }
+
+#[test]
+fn compact_source_and_ref_accept_both_scan_local_and_v8_citations() {
+    let local_src = CompactSource {
+        file: 3,
+        sha256: None,
+        line: Some(7),
+        offset: Some(230),
+    };
+    assert_eq!(
+        roundtrip(&local_src),
+        serde_json::json!({"file": 3, "line": 7, "off": 230})
+    );
+
+    let cited: CompactSource =
+        serde_json::from_str(r#"{"sha256":"abcd","line":7,"off":230}"#).unwrap();
+    assert_eq!(cited.file, 0);
+    assert_eq!(cited.sha256.as_deref(), Some("abcd"));
+    assert_eq!(cited.line, Some(7));
+    assert_eq!(cited.offset, Some(230));
+
+    let self_cited: CompactSource = serde_json::from_str(r#"{}"#).unwrap();
+    assert_eq!(self_cited.file, 0);
+    assert_eq!(self_cited.sha256, None);
+
+    let cited_ref: CompactRef = serde_json::from_str(
+        r#"{"to":"./util.js","kind":"local","source":"main","sha256":"abcd"}"#,
+    )
+    .unwrap();
+    assert_eq!(cited_ref.target_file, None);
+    assert_eq!(cited_ref.sha256.as_deref(), Some("abcd"));
+}

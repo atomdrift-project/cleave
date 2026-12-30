@@ -142,10 +142,12 @@ const GLOBAL_SHARDS: usize = 256;
 
 /// Parked caches one regex may hold. Live cache count per regex tracks its
 /// peak concurrent use; beyond this cap a returning cache is dropped rather
-/// than parked (creation covers the rare wider burst). 16 was tried on the
-/// C:\data\sample mix (suspecting parked-cache misses drove lazy-DFA
-/// relearn) and measured wall-neutral with a slight go-solo cost; 8 stays.
-const PER_REGEX_CAP: usize = 8;
+/// than parked (creation covers the rare wider burst). Capping at 8 dropped
+/// warm DFAs whenever >8 server lane threads hit the same common trait regex
+/// concurrently (rebuilding >330k caches in an 18-package burst while retained
+/// bytes sat below half the global budget); 32 covers typical concurrent lane
+/// width while the global byte budget remains the memory ceiling.
+const PER_REGEX_CAP: usize = 32;
 
 /// Caches built since the process began.
 static BUILT: AtomicU64 = AtomicU64::new(0);

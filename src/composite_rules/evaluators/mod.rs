@@ -23,7 +23,7 @@ pub(crate) mod ast;
 mod ast_comment_view;
 mod ast_gate;
 mod byte_rank;
-pub(crate) use ast_gate::NodeTextIndex;
+pub(crate) use ast_gate::{NodeTextIndex, indexed_kind};
 pub(crate) mod binary;
 pub(crate) mod kv;
 pub(crate) mod metrics;

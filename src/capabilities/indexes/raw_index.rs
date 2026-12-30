@@ -574,13 +574,15 @@ fn compile_engine_mirrored(pattern: &str) -> Result<GateRegex, regex::Error> {
     const SIZE_LIMIT: usize = 100 * 1024 * 1024;
     if pattern.is_ascii() {
         // The same raw pattern can appear in several file-type indexes and
-        // the evaluator. Reuse its automaton and byte-budgeted scratch.
-        if let Some(engine) = shared_byte_engine(pattern, false, false) {
+        // `eval_raw` (which compiles with `multi_line(true)`). Match its
+        // multiline mode so both share one automaton and scratch cache.
+        if let Some(engine) = shared_byte_engine(pattern, false, true) {
             return Ok(GateRegex::Shared(engine));
         }
         // The index has a larger historical compile budget.
         if let Ok(re) = regex::bytes::RegexBuilder::new(pattern)
             .size_limit(SIZE_LIMIT)
+            .multi_line(true)
             .unicode(false)
             .build()
         {
@@ -590,6 +592,7 @@ fn compile_engine_mirrored(pattern: &str) -> Result<GateRegex, regex::Error> {
     // `\p{..}` classes are ASCII source but only parse in codepoint mode.
     regex::bytes::RegexBuilder::new(pattern)
         .size_limit(SIZE_LIMIT)
+        .multi_line(true)
         .build()
         .map(GateRegex::Fallback)
 }

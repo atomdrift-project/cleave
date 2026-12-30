@@ -28,7 +28,16 @@
 //! the cache stays close to the ceiling on long-running scans (10M+ files over
 //! multiple days) without ever stalling the hot path.
 
+mod memo;
+mod single_flight;
 mod writer;
+
+#[cfg(test)]
+use single_flight::{IdleWatch, OWNED_FLIGHTS, process_cpu_time};
+pub(crate) use single_flight::{
+    ReportFlight, acquire_archive_flight, acquire_member_flight, acquire_report_flight,
+    owns_any_flight,
+};
 
 pub(crate) fn flush_pending() {
     writer::flush();
@@ -42,10 +51,9 @@ use crate::types::AnalysisReport;
 use crate::types::FileAnalysis;
 use rusqlite::Connection;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 /// Maximum number of toplevel report cache entries before eviction triggers.
@@ -106,571 +114,6 @@ static FILE_ANALYSIS_BYTES_UNCHECKED: AtomicU64 = AtomicU64::new(SIZE_CHECK_BYTE
 
 /// Database path, resolved once at first use. `None` means no cache directory.
 static DB_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-/// A report analysis can be expensive enough that two sides of a diff reach
-/// the persistent cache miss at the same time. Keep those callers in one
-/// in-process "single flight": one runs the pipeline, the others wait for
-/// its report instead of analyzing identical bytes a second time.
-///
-/// Weak values are intentional. Completed flights remain discoverable while a
-/// waiter is still holding the result, but the map does not retain reports or
-/// flight state after the last caller releases it.
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct FlightKey {
-    kind: String,
-    sha256: String,
-    options_hash: String,
-    traits_revision: i64,
-}
-
-struct FlightResult {
-    done: bool,
-    report: Option<Arc<AnalysisReport>>,
-}
-
-struct FlightState {
-    result: Mutex<FlightResult>,
-    wake: Condvar,
-    /// Diagnostics for a wait that overruns: who owns this flight.
-    owner_thread: Option<usize>,
-    owner_label: Mutex<String>,
-    /// The owner executes on an exclusive pool and its scan caller blocks
-    /// without stealing. Publishing its result needs no scan-pool worker.
-    isolated_owner: std::sync::atomic::AtomicBool,
-}
-
-static IN_FLIGHT: OnceLock<Mutex<HashMap<FlightKey, Weak<FlightState>>>> = OnceLock::new();
-
-/// Notices, during a wait, that nothing in the process is computing.
-///
-/// A wait is for an owner that is working. Rayon lets a thread blocked in a
-/// `join` run any pending job on top of it, a whole analysis included; when
-/// that analysis waits for an owner whose own `join` needs the frame
-/// underneath, neither can move, every thread sleeps, and the wait ran to
-/// its deadline: 180 s, once in some 30 scans of a folder whose packages
-/// fetch one wheel twice. Which frames a thread holds is rayon's to know, so
-/// the cycle is recognised by its effect: a working thread uses a whole
-/// processor, and a waiter polling some 0.3% of one.
-///
-/// An owner waiting on a child process or a slow disk looks idle too. Giving
-/// up there costs a second analysis, on processors nothing else wanted.
-struct IdleWatch {
-    /// When the current window began, and the process's CPU time then.
-    window: (std::time::Instant, std::time::Duration),
-    /// How long the windows before it have been idle, back to the last busy one.
-    idle: std::time::Duration,
-}
-
-impl IdleWatch {
-    /// The shortest stretch judged busy or idle.
-    const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
-    /// The idle stretch that ends a wait.
-    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
-
-    /// `None` where the platform does not report the process's CPU time: a
-    /// wait there ends only at its deadline.
-    fn start() -> Option<Self> {
-        Some(Self {
-            window: (std::time::Instant::now(), process_cpu_time()?),
-            idle: std::time::Duration::ZERO,
-        })
-    }
-
-    /// Whether the process has now been idle for [`Self::GIVE_UP`].
-    fn idle_too_long(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        if now.saturating_duration_since(self.window.0) < Self::WINDOW {
-            return false;
-        }
-        process_cpu_time().is_some_and(|cpu| self.observe(now, cpu))
-    }
-
-    /// Close the window at `now`, when the process had used `cpu`, and say
-    /// whether the idle stretch has reached [`Self::GIVE_UP`]. A window is
-    /// busy when the process used a quarter of one processor through it.
-    fn observe(&mut self, now: std::time::Instant, cpu: std::time::Duration) -> bool {
-        let elapsed = now.saturating_duration_since(self.window.0);
-        let busy = cpu.saturating_sub(self.window.1) >= elapsed / 4;
-        self.idle = if busy {
-            std::time::Duration::ZERO
-        } else {
-            self.idle + elapsed
-        };
-        self.window = (now, cpu);
-        self.idle >= Self::GIVE_UP
-    }
-}
-
-/// The user and system CPU time this process has used.
-#[cfg(unix)]
-fn process_cpu_time() -> Option<std::time::Duration> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: `usage` is valid and writable for the call.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: `getrusage` returned 0, so it filled `usage`.
-    let usage = unsafe { usage.assume_init() };
-    let time = |t: libc::timeval| {
-        let nanos = u32::try_from(t.tv_usec).ok()?.checked_mul(1000)?;
-        Some(std::time::Duration::new(
-            u64::try_from(t.tv_sec).ok()?,
-            nanos,
-        ))
-    };
-    Some(time(usage.ru_utime)? + time(usage.ru_stime)?)
-}
-
-#[cfg(not(unix))]
-fn process_cpu_time() -> Option<std::time::Duration> {
-    None
-}
-
-/// The role a caller holds while analyzing one content hash.
-pub(crate) struct ReportFlight {
-    key: FlightKey,
-    state: Arc<FlightState>,
-    owner: bool,
-    completed: bool,
-}
-
-impl ReportFlight {
-    pub(crate) fn is_owner(&self) -> bool {
-        self.owner
-    }
-
-    pub(crate) fn mark_isolated_owner(&self) {
-        if self.owner && crate::rayon_nest::on_isolated_leaf_pool() {
-            self.state.isolated_owner.store(true, Ordering::Release);
-        }
-    }
-
-    pub(crate) fn can_wait_for_isolated_owner(&self) -> bool {
-        !self.owner
-            && !owns_any_flight()
-            && !crate::rayon_nest::on_dedicated_pool()
-            && !crate::rayon_nest::on_isolated_leaf_pool()
-            && self.state.isolated_owner.load(Ordering::Acquire)
-    }
-
-    /// Only scan workers that own no member may wait here. Private workers
-    /// never wait for another pool, so isolated owners cannot form cycles.
-    pub(crate) fn wait_isolated(
-        &self,
-        deadline: std::time::Duration,
-    ) -> Option<Option<AnalysisReport>> {
-        if !self.can_wait_for_isolated_owner() {
-            return None;
-        }
-        self.wait_completed_bounded(deadline)
-    }
-
-    /// Wait for the owner and clone its report. Returns `None` when this
-    /// caller is the owner, when the owner failed, or when waiting would block
-    /// a Rayon worker. In the latter case the caller must analyze independently
-    /// so nested work in the same pool can always make progress.
-    pub(crate) fn wait(&self) -> Option<AnalysisReport> {
-        if self.owner {
-            return None;
-        }
-
-        // A follower may be running inside the same Rayon pool as its owner,
-        // and archive/member/trait analysis all create nested Rayon work.
-        // Neither parking nor `rayon::yield_now` is safe here: parking can
-        // exhaust the pool, while yielding can recursively execute more
-        // followers of this same flight and never unwind to the owner. Do not
-        // wait on a Rayon worker. Callers fall back to independent analysis;
-        // archive diffs avoid that work in the common case by collecting the
-        // old archive first and serving unchanged new members from SHA cache.
-        if rayon::current_thread_index().is_some() {
-            let result = self
-                .state
-                .result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return result
-                .done
-                .then(|| result.report.as_deref().cloned())
-                .flatten();
-        }
-
-        let mut result = self
-            .state
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !result.done {
-            result = self
-                .state
-                .wake
-                .wait(result)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        result.report.as_deref().cloned()
-    }
-
-    /// [`Self::wait`] with a deadline, for a caller off the rayon pool that
-    /// would rather duplicate the work than wait indefinitely: `None` when
-    /// `deadline` passes first, otherwise what [`Self::wait`] returns. The
-    /// owner may be a worker in another pool that is saturated with its own
-    /// heavy members (a whale on its private pool), and then a small member
-    /// it shares with everyone can take it tens of seconds to reach; a
-    /// serial analysis parked on it for that long is a stall, not a saving.
-    pub(crate) fn wait_bounded(
-        &self,
-        deadline: std::time::Duration,
-    ) -> Option<Option<AnalysisReport>> {
-        if self.owner || rayon::current_thread_index().is_some() {
-            return Some(self.wait());
-        }
-        self.wait_completed_bounded(deadline)
-    }
-
-    fn wait_completed_bounded(
-        &self,
-        deadline: std::time::Duration,
-    ) -> Option<Option<AnalysisReport>> {
-        let started = std::time::Instant::now();
-        let mut result = self
-            .state
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !result.done {
-            let Some(remaining) = deadline.checked_sub(started.elapsed()) else {
-                tracing::debug!(
-                    sha256 = %self.key.sha256,
-                    owner = %self.owner_label(),
-                    "single-flight wait exceeded its deadline; analyzing independently"
-                );
-                return None;
-            };
-            result = self
-                .state
-                .wake
-                .wait_timeout(result, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
-        Some(result.report.as_deref().cloned())
-    }
-
-    /// [`Self::wait`] for a rayon worker: while the owner works, run this
-    /// worker's *own* pending jobs (its archive's other members) instead of
-    /// parking or re-analyzing.
-    ///
-    /// A worker that re-analyzes the bytes itself (the previous behaviour)
-    /// doubles the work — measured on an npm corpus where seven archives
-    /// carrying one identical 10 MB bundle all began in the same scheduling
-    /// wave and each paid the full ~33 CPU-seconds. Only the local deque is
-    /// drained (`rayon::yield_local`), never stolen work: a waiter that
-    /// steals a foreign job can nest into another wait, or hold a half of
-    /// the very join the owner is blocked in — both observed as multi-minute
-    /// stalls. Owners themselves never wait (see `owns_any_flight`), and a
-    /// waiter is meant to hold nothing another thread's join depends on, so
-    /// the owner makes progress and the wait resolves.
-    ///
-    /// Returns `None` when `deadline` passes first, or once the process has
-    /// stopped computing (see [`IdleWatch`]): the caller then analyzes on its
-    /// own, so any wait cycle this design has not foreseen degrades into
-    /// duplicated work rather than a wedged scan.
-    pub(crate) fn wait_yielding(
-        &self,
-        deadline: std::time::Duration,
-    ) -> Option<Option<AnalysisReport>> {
-        if self.owner {
-            return Some(self.wait());
-        }
-        // `waited` excludes time spent on queued scan paths pulled through
-        // `rayon_nest::run_wait_work`: that is useful work, not a wait, and
-        // must not trip the deadline.
-        let mut waited = std::time::Duration::ZERO;
-        let mut mark = std::time::Instant::now();
-        let mut idle = IdleWatch::start();
-        loop {
-            waited += mark.elapsed();
-            mark = std::time::Instant::now();
-            {
-                let result = self
-                    .state
-                    .result
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if result.done {
-                    return Some(result.report.as_deref().cloned());
-                }
-            }
-            if waited > deadline {
-                tracing::warn!(
-                    waited_s = waited.as_secs(),
-                    sha256 = %self.key.sha256,
-                    owner_thread = ?self.state.owner_thread,
-                    owner = %self.owner_label(),
-                    "single-flight wait exceeded its deadline; analyzing independently"
-                );
-                return None;
-            }
-            if idle.as_mut().is_some_and(IdleWatch::idle_too_long) {
-                tracing::warn!(
-                    waited_ms = waited.as_millis() as u64,
-                    sha256 = %self.key.sha256,
-                    owner_thread = ?self.state.owner_thread,
-                    owner = %self.owner_label(),
-                    "single-flight wait found the process idle; analyzing independently"
-                );
-                return None;
-            }
-            if waited.as_secs() >= 30 && waited.as_millis() % 30_000 < 3 {
-                tracing::info!(
-                    waited_s = waited.as_secs(),
-                    sha256 = %self.key.sha256,
-                    owner_thread = ?self.state.owner_thread,
-                    owner = %self.owner_label(),
-                    "single-flight wait still pending"
-                );
-            }
-            match rayon::yield_local() {
-                Some(rayon::Yield::Executed) => {}
-                _ => {
-                    if crate::rayon_nest::run_wait_work() {
-                        mark = std::time::Instant::now();
-                        continue;
-                    }
-                    let result = self
-                        .state
-                        .result
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !result.done {
-                        let _ = self
-                            .state
-                            .wake
-                            .wait_timeout(result, std::time::Duration::from_millis(2))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Name the analysis this flight stands for (the owner's member path),
-    /// for wait diagnostics.
-    pub(crate) fn set_label(&self, label: &str) {
-        if self.owner
-            && let Ok(mut l) = self.state.owner_label.lock()
-        {
-            *l = label.to_string();
-        }
-    }
-
-    fn owner_label(&self) -> String {
-        self.state
-            .owner_label
-            .lock()
-            .map(|l| l.clone())
-            .unwrap_or_default()
-    }
-
-    /// Release an unused observer before running an independent fallback.
-    /// Keeping it alive through that work makes the owner copy and retain a
-    /// report that this caller will never consume.
-    pub(crate) fn run_independently<T>(self, work: impl FnOnce() -> T) -> T {
-        drop(self);
-        work()
-    }
-
-    /// Publish the completed report to waiters and release the flight. The
-    /// report is copied once into an Arc when waiters exist; otherwise the
-    /// flight retires without copying any report storage.
-    pub(crate) fn complete(mut self, report: Option<&AnalysisReport>) {
-        if !self.owner || self.completed {
-            return;
-        }
-        if release_unobserved_flight(&self.key, &self.state) {
-            self.completed = true;
-            release_owned(&self.key);
-            return;
-        }
-        {
-            let mut result = self
-                .state
-                .result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            result.report = report.map(|r| Arc::new(r.clone()));
-            result.done = true;
-            drop(result);
-            self.state.wake.notify_all();
-        }
-        remove_flight(&self.key, &self.state);
-        self.completed = true;
-        release_owned(&self.key);
-    }
-}
-
-/// Remove an owner-only flight atomically with respect to new followers.
-/// Every follower obtains its strong reference under this same map lock in
-/// `acquire_flight`. With the lock held, a count of one means nobody can read
-/// a published result, and removing the weak entry prevents a later caller
-/// from joining this retired state. Flights with waiters keep the existing
-/// publish-then-remove path, including callers arriving during the copy.
-fn release_unobserved_flight(key: &FlightKey, state: &Arc<FlightState>) -> bool {
-    let flights = IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut flights = flights
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if Arc::strong_count(state) == 1
-        && flights
-            .get(key)
-            .is_some_and(|current| std::ptr::eq(current.as_ptr(), Arc::as_ptr(state)))
-    {
-        flights.remove(key);
-        true
-    } else {
-        false
-    }
-}
-
-fn release_owned(key: &FlightKey) {
-    if key.kind == "member" {
-        OWNED_FLIGHTS.with(|c| c.set(c.get().saturating_sub(1)));
-    }
-}
-
-impl Drop for ReportFlight {
-    fn drop(&mut self) {
-        if !self.owner || self.completed {
-            return;
-        }
-        let mut result = self
-            .state
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        result.done = true;
-        self.state.wake.notify_all();
-        drop(result);
-        remove_flight(&self.key, &self.state);
-        release_owned(&self.key);
-    }
-}
-
-fn remove_flight(key: &FlightKey, state: &Arc<FlightState>) {
-    let flights = IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut flights = flights
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if flights
-        .get(key)
-        .and_then(Weak::upgrade)
-        .is_some_and(|current| Arc::ptr_eq(&current, state))
-    {
-        flights.remove(key);
-    }
-}
-
-/// Acquire the in-process single-flight slot for a content hash.
-pub(crate) fn acquire_report_flight(
-    sha256: &str,
-    file_type: &str,
-    options: &AnalysisOptions,
-    settings: &Settings,
-) -> ReportFlight {
-    acquire_flight("report", sha256, file_type, options, settings)
-}
-
-/// A member walk has no container findings yet. Keep it separate from both
-/// complete reports and individual members in the flight table.
-pub(crate) fn acquire_archive_flight(
-    sha256: &str,
-    file_type: &str,
-    options: &AnalysisOptions,
-    settings: &Settings,
-) -> ReportFlight {
-    acquire_flight("archive", sha256, file_type, options, settings)
-}
-
-/// Acquire a single-flight slot for an archive member. Identical bytes share
-/// analysis only when they have the same detected type: a path-derived type is
-/// part of the analyzer input, so sharing across types can change both trait
-/// evaluation and whether an archive member is analyzed at all.
-pub(crate) fn acquire_member_flight(
-    sha256: &str,
-    file_type: &str,
-    options: &AnalysisOptions,
-    settings: &Settings,
-) -> ReportFlight {
-    acquire_flight("member", sha256, file_type, options, settings)
-}
-
-thread_local! {
-    /// Flights this thread currently owns (nested: an archive member whose
-    /// analysis is in progress on this stack). See [`ReportFlight::owns_any`].
-    static OWNED_FLIGHTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Whether the calling thread is inside an analysis it owns a flight for.
-///
-/// Such a thread must never block on another flight: rayon lets an owner
-/// stuck in a `join` steal arbitrary pending jobs, including a duplicate
-/// of the very member it owns, and a wait there — or a longer cycle through
-/// two owners each stealing the other's duplicate — can never complete
-/// because completion needs the owner's stack to unwind. Threads that own
-/// nothing may wait: the owner they wait on never blocks, so it finishes.
-pub(crate) fn owns_any_flight() -> bool {
-    OWNED_FLIGHTS.with(|c| c.get() > 0)
-}
-
-fn acquire_flight(
-    kind: &str,
-    sha256: &str,
-    file_type: &str,
-    options: &AnalysisOptions,
-    settings: &Settings,
-) -> ReportFlight {
-    let key = FlightKey {
-        kind: kind.to_string(),
-        sha256: sha256.to_string(),
-        options_hash: typed_options_hash(options, settings, file_type),
-        traits_revision: ambient_traits_revision(),
-    };
-    let flights = IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut flights = flights
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(state) = flights.get(&key).and_then(Weak::upgrade) {
-        return ReportFlight {
-            key,
-            state,
-            owner: false,
-            completed: false,
-        };
-    }
-    let state = Arc::new(FlightState {
-        result: Mutex::new(FlightResult {
-            done: false,
-            report: None,
-        }),
-        wake: Condvar::new(),
-        owner_thread: rayon::current_thread_index(),
-        owner_label: Mutex::new(String::new()),
-        isolated_owner: std::sync::atomic::AtomicBool::new(false),
-    });
-    flights.insert(key.clone(), Arc::downgrade(&state));
-    drop(flights);
-    // Only member flights count: every top-level path owns its report
-    // flight for the whole analysis, which would otherwise mark all of its
-    // member waits as "owning" and disable waiting entirely.
-    if key.kind == "member" {
-        OWNED_FLIGHTS.with(|c| c.set(c.get() + 1));
-    }
-    ReportFlight {
-        key,
-        state,
-        owner: true,
-        completed: false,
-    }
-}
 
 // Per-thread SQLite connection. Initialized lazily on first use.
 thread_local! {
@@ -1230,168 +673,6 @@ fn unix_timestamp() -> i64 {
         .unwrap_or(0)
 }
 
-/// In-process memo in front of the SQLite caches.
-///
-/// Identical bytes recur constantly within one run — a corpus of npm packages
-/// carrying the same worm payload, a vsix shipping per-language copies of every
-/// DLL — and each copy re-ran the full analysis whenever the persistent cache
-/// was disabled (`CLEAVE_SKIP_CACHE=1`, every benchmark and the worker) or
-/// simply not yet written by a concurrent sibling on another thread. Measured
-/// on a 510-package npm corpus: seven byte-identical 10 MB `bun_environment.js`
-/// members cost ~33 CPU-seconds each, a quarter of the whole scan.
-///
-/// The memo mirrors the persistent cache exactly — same keys (sha256, typed
-/// options hash, traits revision), same serialized `FileAnalysis`/report
-/// values, same path guards applied by the callers — so a memo hit is
-/// indistinguishable from a warm-cache hit. It lives and dies with the process,
-/// so it never reuses a previous run's results. Byte-budgeted LRU
-/// (`CLEAVE_ANALYSIS_MEMO_MB`, default 64; `0` disables).
-///
-/// 64, not 256: on the npm corpus the memo held 254 MB to serve 1,447 hits
-/// against 17,844 misses, and at 64 MB it holds 63 MB and still serves 1,472 —
-/// the duplicates that matter are the seven 10 MB `bun_environment.js` copies,
-/// so the rest was retention with no hit behind it.
-mod memo {
-    use std::sync::{Arc, Mutex, OnceLock};
-
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    pub(super) enum Kind {
-        Report,
-        FileAnalysis,
-    }
-
-    struct Memo {
-        entries: lru::LruCache<(Kind, String), Arc<[u8]>>,
-        bytes: usize,
-        budget: usize,
-        hits: u64,
-        misses: u64,
-    }
-
-    impl Memo {
-        /// Insert `value`, then evict least-recently-used entries until the
-        /// byte budget holds. Values over a quarter of the budget are skipped
-        /// so one giant report cannot flush the whole cache.
-        fn insert(&mut self, kind: Kind, key: String, value: Vec<u8>) {
-            let len = value.len();
-            if len > self.budget / 4 {
-                return;
-            }
-            if let Some(old) = self.entries.push((kind, key), Arc::from(value)) {
-                self.bytes = self.bytes.saturating_sub(old.1.len());
-            }
-            self.bytes += len;
-            while self.bytes > self.budget {
-                let Some((_, evicted)) = self.entries.pop_lru() else {
-                    break;
-                };
-                self.bytes = self.bytes.saturating_sub(evicted.len());
-            }
-        }
-    }
-
-    static MEMO: OnceLock<Option<Mutex<Memo>>> = OnceLock::new();
-
-    pub(super) fn max_entry() -> usize {
-        static LIMIT: OnceLock<usize> = OnceLock::new();
-        *LIMIT.get_or_init(|| {
-            crate::env::parse::<usize>("CLEAVE_ANALYSIS_MEMO_MB")
-                .unwrap_or(192)
-                .saturating_mul(1024 * 1024)
-                / 4
-        })
-    }
-
-    fn memo() -> Option<&'static Mutex<Memo>> {
-        MEMO.get_or_init(|| {
-            let budget = max_entry() * 4;
-            (budget > 0).then(|| {
-                Mutex::new(Memo {
-                    entries: lru::LruCache::unbounded(),
-                    bytes: 0,
-                    budget,
-                    hits: 0,
-                    misses: 0,
-                })
-            })
-        })
-        .as_ref()
-    }
-
-    pub(super) fn get(kind: Kind, key: &str) -> Option<Arc<[u8]>> {
-        let m = memo()?;
-        let mut m = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let hit = m.entries.get(&(kind, key.to_string())).cloned();
-        if hit.is_some() {
-            m.hits += 1;
-        } else {
-            m.misses += 1;
-        }
-        hit
-    }
-
-    // The whole body is one read-modify-evict sequence against the memo: the
-    // budget check, the insert and the LRU drain have to see the same state,
-    // so the guard is held to the end by design. Clippy's suggestion here is
-    // to drop it inside the eviction loop, which would not compile.
-    #[allow(clippy::significant_drop_tightening)]
-    pub(super) fn put(kind: Kind, key: String, value: Vec<u8>) {
-        let Some(m) = memo() else { return };
-        m.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(kind, key, value);
-    }
-
-    /// `(entries, bytes, hits, misses)` for end-of-scan logging.
-    pub(crate) fn stats() -> (usize, usize, u64, u64) {
-        memo().map_or((0, 0, 0, 0), |m| {
-            let m = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (m.entries.len(), m.bytes, m.hits, m.misses)
-        })
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::{Kind, get, put};
-        use crate::types::{Evidence, FileAnalysis, Finding, traits_findings::finding_spans};
-
-        #[test]
-        fn file_analysis_memo_roundtrip_preserves_nul_match_span()
-        -> Result<(), Box<dyn std::error::Error>> {
-            let value = "parseInt\0\u{1}\u{16}(Ljava/lang/String;I)I";
-            let finding = Finding {
-                id: "test/java-parse-int".into(),
-                evidence: vec![Evidence {
-                    method: "hex".into(),
-                    value: value.into(),
-                    offsets: vec![4243],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            let file = FileAnalysis {
-                sha256: "b292-nul-span-memo-regression".into(),
-                findings: vec![finding],
-                ..Default::default()
-            };
-
-            let key = "b292-nul-span-memo-regression";
-            let bytes = serde_json::to_vec(&file)?;
-            put(Kind::FileAnalysis, key.to_string(), bytes);
-            let cached = get(Kind::FileAnalysis, key)
-                .ok_or_else(|| std::io::Error::other("memo contains the entry"))?;
-            let restored: FileAnalysis = serde_json::from_slice(&cached)?;
-
-            let evidence = &restored.findings[0].evidence[0];
-            assert!(!evidence.value.contains('\0'));
-            assert_eq!(evidence.value.len(), 32);
-            assert_eq!(evidence.match_len, Some(33));
-            assert_eq!(finding_spans(&restored.findings[0]), [[4243, 33]]);
-            Ok(())
-        }
-    }
-}
-
 /// Log the in-process analysis memo's occupancy and hit rate at `info`.
 pub(crate) fn log_analysis_memo_stats() {
     tracing::info!(
@@ -1484,17 +765,27 @@ fn stored_report(
     // under the rules this caller is about to run.
     let traits_ts = ambient_traits_revision();
     let key = memo_key(sha256, &opts_hash, traits_ts);
-    if let Some(bytes) = memo::get(memo::Kind::Report, &key)
-        && let Ok(report) = serde_json::from_slice::<AnalysisReport>(&bytes)
-    {
-        return Some(report);
+    if let Some(entry) = memo::get_entry(memo::Kind::Report, &key) {
+        match entry {
+            memo::MemoValue::Report(report, _) => return Some((*report).clone()),
+            memo::MemoValue::Json(bytes) => {
+                if let Ok(report) = serde_json::from_slice::<AnalysisReport>(&bytes) {
+                    return Some(report);
+                }
+            }
+            memo::MemoValue::FileAnalysis(_, _) => {}
+        }
     }
     let bytes = with_conn(|conn| {
         cache_lookup_conn(conn, memo::Kind::Report, sha256, &opts_hash, traits_ts)
     })
     .flatten()?;
     let report = serde_json::from_slice::<AnalysisReport>(&bytes).ok()?;
-    memo::put(memo::Kind::Report, key, bytes);
+    memo::put_entry(
+        memo::Kind::Report,
+        key,
+        memo::MemoValue::Report(std::sync::Arc::new(report.clone()), bytes.len()),
+    );
     Some(report)
 }
 
@@ -1613,46 +904,138 @@ pub(crate) fn report_cache_store(
         return;
     }
     let path = db_path();
-    let json = if path.is_none() && report.files.len() >= PARALLEL_JSON_FILES {
-        if files_exceed(report, memo::max_entry()) {
+    let key = memo_key(sha256, &opts_hash, traits_revision);
+    let Some(path) = path else {
+        // Disk cache is disabled: keep small unserialized reports in the
+        // process memo, and skip large multi-file archives whose full reports
+        // rarely repeat in server mode and would otherwise evict high-hit-rate
+        // leaf `FileAnalysis` entries.
+        if report.files.len() >= 16 {
             return;
         }
-        let Some(bytes) = bounded_json(report, memo::max_entry()) else {
+        let est_bytes = estimate_report_bytes(report);
+        if est_bytes > memo::max_entry() {
             return;
-        };
-        bytes
-    } else {
-        let Ok(bytes) = report_json(report) else {
-            return;
-        };
-        bytes
-    };
-    if let Some(path) = path {
-        writer::store(
-            path,
+        }
+        let mut cached = report.clone();
+        normalize_report_for_memo(&mut cached);
+        memo::put_entry(
             memo::Kind::Report,
-            sha256,
-            &opts_hash,
-            traits_revision,
-            &json,
+            key,
+            memo::MemoValue::Report(std::sync::Arc::new(cached), est_bytes),
         );
-        REPORT_BYTES_UNCHECKED.fetch_add(json.len() as u64, Ordering::Relaxed);
-        let count = REPORT_STORE_COUNT.fetch_add(1, Ordering::Relaxed);
-        if count.is_multiple_of(EVICTION_CHECK_INTERVAL) {
-            spawn_eviction(&REPORT_EVICTING, evict_report_cache);
+        return;
+    };
+    let Ok(json) = report_json(report) else {
+        return;
+    };
+    writer::store(
+        path,
+        memo::Kind::Report,
+        sha256,
+        &opts_hash,
+        traits_revision,
+        &json,
+    );
+    REPORT_BYTES_UNCHECKED.fetch_add(json.len() as u64, Ordering::Relaxed);
+    let count = REPORT_STORE_COUNT.fetch_add(1, Ordering::Relaxed);
+    if count.is_multiple_of(EVICTION_CHECK_INTERVAL) {
+        spawn_eviction(&REPORT_EVICTING, evict_report_cache);
+    }
+    memo::put(memo::Kind::Report, key, json);
+}
+
+fn normalize_findings_for_memo(findings: &mut [crate::types::Finding]) {
+    for f in findings {
+        f.source_file = None;
+        for e in &mut f.evidence {
+            e.alt_value = None;
+            if e.offsets.len() > crate::types::traits_findings::MAX_OFFSETS_IN_JSON {
+                e.offsets
+                    .truncate(crate::types::traits_findings::MAX_OFFSETS_IN_JSON);
+            }
+            if let Some(bounded) = crate::types::traits_findings::bound_evidence_value(&e.value) {
+                if e.match_len.is_none() && bounded.len() != e.value.len() {
+                    e.match_len = Some(e.value.len() as u64);
+                }
+                e.value = bounded;
+            }
         }
     }
-    memo::put(
-        memo::Kind::Report,
-        memo_key(sha256, &opts_hash, traits_revision),
-        json,
-    );
+}
+
+fn normalize_report_for_memo(report: &mut AnalysisReport) {
+    report.cache_hit = false;
+    report.cached_member_kv = None;
+    report.engine = None;
+    report.parent_type = None;
+    report.child_origins = None;
+    report.encoding = None;
+    report.member = false;
+    normalize_findings_for_memo(&mut report.findings);
+    for m in &mut report.yara_matches {
+        m.arch_context = None;
+    }
+    for file in &mut report.files {
+        normalize_findings_for_memo(&mut file.findings);
+    }
+}
+
+fn estimate_file_analysis_bytes(fa: &FileAnalysis) -> usize {
+    let findings_bytes: usize = fa
+        .findings
+        .iter()
+        .map(|f| {
+            256 + f
+                .evidence
+                .iter()
+                .map(|e| {
+                    160 + e
+                        .value
+                        .len()
+                        .min(crate::types::traits_findings::MAX_EVIDENCE_VALUE_SIZE)
+                })
+                .sum::<usize>()
+        })
+        .sum();
+    let metrics_bytes = fa.filefacts_metrics.as_ref().map_or(0, |m| m.len() * 64);
+    let kv_bytes = fa.kv.len() * 96;
+    2048 + findings_bytes
+        + metrics_bytes
+        + kv_bytes
+        + fa.imports.len() * 96
+        + fa.exports.len() * 96
+        + fa.traits.len() * 128
+        + fa.functions.len() * 96
+        + fa.sections.len() * 96
+}
+
+fn estimate_report_bytes(report: &AnalysisReport) -> usize {
+    let root_findings: usize = report
+        .findings
+        .iter()
+        .map(|f| {
+            160 + f
+                .evidence
+                .iter()
+                .map(|e| {
+                    96 + e
+                        .value
+                        .len()
+                        .min(crate::types::traits_findings::MAX_EVIDENCE_VALUE_SIZE)
+                })
+                .sum::<usize>()
+        })
+        .sum();
+    let files_bytes: usize = report.files.iter().map(estimate_file_analysis_bytes).sum();
+    1024 + root_findings + report.strings.len() * 96 + files_bytes
 }
 
 /// A report too large for the process memo has no consumer when disk
 /// caching is off. Serialize directly into a bounded buffer so the member
 /// JSON and the assembled report never need to coexist. A full buffer only
 /// stops the cache write, after the complete analysis is available.
+#[cfg(test)]
 fn bounded_json(report: &AnalysisReport, limit: usize) -> Option<Vec<u8>> {
     struct Buffer {
         data: Vec<u8>,
@@ -1676,36 +1059,6 @@ fn bounded_json(report: &AnalysisReport, limit: usize) -> Option<Vec<u8>> {
     };
     serde_json::to_writer(&mut buffer, report).ok()?;
     Some(buffer.data)
-}
-
-/// Whether the files of `report` alone serialize to more than `limit` bytes,
-/// measured across the pool and kept nowhere. [`bounded_json`] learns the
-/// same one thread and `limit` bytes later: 16 MB of a 10,400-member APK's
-/// report, written for 40 ms and thrown away.
-fn files_exceed(report: &AnalysisReport, limit: usize) -> bool {
-    use rayon::prelude::*;
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    if !crate::rayon_nest::inner_work_parallel() {
-        return false;
-    }
-    let total = std::sync::atomic::AtomicUsize::new(0);
-    report.files.par_iter().any(|file| {
-        let mut count = Count(0);
-        serde_json::to_writer(&mut count, file).is_ok()
-            && total
-                .fetch_add(count.0, Ordering::Relaxed)
-                .saturating_add(count.0)
-                > limit
-    })
 }
 
 /// Reports with at least this many files serialize them across the pool.
@@ -1776,10 +1129,18 @@ pub(crate) fn file_analysis_cache_lookup<'r>(
     // See `report_cache_lookup`: ambient revision, not a pinned one.
     let traits_ts = ambient_traits_revision();
     let key = memo_key(sha256, &opts_hash, traits_ts);
-    if let Some(bytes) = memo::get(memo::Kind::FileAnalysis, &key)
-        && let Ok(fa) = serde_json::from_slice::<FileAnalysis>(&bytes)
-    {
-        return cached_file_under(fa, path, rules);
+    if let Some(entry) = memo::get_entry(memo::Kind::FileAnalysis, &key) {
+        match entry {
+            memo::MemoValue::FileAnalysis(fa, _) => {
+                return cached_file_under((*fa).clone(), path, rules);
+            }
+            memo::MemoValue::Json(bytes) => {
+                if let Ok(fa) = serde_json::from_slice::<FileAnalysis>(&bytes) {
+                    return cached_file_under(fa, path, rules);
+                }
+            }
+            memo::MemoValue::Report(_, _) => {}
+        }
     }
     let bytes = with_conn(|conn| {
         cache_lookup_conn(
@@ -1792,7 +1153,11 @@ pub(crate) fn file_analysis_cache_lookup<'r>(
     })
     .flatten()?;
     let fa = serde_json::from_slice::<FileAnalysis>(&bytes).ok()?;
-    memo::put(memo::Kind::FileAnalysis, key, bytes);
+    memo::put_entry(
+        memo::Kind::FileAnalysis,
+        key,
+        memo::MemoValue::FileAnalysis(std::sync::Arc::new(fa.clone()), bytes.len()),
+    );
     cached_file_under(fa, path, rules)
 }
 
@@ -1840,11 +1205,12 @@ pub(crate) fn file_analysis_cache_store(
         crate::validation_performance::store_session_file_analysis(sha256, &opts_hash, fa);
         return;
     }
-    let Ok(json) = serde_json::to_vec(&fa) else {
-        return;
-    };
     let opts_hash = typed_options_hash(options, engine.settings(), file_type);
+    let key = memo_key(sha256, &opts_hash, traits_revision);
     if let Some(path) = db_path() {
+        let Ok(json) = serde_json::to_vec(&fa) else {
+            return;
+        };
         writer::store(
             path,
             memo::Kind::FileAnalysis,
@@ -1858,12 +1224,22 @@ pub(crate) fn file_analysis_cache_store(
         if count.is_multiple_of(EVICTION_CHECK_INTERVAL) {
             spawn_eviction(&FILE_ANALYSIS_EVICTING, evict_file_analysis_cache);
         }
+        let json_len = json.len();
+        normalize_findings_for_memo(&mut fa.findings);
+        memo::put_entry(
+            memo::Kind::FileAnalysis,
+            key,
+            memo::MemoValue::FileAnalysis(std::sync::Arc::new(fa), json_len),
+        );
+    } else {
+        normalize_findings_for_memo(&mut fa.findings);
+        let est_bytes = estimate_file_analysis_bytes(&fa);
+        memo::put_entry(
+            memo::Kind::FileAnalysis,
+            key,
+            memo::MemoValue::FileAnalysis(std::sync::Arc::new(fa), est_bytes),
+        );
     }
-    memo::put(
-        memo::Kind::FileAnalysis,
-        memo_key(sha256, &opts_hash, traits_revision),
-        json,
-    );
 }
 
 /// Evict oldest entries from the file analysis cache when over

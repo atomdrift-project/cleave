@@ -427,7 +427,7 @@ dependencies = [
 [[package]]
 name = "binform"
 version = "1.0.1"
-source = "git+https://github.com/atomdrift-project/binform.git#3b0c15b251efb1e921a172dc04763139c887c143"
+source = "git+https://github.com/atomdrift-project/binform.git#5d83cffad64601c7d9ed2610cab066a3d4acdf1f"
 dependencies = [
  "gimli 0.32.3",
  "iced-x86",
@@ -1811,7 +1811,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.6.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#ea52426a6ebb8ed8003e74b454d124696f92df99"
+source = "git+https://github.com/atomdrift-project/filefacts.git#e2a3af454f637580d25b16f84798e6d85f02777d"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -4483,9 +4483,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.157"
+version = "1.0.158"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+checksum = "32677bed4724cf5acfc0a6e253be59bdf934239bd35e0e5f7c67966db69bf39a"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap",
@@ -4740,7 +4740,7 @@ dependencies = [
 [[package]]
 name = "stng"
 version = "3.2.2"
-source = "git+https://github.com/atomdrift-project/stng.git#b2335710776b2216361ec700f218ff820441fb87"
+source = "git+https://github.com/atomdrift-project/stng.git#20db5af604cef213315a5d225164fbfda1326e1c"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -5298,7 +5298,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#ea52426a6ebb8ed8003e74b454d124696f92df99"
+source = "git+https://github.com/atomdrift-project/filefacts.git#e2a3af454f637580d25b16f84798e6d85f02777d"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5558,7 +5558,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "1.0.1"
-source = "git+https://github.com/atomdrift-project/unpack.git#deea19165a24727aa60da51673023b79c44fcd0f"
+source = "git+https://github.com/atomdrift-project/unpack.git#35f52a363ee265985e276c27ef77842dc740f7bb"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -6488,7 +6488,7 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 [[package]]
 name = "xz2"
 version = "0.1.7"
-source = "git+https://github.com/atomdrift-project/filefacts.git#ea52426a6ebb8ed8003e74b454d124696f92df99"
+source = "git+https://github.com/atomdrift-project/filefacts.git#e2a3af454f637580d25b16f84798e6d85f02777d"
 dependencies = [
  "liblzma",
 ]

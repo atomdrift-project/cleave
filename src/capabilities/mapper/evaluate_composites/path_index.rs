@@ -49,7 +49,7 @@ pub(crate) struct PathTraitIndex {
 }
 
 impl PathTraitIndex {
-    pub(super) fn build(rules: &super::super::store::RuleStore) -> Self {
+    pub(crate) fn build(rules: &super::super::store::RuleStore) -> Self {
         use crate::composite_rules::Condition;
         use rayon::prelude::*;
         // Across the build pool ([`crate::build_once`]), in rule order: each

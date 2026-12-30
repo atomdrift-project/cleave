@@ -454,6 +454,47 @@ pub(crate) fn on_isolated_leaf_pool() -> bool {
     ISOLATED_LEAF_POOL.with(Cell::get)
 }
 
+/// Bounded recycle cache for [`with_isolated_leaf_pool`] pools. Keeping up
+/// to a few idle pools avoids per-member OS thread spawn/teardown and retains
+/// warm per-thread YARA scanners, regex scratch, and tree-sitter parsers.
+const MAX_WARM_LEAF_POOLS: usize = 4;
+
+static WARM_LEAF_POOLS: std::sync::Mutex<Vec<(usize, rayon::ThreadPool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn take_warm_leaf_pool(threads: usize) -> Option<rayon::ThreadPool> {
+    let mut pools = WARM_LEAF_POOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = pools.iter().rposition(|(n, _)| *n == threads)?;
+    Some(pools.swap_remove(pos).1)
+}
+
+fn return_warm_leaf_pool(threads: usize, pool: rayon::ThreadPool) {
+    let evicted = {
+        let mut pools = WARM_LEAF_POOLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let evicted = (pools.len() >= MAX_WARM_LEAF_POOLS).then(|| pools.remove(0));
+        pools.push((threads, pool));
+        evicted
+    };
+    drop(evicted);
+}
+
+struct LeafPoolLease {
+    threads: usize,
+    pool: Option<rayon::ThreadPool>,
+}
+
+impl Drop for LeafPoolLease {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            return_warm_leaf_pool(self.threads, pool);
+        }
+    }
+}
+
 /// Complete a large leaf on an exclusive pool. A blocking handoff prevents
 /// its caller from stealing an unrelated file before consuming the result.
 /// All workers belong to this leaf, including nested Rayon jobs.
@@ -464,28 +505,44 @@ pub(crate) fn with_isolated_leaf_pool<T: Send>(
     if on_isolated_leaf_pool() {
         return work();
     }
-    std::thread::scope(|scope| {
-        let result = scope
-            .spawn(move || {
-                match rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .stack_size(8 * 1024 * 1024)
-                    .thread_name(|i| format!("isolated-leaf-{i}"))
-                    .start_handler(|_| {
-                        crate::leaf_affinity::apply();
-                        DEDICATED_POOL.with(|flag| flag.set(true));
-                        ISOLATED_LEAF_POOL.with(|flag| flag.set(true));
-                    })
-                    .build()
-                {
-                    Ok(pool) => pool.install(work),
-                    Err(error) => {
-                        tracing::warn!(%error, "isolated leaf pool unavailable; using scan pool");
-                        work()
-                    }
+    let run = move || {
+        let pool = take_warm_leaf_pool(threads).or_else(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(8 * 1024 * 1024)
+                .thread_name(|i| format!("isolated-leaf-{i}"))
+                .start_handler(|_| {
+                    crate::leaf_affinity::apply();
+                    DEDICATED_POOL.with(|flag| flag.set(true));
+                    ISOLATED_LEAF_POOL.with(|flag| flag.set(true));
+                })
+                .build()
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "isolated leaf pool unavailable; using scan pool");
+                })
+                .ok()
+        });
+        match pool {
+            Some(pool) => {
+                let lease = LeafPoolLease {
+                    threads,
+                    pool: Some(pool),
+                };
+                match lease.pool.as_ref() {
+                    Some(pool) => pool.install(work),
+                    None => work(),
                 }
-            })
-            .join();
+            }
+            None => work(),
+        }
+    };
+    // Callers already off Rayon (e.g. `ApartQueue` / `archive-ahead` threads)
+    // do not need an extra relay thread just to avoid stealing from a pool.
+    if rayon::current_thread_index().is_none() {
+        return run();
+    }
+    std::thread::scope(|scope| {
+        let result = scope.spawn(run).join();
         match result {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),

@@ -1469,7 +1469,7 @@ impl CapabilityMapper {
     /// requests never stalls on cold Aho-Corasick builds while avoiding the RAM
     /// cost of warming all 150+ niche formats.
     pub fn warm_server_file_types(&self) {
-        const COMMON: [RuleFileType; 26] = [
+        const COMMON: &[RuleFileType] = &[
             RuleFileType::Go,
             RuleFileType::Rust,
             RuleFileType::JavaScript,
@@ -1482,6 +1482,7 @@ impl CapabilityMapper {
             RuleFileType::Text,
             RuleFileType::Html,
             RuleFileType::Xml,
+            RuleFileType::Svg,
             RuleFileType::C,
             RuleFileType::Cpp,
             RuleFileType::Java,
@@ -1489,22 +1490,51 @@ impl CapabilityMapper {
             RuleFileType::Ruby,
             RuleFileType::Php,
             RuleFileType::Data,
+            RuleFileType::Makefile,
+            RuleFileType::Dockerfile,
             RuleFileType::PackageJson,
             RuleFileType::PackageLockJson,
             RuleFileType::CargoToml,
             RuleFileType::CargoLock,
             RuleFileType::GoMod,
             RuleFileType::GoSum,
+            RuleFileType::PyProjectToml,
+            RuleFileType::RequirementsTxt,
+            RuleFileType::PkgInfo,
             RuleFileType::GithubActions,
+            RuleFileType::Zip,
+            RuleFileType::Tar,
+            RuleFileType::Gz,
+            RuleFileType::GoModule,
+            RuleFileType::Crate,
+            RuleFileType::Npm,
+            RuleFileType::Whl,
+            RuleFileType::PythonSdist,
         ];
-        let indexes = self.match_indexes();
-        COMMON.par_iter().for_each(|&ft| {
-            indexes.raw_content_regex_index.warm_type(&ft);
-            let _ = self.trait_worklist(ft, false);
-            let _ = self.trait_worklist(ft, true);
-            let _ = self.composite_worklists(ft);
-            let _ = self.ast_kind_cache_plan(ft);
-        });
+        rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        let _ = self.all_text_indexes();
+                    },
+                    || {
+                        let _ = crate::build_once::get_or_build(&self.path_trait_index, || {
+                            evaluate_composites::PathTraitIndex::build(&self.rules)
+                        });
+                    },
+                );
+            },
+            || {
+                let indexes = self.match_indexes();
+                COMMON.par_iter().for_each(|&ft| {
+                    indexes.raw_content_regex_index.warm_type(&ft);
+                    let _ = self.trait_worklist(ft, false);
+                    let _ = self.trait_worklist(ft, true);
+                    let _ = self.composite_worklists(ft);
+                    let _ = self.ast_kind_cache_plan(ft);
+                });
+            },
+        );
     }
 
     fn warm_fan_out(&self, every_file_type: bool) {

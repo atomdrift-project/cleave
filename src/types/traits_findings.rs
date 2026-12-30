@@ -400,7 +400,7 @@ pub struct StructuralFeature {
 }
 
 /// Maximum size for evidence value field (4KB)
-const MAX_EVIDENCE_VALUE_SIZE: usize = 4096;
+pub(crate) const MAX_EVIDENCE_VALUE_SIZE: usize = 4096;
 
 /// Maximum number of evidence items collected per trait/finding internally.
 pub(crate) const MAX_EVIDENCE_PER_TRAIT: usize = 64;

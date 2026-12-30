@@ -327,6 +327,22 @@ pub(crate) trait FileTypeExt {
     fn yara_aliases(&self) -> Vec<&'static str>;
 }
 
+/// Canonical bucket keys that do not receive third-party or untyped fallback
+/// YARA rules.
+///
+/// Unstructured text, raw data blobs, generic JSON, and unidentified inputs
+/// are not targets for third-party malware YARA packs (structured manifests
+/// such as `package.json`, `composer.json`, and `chrome_manifest` have their
+/// own `FileType`s and keep full YARA coverage). First-party inline `type: yara`
+/// traits declared for `text`, `data`, or `json` still populate and scan their
+/// own canonical buckets.
+pub(crate) fn skips_third_party_yara_bucket(bucket: &str) -> bool {
+    bucket.eq_ignore_ascii_case(FileType::Text.label())
+        || bucket.eq_ignore_ascii_case(FileType::Data.label())
+        || bucket.eq_ignore_ascii_case(FileType::Json.label())
+        || bucket.eq_ignore_ascii_case(FileType::Unknown.label())
+}
+
 /// Canonical YARA buckets for a rule's filetype tags.
 ///
 /// A tag that is a filefacts label routes to that type; any tag also routes to
@@ -547,7 +563,7 @@ impl FileTypeExt for FileType {
             FileType::Makefile => vec!["makefile", "make", "mk"],
             FileType::Dockerfile => vec!["dockerfile", "docker", "containerfile"],
             FileType::PgpSignature => vec!["sig", "asc", "pgp"],
-            FileType::Text => vec!["txt", "text"],
+            FileType::Text => vec!["txt", "text", "log"],
             FileType::Data => vec!["dat", "bin", "payload", "raw", "map"],
             _ => vec![],
         }

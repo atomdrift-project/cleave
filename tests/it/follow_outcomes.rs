@@ -207,8 +207,10 @@ composite_rules:
                 1.0,
             );
             exc.crit = Criticality::Exception;
-            exc.evidence
-                .push(Evidence::new("raw", "cleave", "cookie_read").with_location("archive:package/main.js"));
+            exc.evidence.push(
+                Evidence::new("raw", "cleave", "cookie_read")
+                    .with_location("archive:package/main.js"),
+            );
             report.findings.push(exc);
         }
         report.files = vec![

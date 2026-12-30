@@ -355,16 +355,45 @@ pub fn normalize_text_encoding(data: &[u8]) -> Cow<'_, [u8]> {
 /// # Returns
 ///
 /// A `FileData` that can be used as a byte slice
+/// Threshold above which plain-text/CSV/JSON files are snapshotted sparsely
+/// (keeping head + tail windows and streaming the full SHA-256) so huge data
+/// dumps do not commit hundreds of MiB of anonymous RAM that downstream passes
+/// never scan.
+const LARGE_TEXT_SPARSE_MIN: usize = 64 << 20;
+const LARGE_TEXT_SPARSE_WINDOW: usize = 16 << 20;
+
+fn is_large_text_sparse_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("json")
+                || ext.eq_ignore_ascii_case("jsonl")
+                || ext.eq_ignore_ascii_case("ndjson")
+                || ext.eq_ignore_ascii_case("csv")
+                || ext.eq_ignore_ascii_case("tsv")
+                || ext.eq_ignore_ascii_case("txt")
+                || ext.eq_ignore_ascii_case("log")
+        })
+}
+
+/// Read a file using an anonymous mapping for large files or a `Vec` for small ones.
 pub fn read_file_smart(path: &Path) -> Result<FileData> {
     let mut file = File::open(path)?;
     let file_size = file.metadata()?.len();
+
+    if file_size >= LARGE_TEXT_SPARSE_MIN as u64
+        && is_large_text_sparse_path(path)
+        && let Some(data) = read_large_text_head_tail(&mut file, file_size, path)?
+    {
+        return Ok(data);
+    }
 
     if file_size > MMAP_THRESHOLD {
         let map_len = usize::try_from(file_size)?;
         let mut snapshot = MmapMut::map_anon(map_len)?;
         if let Some(sha256) = read_gguf_sparse(&mut file, &mut snapshot)? {
             tracing::debug!(
-                "Snapshotted GGUF header and tail ({:.2} MB file): {}",
+                "Snapshotted GGUF head and tail ({:.2} MB file): {}",
                 file_size as f64 / 1024.0 / 1024.0,
                 path.display()
             );
@@ -386,11 +415,66 @@ pub fn read_file_smart(path: &Path) -> Result<FileData> {
     }
 }
 
-/// Fill `snapshot` from a GGUF model in `file` with only its header and the
-/// bytes past its last tensor, hashing every byte on the way through, and
-/// return the hash. A file that is not a GGUF this can lay out (a header past
-/// [`GGUF_HEADER_MAX`], an unknown tensor type) is read into `snapshot` whole,
-/// and the result is `None`.
+/// For `>= 64 MiB` plain-text/JSON/CSV dumps, read a compact 32 MiB snapshot
+/// (`head + '\n' + tail`) while streaming the full file through SHA-256.
+///
+/// Storing only `2 * win + 1` bytes avoids both faulting hundreds of MiB of
+/// zero pages into macOS RSS and injecting synthetic NUL bytes that could
+/// misclassify a text dump as binary data. Returns `None` (rewinding `file` to
+/// 0) if the file starts with NUL or non-UTF-8 bytes.
+fn read_large_text_head_tail(
+    file: &mut File,
+    file_size: u64,
+    path: &Path,
+) -> Result<Option<FileData>> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, SeekFrom};
+
+    let len = usize::try_from(file_size)?;
+    let win = LARGE_TEXT_SPARSE_WINDOW;
+    if len <= 2 * win + 1 {
+        return Ok(None);
+    }
+    let mut snapshot = MmapMut::map_anon(2 * win + 1)?;
+    file.read_exact(&mut snapshot[..win])?;
+    let probe = &snapshot[..win.min(64 * 1024)];
+    if snapshot.starts_with(b"GGUF") || probe.contains(&0) || std::str::from_utf8(probe).is_err() {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(None);
+    }
+    snapshot[win] = b'\n';
+    let tail_start = len - win;
+    let mut hasher = Sha256::new();
+    hasher.update(&snapshot[..win]);
+    let mut chunk = vec![0u8; STREAM_CHUNK];
+    let mut pos = win;
+    while pos < len {
+        let n = (len - pos).min(STREAM_CHUNK);
+        file.read_exact(&mut chunk[..n])?;
+        hasher.update(&chunk[..n]);
+        let from = tail_start.max(pos);
+        let to = len.min(pos + n);
+        if from < to {
+            let dst_start = win + 1 + (from - tail_start);
+            let dst_end = win + 1 + (to - tail_start);
+            snapshot[dst_start..dst_end].copy_from_slice(&chunk[from - pos..to - pos]);
+        }
+        pos += n;
+    }
+    let sha256 = hex::encode(hasher.finalize());
+    tracing::debug!(
+        "Snapshotted compact head+tail ({:.2} MB -> {:.2} MB): {}",
+        file_size as f64 / 1024.0 / 1024.0,
+        snapshot.len() as f64 / 1024.0 / 1024.0,
+        path.display()
+    );
+    let map = snapshot.make_read_only()?;
+    Ok(Some(FileData::Sparse { map, sha256 }))
+}
+
+/// Fill `snapshot` from a GGUF model in `file` with only its head and tail
+/// regions, hashing every byte on the way through, and return the hash. Any
+/// other file is read into `snapshot` whole, and the result is `None`.
 ///
 /// One sequential pass, so the snapshot and its hash are of the same bytes
 /// even if the file changes while it is read.

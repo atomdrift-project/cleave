@@ -56,9 +56,9 @@ impl Default for RequiredGrams {
 }
 
 /// The most text a UTF-8 source signature is taken of.
-const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 1024 * 1024 * 1024;
 /// The most bytes a raw-byte signature (`Condition::Raw`) is taken of.
-const MAX_RAW_BYTES: usize = 24 * 1024 * 1024;
+const MAX_RAW_BYTES: usize = 1024 * 1024 * 1024;
 
 const MAX_GRAMS: usize = 64;
 const MAX_CLAUSES: usize = 12;
@@ -172,6 +172,7 @@ impl Requirement {
 
 impl Signature {
     fn mark_grams(bits: &mut [u64; 1024], bytes: &[u8]) {
+        const ZERO_SKIP_CHUNK: usize = 4096;
         let mark = |bits: &mut [u64; 1024], id: u16| {
             let i = usize::from(id);
             bits[i >> 6] |= 1 << (i & 63);
@@ -187,13 +188,30 @@ impl Signature {
         let mut b = second.to_ascii_lowercase();
         mark(bits, u16::from(b));
         mark(bits, pair(a, b));
-        for &raw_c in &bytes[2..] {
-            let c = raw_c.to_ascii_lowercase();
-            mark(bits, u16::from(c));
-            mark(bits, pair(b, c));
-            mark(bits, trigram(a, b, c));
-            a = b;
-            b = c;
+        let rest = &bytes[2..];
+        for chunk in rest.chunks(ZERO_SKIP_CHUNK) {
+            // Fast-path all-zero runs (e.g. unbacked sparse snapshots): an
+            // all-zero block of length >= 3 only contributes boundary grams
+            // into 0 plus (0), (0,0), (0,0,0), leaving (a, b) = (0, 0).
+            if chunk.len() >= 3 && chunk.iter().all(|&byte| byte == 0) {
+                mark(bits, 0);
+                mark(bits, pair(b, 0));
+                mark(bits, trigram(a, b, 0));
+                mark(bits, pair(0, 0));
+                mark(bits, trigram(b, 0, 0));
+                mark(bits, trigram(0, 0, 0));
+                a = 0;
+                b = 0;
+                continue;
+            }
+            for &raw_c in chunk {
+                let c = raw_c.to_ascii_lowercase();
+                mark(bits, u16::from(c));
+                mark(bits, pair(b, c));
+                mark(bits, trigram(a, b, c));
+                a = b;
+                b = c;
+            }
         }
     }
 

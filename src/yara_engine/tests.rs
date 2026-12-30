@@ -1002,11 +1002,20 @@ composite_rules:
     compiler.new_namespace(ns);
     compiler.add_source(source.as_bytes()).unwrap();
     let mut yara = YaraEngine::new_for_test();
-    let cell = yara.tiers.entry(FALLBACK_BUCKET.to_string()).or_default();
+    let cell = yara.tiers.entry("data".to_string()).or_default();
     cell.set(Some(Arc::new(compiler.build()))).unwrap();
-    yara.populated_tiers.insert(FALLBACK_BUCKET.to_string());
+    yara.populated_tiers.insert("data".to_string());
+    // A third-party rule in the untyped fallback bucket must not fire on `data`.
+    load_test_bucket(
+        &mut yara,
+        FALLBACK_BUCKET,
+        &[(
+            "3p.test.generic",
+            r#"rule tp_fallback_marker { strings: $a = "RIFF" condition: $a }"#,
+        )],
+    );
     yara.compiled_inline_namespaces.push(ns.to_string());
-    yara.rule_counts = (1, 0);
+    yara.rule_counts = (1, 1);
     assert!(mapper.find_trait("test/data::marker").is_some());
     assert!(format!("{:?}", mapper.find_trait("test/data::marker").unwrap().r#if).contains(ns));
     let engine = crate::Engine::new(Arc::new(mapper), Some(Arc::new(yara)), Default::default());
@@ -1038,6 +1047,11 @@ composite_rules:
                 report
             );
         }
+        assert!(
+            report.yara_matches.is_empty(),
+            "third-party fallback rule must not fire on data files: {:?}",
+            report.yara_matches
+        );
         assert!(
             report
                 .metadata
@@ -1100,9 +1114,13 @@ composite_rules:
     compiler.new_namespace(ns);
     compiler.add_source(source.as_bytes()).unwrap();
     let mut yara = YaraEngine::new_for_test();
-    let cell = yara.tiers.entry(FALLBACK_BUCKET.to_string()).or_default();
+    let cell = yara
+        .tiers
+        .entry(INLINE_FALLBACK_BUCKET.to_string())
+        .or_default();
     cell.set(Some(Arc::new(compiler.build()))).unwrap();
-    yara.populated_tiers.insert(FALLBACK_BUCKET.to_string());
+    yara.populated_tiers
+        .insert(INLINE_FALLBACK_BUCKET.to_string());
     yara.compiled_inline_namespaces.push(ns.to_string());
     yara.rule_counts = (1, 0);
     assert!(mapper.find_trait("test/data::marker").is_some());
@@ -2960,10 +2978,224 @@ fn test_classify_inline_trait_yara_without_types_uses_fallback() {
     for declared in [vec![], vec!["all".to_string()], vec!["none".to_string()]] {
         assert_eq!(
             YaraEngine::classify_inline_trait_yara_tiers(&declared),
-            vec![FALLBACK_BUCKET.to_string()],
+            vec![INLINE_FALLBACK_BUCKET.to_string()],
             "{declared:?}"
         );
     }
+}
+
+#[test]
+fn test_third_party_yara_excluded_for_text_data_json_unknown() {
+    // Helper matches exactly Text, Data, Json, and Unknown across FileType::ALL.
+    for ft in FileType::ALL {
+        assert_eq!(
+            matches!(
+                ft,
+                FileType::Text | FileType::Data | FileType::Json | FileType::Unknown
+            ),
+            crate::analyzers::skips_third_party_yara_bucket(ft.label()),
+            "{ft:?}"
+        );
+    }
+
+    // 1. Third-party rules targeting only excluded types are dropped and never
+    //    populate those buckets or leak into FALLBACK_BUCKET; rules targeting
+    //    `json` keep structured manifest buckets only; mixed rules keep their
+    //    non-excluded buckets.
+    let source = r#"
+rule tp_txt_only {
+    meta:
+        filetype = "txt"
+    condition:
+        true
+}
+
+rule tp_log_only : LOG {
+    condition:
+        true
+}
+
+rule tp_raw_only {
+    meta:
+        filetype = "raw"
+    condition:
+        true
+}
+
+rule tp_unknown_only {
+    meta:
+        filetype = "unknown"
+    condition:
+        true
+}
+
+rule tp_json_tagged {
+    meta:
+        filetype = "json"
+    condition:
+        true
+}
+
+rule tp_pe_and_data {
+    meta:
+        filetypes = "pe, data"
+    condition:
+        true
+}
+
+rule tp_untyped {
+    condition:
+        true
+}
+"#;
+    let split = YaraEngine::split_monolithic_by_tier(
+        source,
+        "3p.vendor.pack",
+        rule_start_re().expect("valid test regex"),
+    );
+
+    for excluded in ["text", "data", "json", "unknown"] {
+        assert!(
+            !split.tiers.contains_key(excluded),
+            "third-party rules must not populate `{excluded}` bucket"
+        );
+    }
+    let fallback = split
+        .tiers
+        .get(FALLBACK_BUCKET)
+        .expect("untyped third-party rule lands in fallback");
+    assert!(fallback.contains("tp_untyped"));
+    for dropped in [
+        "tp_txt_only",
+        "tp_log_only",
+        "tp_raw_only",
+        "tp_unknown_only",
+    ] {
+        assert!(
+            !fallback.contains(dropped),
+            "dropped rule `{dropped}` must not leak into fallback"
+        );
+        assert!(
+            !split
+                .contexts
+                .contains_key(&rule_context_key("3p.vendor.pack", dropped)),
+            "dropped rule `{dropped}` should not keep a context entry"
+        );
+    }
+
+    for manifest in [
+        FileType::PackageJson.label(),
+        FileType::PackageLockJson.label(),
+        FileType::ChromeManifest.label(),
+        FileType::ComposerJson.label(),
+    ] {
+        assert!(
+            split
+                .tiers
+                .get(manifest)
+                .is_some_and(|s| s.contains("tp_json_tagged")),
+            "json-tagged third-party rule should still populate manifest `{manifest}` (got {:?})",
+            split.tiers.keys().collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        split
+            .tiers
+            .get("pe")
+            .is_some_and(|s| s.contains("tp_pe_and_data"))
+    );
+
+    // 2. Bucket selection skips FALLBACK_BUCKET for text/data/json/unknown while
+    //    keeping each type's own bucket and INLINE_FALLBACK_BUCKET for text/data/json.
+    let mut engine = YaraEngine::new_for_test();
+    for bucket in [
+        "text",
+        "data",
+        "json",
+        "pe",
+        "package_json",
+        "ani",
+        FALLBACK_BUCKET,
+        INLINE_FALLBACK_BUCKET,
+    ] {
+        engine.populated_tiers.insert(bucket.to_string());
+    }
+
+    for bucket in ["text", "data", "json"] {
+        assert_eq!(
+            engine.buckets_to_scan(Some(&[bucket])),
+            vec![bucket.to_string(), INLINE_FALLBACK_BUCKET.to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "bucket={bucket}"
+        );
+    }
+    assert!(engine.buckets_to_scan(Some(&["unknown"])).is_empty());
+    assert_eq!(
+        engine.buckets_to_scan(Some(&["pe"])),
+        vec![
+            FALLBACK_BUCKET.to_string(),
+            INLINE_FALLBACK_BUCKET.to_string(),
+            "pe".to_string(),
+        ]
+    );
+    assert_eq!(
+        engine.buckets_to_scan(Some(&["ani", "data"])),
+        vec![
+            "ani".to_string(),
+            "data".to_string(),
+            FALLBACK_BUCKET.to_string(),
+            INLINE_FALLBACK_BUCKET.to_string(),
+        ]
+    );
+
+    // 3. End-to-end scan_bytes: inline rules (bucket-specific + inline-fallback)
+    //    fire on text/data/json, while third-party fallback rules do not.
+    let mut scan_engine = YaraEngine::new_for_test();
+    load_test_bucket(
+        &mut scan_engine,
+        "text",
+        &[(
+            "inline.test/text::rule",
+            r#"rule inline_text { strings: $a = "HIT" condition: $a }"#,
+        )],
+    );
+    load_test_bucket(
+        &mut scan_engine,
+        INLINE_FALLBACK_BUCKET,
+        &[(
+            "inline.test/all::rule",
+            r#"rule inline_all { strings: $a = "HIT" condition: $a }"#,
+        )],
+    );
+    load_test_bucket(
+        &mut scan_engine,
+        FALLBACK_BUCKET,
+        &[(
+            "3p.vendor.generic",
+            r#"rule tp_fallback { strings: $a = "HIT" condition: $a }"#,
+        )],
+    );
+
+    let text_scan = scan_engine.scan_bytes(b"HIT", Some(&["text"])).unwrap();
+    assert!(text_scan.matches.is_empty());
+    assert!(
+        text_scan
+            .inline_traits
+            .contains_key("inline.test/text::rule")
+    );
+    assert!(
+        text_scan
+            .inline_traits
+            .contains_key("inline.test/all::rule")
+    );
+
+    let pe_scan = scan_engine.scan_bytes(b"HIT", Some(&["pe"])).unwrap();
+    assert_eq!(pe_scan.matches.len(), 1);
+    assert_eq!(pe_scan.matches[0].rule, "tp_fallback");
+    assert!(pe_scan.inline_traits.contains_key("inline.test/all::rule"));
 }
 
 /// Every type that identification can produce must scan a bucket that its

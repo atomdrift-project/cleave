@@ -175,11 +175,11 @@ pub(crate) const RAW_GATE_MAX_BYTES: usize = 3 << 20;
 /// full-scans it: at the old 16 MiB a 22.8 MB bundle spent 15.4 s of a 30 s
 /// analysis in that matching, and 4.0 s with offsets, for the same findings
 /// and the same peak RSS. So the band now reaches the presence-only ceiling.
-pub(crate) const RAW_GATE_SOURCE_MAX_BYTES: usize = RAW_GATE_THIN_SOURCE_MAX_BYTES;
+pub(crate) const RAW_GATE_SOURCE_MAX_BYTES: usize = 80 << 20;
 /// Presence-only source sweep above [`RAW_GATE_SOURCE_MAX_BYTES`] (when
 /// `CLEAVE_RAW_GATE_SOURCE_MAX_KB` lowers that): no offsets, no windowing.
 /// PE/ELF never use this band.
-pub(crate) const RAW_GATE_THIN_SOURCE_MAX_BYTES: usize = 80 << 20;
+pub(crate) const RAW_GATE_THIN_SOURCE_MAX_BYTES: usize = 1024 << 20;
 
 /// `None` = do not run the raw-content gate. `Some(record_offsets)` runs it.
 pub(crate) fn raw_gate_plan(file_len: usize, is_source: bool) -> Option<bool> {

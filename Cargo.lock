@@ -793,7 +793,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cleave"
-version = "3.7.1"
+version = "3.8.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4740,7 +4740,7 @@ dependencies = [
 [[package]]
 name = "stng"
 version = "3.2.2"
-source = "git+https://github.com/atomdrift-project/stng.git#3a5688b3f26fec6a6801f4e67dfd673012617957"
+source = "git+https://github.com/atomdrift-project/stng.git#314c99ad66acc2faef2fc5f42ea8b5c7010fa03f"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",

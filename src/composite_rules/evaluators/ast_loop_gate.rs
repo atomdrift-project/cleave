@@ -11,10 +11,17 @@ use std::time::Instant;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Query, QueryCursor, QueryCursorOptions, Tree};
 
+struct AnchoredSubquery {
+    query: Query,
+    anchors: super::Anchors,
+}
+
 #[derive(Default)]
 pub(crate) struct RequiredSubqueries {
     queries: Vec<Query>,
     patterns: Vec<Option<usize>>,
+    anchored_queries: Vec<AnchoredSubquery>,
+    anchored_patterns: Vec<Vec<usize>>,
 }
 
 impl RequiredSubqueries {
@@ -26,10 +33,11 @@ impl RequiredSubqueries {
     pub(crate) fn of(language: &Language, query: &Query, source: &str) -> Self {
         let mut result = Self::default();
         let mut compiled = rustc_hash::FxHashMap::default();
+        let mut compiled_anchored = rustc_hash::FxHashMap::default();
         for pattern in 0..query.pattern_count() {
-            let gate = source
-                .get(query.start_byte_for_pattern(pattern)..query.end_byte_for_pattern(pattern))
-                .and_then(required_child_query);
+            let pattern_src = source
+                .get(query.start_byte_for_pattern(pattern)..query.end_byte_for_pattern(pattern));
+            let gate = pattern_src.and_then(required_child_query);
             let index = gate.and_then(|gate| {
                 if let Some(&index) = compiled.get(&gate) {
                     return Some(index);
@@ -43,6 +51,29 @@ impl RequiredSubqueries {
                 Some(index)
             });
             result.patterns.push(index);
+
+            let mut sibling_indices = Vec::new();
+            if let Some(pattern_src) = pattern_src {
+                for gate in required_anchored_sibling_queries(pattern_src) {
+                    if let Some(&idx) = compiled_anchored.get(&gate) {
+                        if !sibling_indices.contains(&idx) {
+                            sibling_indices.push(idx);
+                        }
+                        continue;
+                    }
+                    if let Ok(q) = Query::new(language, &gate)
+                        && let Some(anchors) = super::Anchors::of(language, &q, &gate)
+                    {
+                        let idx = result.anchored_queries.len();
+                        result
+                            .anchored_queries
+                            .push(AnchoredSubquery { query: q, anchors });
+                        compiled_anchored.insert(gate, idx);
+                        sibling_indices.push(idx);
+                    }
+                }
+            }
+            result.anchored_patterns.push(sibling_indices);
         }
         result
     }
@@ -56,12 +87,62 @@ impl RequiredSubqueries {
         deadline: Option<Instant>,
         cancellation: Option<&AtomicBool>,
     ) {
-        if self.queries.is_empty() || stopped(deadline, cancellation) {
+        if (self.queries.is_empty() && self.anchored_queries.is_empty())
+            || stopped(deadline, cancellation)
+        {
             return;
         }
         let started = thread_cpu_time();
         let wall = std::time::Instant::now();
         let budget = AST_QUERY_CPU_BUDGET / 10;
+        let mut anchored_answers = vec![None; self.anchored_queries.len()];
+        for (pattern, gates) in self.anchored_patterns.iter().enumerate() {
+            let Some(active) = enabled.get_mut(pattern) else {
+                continue;
+            };
+            if !*active || gates.is_empty() {
+                continue;
+            }
+            for &index in gates {
+                let possible = match anchored_answers[index] {
+                    Some(answer) => answer,
+                    None => {
+                        let elapsed = if started.is_zero() {
+                            wall.elapsed()
+                        } else {
+                            thread_cpu_time().saturating_sub(started)
+                        };
+                        let remaining = budget.saturating_sub(elapsed);
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let answer = may_match_anchored(
+                            &self.anchored_queries[index],
+                            tree,
+                            source,
+                            remaining,
+                            deadline,
+                            cancellation,
+                        );
+                        anchored_answers[index] = Some(answer);
+                        answer
+                    }
+                };
+                if !possible {
+                    *active = false;
+                    tracing::debug!(
+                        target: "cleave::ast_loop_gate",
+                        pattern,
+                        bytes = source.len(),
+                        "required anchored sibling query absent"
+                    );
+                    break;
+                }
+            }
+        }
+        if self.queries.is_empty() || stopped(deadline, cancellation) {
+            return;
+        }
         let mut answers = vec![None; self.queries.len()];
         for (pattern, gate) in self.patterns.iter().enumerate() {
             let Some(active) = enabled.get_mut(pattern) else {
@@ -169,9 +250,63 @@ fn may_match_indexed(
     false
 }
 
+fn may_match_anchored(
+    gate: &AnchoredSubquery,
+    tree: &Tree,
+    source: &str,
+    budget: std::time::Duration,
+    deadline: Option<Instant>,
+    cancellation: Option<&AtomicBool>,
+) -> bool {
+    let Some(roots) = gate.anchors.roots(tree, source.as_bytes()) else {
+        return true;
+    };
+    if roots.is_empty() {
+        return false;
+    }
+    let started = thread_cpu_time();
+    let wall = Instant::now();
+    let start_depth = gate.anchors.start_depth();
+    for root in roots {
+        let elapsed = if started.is_zero() {
+            wall.elapsed()
+        } else {
+            thread_cpu_time().saturating_sub(started)
+        };
+        let remaining = budget.saturating_sub(elapsed);
+        if remaining.is_zero() || stopped(deadline, cancellation) {
+            return true;
+        }
+        if may_match_at_depth(
+            &gate.query,
+            root,
+            start_depth,
+            source,
+            remaining,
+            deadline,
+            cancellation,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 fn may_match(
     query: &Query,
     root: tree_sitter::Node<'_>,
+    source: &str,
+    budget: std::time::Duration,
+    deadline: Option<Instant>,
+    cancellation: Option<&AtomicBool>,
+) -> bool {
+    may_match_at_depth(query, root, 0, source, budget, deadline, cancellation)
+}
+
+fn may_match_at_depth(
+    query: &Query,
+    root: tree_sitter::Node<'_>,
+    start_depth: u32,
     source: &str,
     budget: std::time::Duration,
     deadline: Option<Instant>,
@@ -197,7 +332,7 @@ fn may_match(
         }
     };
     let mut cursor = QueryCursor::new();
-    cursor.set_max_start_depth(Some(0));
+    cursor.set_max_start_depth(Some(start_depth));
     cursor.set_match_limit(1024);
     cursor.set_max_states_per_group(128);
     cursor.set_stop_on_pattern_limit(true);
@@ -338,6 +473,125 @@ fn required_child_query(source: &str) -> Option<String> {
     }
     gate.push(')');
     Some(gate)
+}
+
+/// Extract standalone single-sibling subqueries from a top-level sibling
+/// sequence `((S1) (S2) ... (#eq? ...) (#match? ...))`. Any required sibling
+/// with a positive text predicate of its own is a necessary condition for the
+/// sequence; checking it via [`super::Anchors`] before enumerating cross-sibling
+/// alignments proves absence in microseconds (e.g. a pair of
+/// `function_definition` siblings on a 17 MB C file where the second sibling's
+/// `"-c"` slot never occurs).
+fn required_anchored_sibling_queries(source: &str) -> Vec<String> {
+    let tokens = query_token_spans(source);
+    if tokens.first().map(|t| t.0) != Some("(") {
+        return Vec::new();
+    }
+    let mut closes = vec![None; tokens.len()];
+    let mut stack = Vec::new();
+    for (index, &(token, _, _)) in tokens.iter().enumerate() {
+        match token {
+            "(" | "[" => stack.push(index),
+            ")" | "]" => {
+                let Some(open) = stack.pop() else {
+                    return Vec::new();
+                };
+                if (tokens[open].0 == "(") != (token == ")") {
+                    return Vec::new();
+                }
+                closes[open] = Some(index);
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() || closes[0] != Some(tokens.len() - 1) {
+        return Vec::new();
+    }
+    // Only outer sibling-sequence groups `((...) (...))`, not a single rooted
+    // node `(kind ...)` or root alternation `[...]`.
+    if !matches!(tokens.get(1).map(|t| t.0), Some("(" | "[")) {
+        return Vec::new();
+    }
+    let end = tokens.len() - 1;
+    let mut i = 1;
+    let mut required_siblings = 0usize;
+    let mut concrete_siblings = Vec::new();
+    while i < end {
+        match tokens[i].0 {
+            "(" => {
+                let Some(close) = closes[i] else {
+                    return Vec::new();
+                };
+                let kind = tokens.get(i + 1).map_or("", |t| t.0);
+                let mut after = close + 1;
+                while tokens.get(after).is_some_and(|t| t.0.starts_with('@')) {
+                    after += 1;
+                }
+                let optional = tokens.get(after).is_some_and(|t| matches!(t.0, "?" | "*"));
+                if !kind.starts_with('#') && !optional {
+                    required_siblings += 1;
+                    if !matches!(kind, "(" | "[" | "\"" | "_") {
+                        concrete_siblings.push(tokens[i].1..tokens[close].2);
+                    }
+                }
+                i = close + 1;
+            }
+            "[" => {
+                let Some(close) = closes[i] else {
+                    return Vec::new();
+                };
+                let mut after = close + 1;
+                while tokens.get(after).is_some_and(|t| t.0.starts_with('@')) {
+                    after += 1;
+                }
+                if !tokens.get(after).is_some_and(|t| matches!(t.0, "?" | "*")) {
+                    required_siblings += 1;
+                }
+                i = close + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if required_siblings < 2 || concrete_siblings.is_empty() {
+        return Vec::new();
+    }
+    let predicates = positive_text_predicates(source);
+    if predicates.is_empty() {
+        return Vec::new();
+    }
+    let mut gates: Vec<(bool, String)> = Vec::new();
+    for span in concrete_siblings {
+        let sib = &source[span];
+        let captures: rustc_hash::FxHashSet<_> = query_token_spans(sib)
+            .into_iter()
+            .filter_map(|(token, _, _)| token.strip_prefix('@'))
+            .collect();
+        let mut has_eq = false;
+        let mut has_pred = false;
+        let mut gate = format!("({sib}");
+        for (op, capture, argument) in &predicates {
+            if !captures.contains(capture) {
+                continue;
+            }
+            has_pred = true;
+            if *op == Op::Eq {
+                has_eq = true;
+            }
+            let op_str = match op {
+                Op::Eq => "eq?",
+                Op::Match => "match?",
+            };
+            gate.push_str(&format!(" (#{op_str} @{capture} {})", quote(argument)));
+        }
+        gate.push(')');
+        if has_pred {
+            gates.push((has_eq, gate));
+        }
+    }
+    // Check `#eq?`-anchored siblings before `#match?`-only siblings: exact
+    // string equality is usually sparser and cheaper to reject.
+    gates.sort_by_key(|(has_eq, _)| !*has_eq);
+    gates.into_iter().map(|(_, g)| g).collect()
 }
 
 fn quote(text: &str) -> String {

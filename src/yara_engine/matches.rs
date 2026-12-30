@@ -170,6 +170,19 @@ impl YaraEngine {
             &filetype_source,
         );
 
+        // Third-party rules never apply to text, data, generic JSON, or
+        // unidentified files even if invoked through an unfiltered or synthetic
+        // bucket setup.
+        if is_third_party
+            && let Some(filter_types) = file_type_filter
+            && !filter_types.is_empty()
+            && filter_types
+                .iter()
+                .all(|ft| crate::analyzers::skips_third_party_yara_bucket(ft))
+        {
+            return None;
+        }
+
         // Same routing as bucket assignment: tags that name no file type leave
         // the rule in the fallback bucket, which applies to every scan.
         let rule_buckets = crate::analyzers::yara_buckets_for_tags(&rule_filetypes);

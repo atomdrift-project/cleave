@@ -247,37 +247,65 @@ fn scan_json_string(text: &str, start: usize) -> (&str, usize) {
 /// value-match findings get a real location without re-scanning per match.
 /// Keeps the first occurrence of each path. Assumes serde already validated the
 /// document, so it tolerates structure rather than re-validating it.
+/// Maximum JSON size (4 MiB) for building the evidence key-offset map.
+const MAX_JSON_OFFSET_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum nesting depth indexed in [`build_json_key_offsets`].
+/// Adversarial inputs (e.g. 80k-deep fuzz corpora) otherwise build O(depth^2)
+/// dotted key strings and consume tens of gigabytes of RAM.
+const MAX_JSON_OFFSET_DEPTH: usize = 32;
+/// Maximum number of distinct key paths recorded per JSON file.
+const MAX_JSON_OFFSET_KEYS: usize = 8192;
+
 fn build_json_key_offsets(text: &str) -> FxHashMap<String, u64> {
     let bytes = text.as_bytes();
     let mut map: FxHashMap<String, u64> = FxHashMap::default();
+    if bytes.len() > MAX_JSON_OFFSET_BYTES {
+        return map;
+    }
     let mut stack: Vec<JsonFrame> = Vec::new();
+    let mut overflow_depth: usize = 0;
     let mut expecting_key = false;
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
             b'{' => {
-                stack.push(JsonFrame {
-                    is_object: true,
-                    cur_key: None,
-                });
-                expecting_key = true;
+                if stack.len() < MAX_JSON_OFFSET_DEPTH && overflow_depth == 0 {
+                    stack.push(JsonFrame {
+                        is_object: true,
+                        cur_key: None,
+                    });
+                    expecting_key = true;
+                } else {
+                    overflow_depth += 1;
+                    expecting_key = false;
+                }
                 i += 1;
             }
             b'[' => {
-                stack.push(JsonFrame {
-                    is_object: false,
-                    cur_key: None,
-                });
+                if stack.len() < MAX_JSON_OFFSET_DEPTH && overflow_depth == 0 {
+                    stack.push(JsonFrame {
+                        is_object: false,
+                        cur_key: None,
+                    });
+                } else {
+                    overflow_depth += 1;
+                }
                 expecting_key = false;
                 i += 1;
             }
             b'}' | b']' => {
-                stack.pop();
+                if overflow_depth > 0 {
+                    overflow_depth -= 1;
+                } else {
+                    stack.pop();
+                }
                 expecting_key = false;
                 i += 1;
             }
             b',' => {
-                if let Some(frame) = stack.last_mut() {
+                if overflow_depth == 0
+                    && let Some(frame) = stack.last_mut()
+                {
                     frame.cur_key = None;
                     expecting_key = frame.is_object;
                 }
@@ -287,7 +315,8 @@ fn build_json_key_offsets(text: &str) -> FxHashMap<String, u64> {
                 let start = i;
                 let (content, next) = scan_json_string(text, i);
                 i = next;
-                let top_is_object = stack.last().is_some_and(|f| f.is_object);
+                let top_is_object =
+                    overflow_depth == 0 && stack.last().is_some_and(|f| f.is_object);
                 if top_is_object && expecting_key {
                     let prefix = stack
                         .iter()
@@ -300,6 +329,9 @@ fn build_json_key_offsets(text: &str) -> FxHashMap<String, u64> {
                         format!("{prefix}.{content}")
                     };
                     map.entry(path).or_insert(start as u64);
+                    if map.len() >= MAX_JSON_OFFSET_KEYS {
+                        break;
+                    }
                     if let Some(frame) = stack.last_mut() {
                         frame.cur_key = Some(content.to_string());
                     }

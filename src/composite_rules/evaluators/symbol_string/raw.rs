@@ -808,10 +808,11 @@ impl RawScan<'_, '_> {
         (match_count, kept)
     }
 
-    /// Unicode `substr:` over the UTF-8 view. Case-insensitive search folds
-    /// both sides into owned copies and maps hits back (see
-    /// [`LoweredOffsets`]). A validator judges the 50 characters on either
-    /// side of a match; a `not:` exception judges only the matched text.
+    /// Unicode `substr:` over the UTF-8 view. Case-insensitive search scans in
+    /// bounded UTF-8 chunks (avoiding a full-file `.to_lowercase()` copy, which
+    /// otherwise materializes hundreds of MiB on large files) and maps hits
+    /// back via [`LoweredOffsets`]. A validator judges the 50 characters on
+    /// either side of a match; a `not:` exception judges only the matched text.
     ///
     /// A case-sensitive Unicode literal without U+FFFD cannot appear only
     /// through lossy decoding: each matching UTF-8 byte must be present in
@@ -822,79 +823,165 @@ impl RawScan<'_, '_> {
         substr_str: &str,
         case_insensitive: bool,
     ) -> Option<(usize, Vec<u64>)> {
-        if !case_insensitive
-            && !substr_str.contains('\u{fffd}')
+        if case_insensitive {
+            return Some(self.substr_unicode_ci(substr_str));
+        }
+        if !substr_str.contains('\u{fffd}')
             && memchr::memmem::find(self.data, substr_str.as_bytes()).is_none()
         {
             return None;
         }
         let content = self.utf8();
-        // Case-sensitive borrows the cached UTF-8 view (no per-eval copy);
-        // case-insensitive folds case into owned buffers.
-        let (search_content, search_pattern): (
-            std::borrow::Cow<'_, str>,
-            std::borrow::Cow<'_, str>,
-        ) = if case_insensitive {
-            (
-                std::borrow::Cow::Owned(content.to_lowercase()),
-                std::borrow::Cow::Owned(substr_str.to_lowercase()),
-            )
-        } else {
-            (
-                std::borrow::Cow::Borrowed(content.as_ref()),
-                std::borrow::Cow::Borrowed(substr_str),
-            )
-        };
         if !self.filtered() {
             // Simple count - no filter (fastest path).
             let mut kept = Vec::new();
             if self.needs_locations {
-                let mut starts = LoweredOffsets::new(&content, case_insensitive);
                 let mut match_count = 0;
-                for (o, _) in search_content.match_indices(search_pattern.as_ref()) {
-                    self.keep_offset(&mut kept, (self.start + starts.original(o)) as u64);
+                for (o, _) in content.match_indices(substr_str) {
+                    self.keep_offset(&mut kept, (self.start + o) as u64);
                     match_count += 1;
                 }
                 return Some((match_count, kept));
             }
-            kept.extend(search_content.find(search_pattern.as_ref()).map(|o| {
-                let o = LoweredOffsets::new(&content, case_insensitive).original(o);
-                (self.start + o) as u64
-            }));
+            kept.extend(content.find(substr_str).map(|o| (self.start + o) as u64));
             let match_count = if self.needs_count {
-                search_content
-                    .matches(search_pattern.as_ref())
-                    .take(self.count_bound)
-                    .count()
+                content.matches(substr_str).take(self.count_bound).count()
             } else {
                 kept.len()
             };
             return Some((match_count, kept));
         }
-        // Hits are found in `search_content` but windows and offsets must be
-        // in `content`'s coordinates (see `LoweredOffsets`).
-        let mut starts = LoweredOffsets::new(&content, case_insensitive);
-        let mut ends = LoweredOffsets::new(&content, case_insensitive);
         let mut match_count = 0;
         let mut kept = Vec::new();
         let mut start = 0;
-        while let Some(pos) = search_content[start..].find(search_pattern.as_ref()) {
+        while let Some(pos) = content[start..].find(substr_str) {
             let abs_pos = start + pos;
-            let match_start = starts.original(abs_pos);
-            let match_end = ends.original(abs_pos + search_pattern.len());
-            if self.accepts(&content[match_start..match_end]) {
-                self.keep_offset(&mut kept, (self.start + match_start) as u64);
+            if self.accepts(&content[abs_pos..abs_pos + substr_str.len()]) {
+                self.keep_offset(&mut kept, (self.start + abs_pos) as u64);
                 match_count += 1;
             }
             if (!self.needs_count && match_count > 0) || match_count >= self.count_bound {
                 break;
             }
-            start = search_content[abs_pos..]
+            start = content[abs_pos..]
                 .char_indices()
                 .nth(1)
-                .map_or(search_content.len(), |(next, _)| abs_pos + next);
+                .map_or(content.len(), |(next, _)| abs_pos + next);
         }
         Some((match_count, kept))
+    }
+
+    /// Streaming case-insensitive Unicode `substr:` over `self.data`.
+    ///
+    /// Scans in 64 KiB chunks with overlap so full-file semantics are preserved
+    /// without allocating a whole-file lowercased `String`. When the lowercased
+    /// needle contains any non-ASCII char, pure-ASCII chunks (including sparse
+    /// zero blocks) are skipped via SIMD `is_ascii()` with zero allocations.
+    fn substr_unicode_ci(&self, substr_str: &str) -> (usize, Vec<u64>) {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let search_pattern = substr_str.to_lowercase();
+        if search_pattern.is_empty() {
+            return (0, Vec::new());
+        }
+        let needs_non_ascii = !search_pattern.is_ascii();
+        let allow_zero_skip = !search_pattern.contains('\0');
+        // Each UTF-8 char in the input can shrink on lowercasing (e.g. U+212A
+        // Kelvin sign 3 bytes -> 'k' 1 byte) or expand (e.g. U+0130 -> 3 bytes),
+        // so any match of `search_pattern` spans at most 4x its byte length.
+        let max_match_bytes = search_pattern.len().saturating_mul(4).max(64);
+
+        let next_utf8_boundary = |data: &[u8], mut idx: usize| -> usize {
+            let limit = (idx + 3).min(data.len());
+            while idx < limit && (data[idx] & 0xC0) == 0x80 {
+                idx += 1;
+            }
+            idx.min(data.len())
+        };
+
+        let data = self.data;
+        let mut match_count = 0usize;
+        let mut kept = Vec::new();
+        let mut pos = 0usize;
+        let mut min_start = 0usize;
+
+        while pos < data.len() {
+            let own_start = pos;
+            let own_end = next_utf8_boundary(data, (pos + CHUNK_BYTES).min(data.len()));
+            let win_end = next_utf8_boundary(data, (own_end + max_match_bytes).min(data.len()));
+            let win = &data[own_start..win_end];
+            pos = own_end;
+
+            if needs_non_ascii && win.is_ascii() {
+                continue;
+            }
+            if allow_zero_skip && win.iter().all(|&b| b == 0) {
+                continue;
+            }
+
+            let (chunk_str, own_limit): (std::borrow::Cow<'_, str>, usize) =
+                match std::str::from_utf8(win) {
+                    Ok(s) => (std::borrow::Cow::Borrowed(s), own_end - own_start),
+                    Err(_) => {
+                        let own = String::from_utf8_lossy(&data[own_start..own_end]);
+                        let tail = String::from_utf8_lossy(&data[own_end..win_end]);
+                        let limit = own.len();
+                        let mut combined = String::with_capacity(limit + tail.len());
+                        combined.push_str(&own);
+                        combined.push_str(&tail);
+                        (std::borrow::Cow::Owned(combined), limit)
+                    }
+                };
+
+            let lowered = chunk_str.to_lowercase();
+            let mut starts = LoweredOffsets::new(&chunk_str, true);
+            let mut ends = LoweredOffsets::new(&chunk_str, true);
+
+            if !self.filtered() {
+                for (o, _) in lowered.match_indices(search_pattern.as_str()) {
+                    let local_start = starts.original(o);
+                    if local_start >= own_limit {
+                        break;
+                    }
+                    let abs_start = own_start + local_start;
+                    if abs_start < min_start {
+                        continue;
+                    }
+                    let local_end = ends.original(o + search_pattern.len());
+                    min_start = own_start + local_end;
+                    self.keep_offset(&mut kept, (self.start + abs_start) as u64);
+                    match_count += 1;
+                    if (!self.needs_count && !self.needs_locations)
+                        || match_count >= self.count_bound
+                    {
+                        return (match_count, kept);
+                    }
+                }
+            } else {
+                let mut start = 0usize;
+                while let Some(rel) = lowered[start..].find(search_pattern.as_str()) {
+                    let o = start + rel;
+                    let local_start = starts.original(o);
+                    if local_start >= own_limit {
+                        break;
+                    }
+                    let local_end = ends.original(o + search_pattern.len());
+                    if self.accepts(&chunk_str[local_start..local_end]) {
+                        self.keep_offset(&mut kept, (self.start + own_start + local_start) as u64);
+                        match_count += 1;
+                        if (!self.needs_count && !self.needs_locations)
+                            || match_count >= self.count_bound
+                        {
+                            return (match_count, kept);
+                        }
+                    }
+                    start = lowered[o..]
+                        .char_indices()
+                        .nth(1)
+                        .map_or(lowered.len(), |(next, _)| o + next);
+                }
+            }
+        }
+        (match_count, kept)
     }
 }
 

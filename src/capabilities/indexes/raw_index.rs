@@ -298,6 +298,49 @@ impl FileTypeRegexSet {
         &self,
         content: &[u8],
     ) -> (FxHashSet<usize>, FxHashSet<usize>) {
+        // Sparse snapshots of >64 MiB data files leave their middle as
+        // unbacked zero pages. Scan contiguous non-zero spans so we don't burn
+        // seconds sweeping hundreds of MiB of zeros.
+        const SPARSE_SCAN_THRESHOLD: usize = 64 << 20;
+        const ZERO_BLOCK: usize = 64 * 1024;
+        if content.len() >= SPARSE_SCAN_THRESHOLD {
+            let mut ranges = Vec::new();
+            let mut active_start: Option<usize> = None;
+            let mut pos = 0usize;
+            while pos < content.len() {
+                let end = (pos + ZERO_BLOCK).min(content.len());
+                let block = &content[pos..end];
+                let is_zero = block.len() == ZERO_BLOCK && block.iter().all(|&b| b == 0);
+                if is_zero {
+                    if let Some(start) = active_start.take() {
+                        ranges.push(start..pos);
+                    }
+                } else if active_start.is_none() {
+                    active_start = Some(pos);
+                }
+                pos = end;
+            }
+            if let Some(start) = active_start {
+                ranges.push(start..content.len());
+            }
+            if ranges.len() > 1 || ranges.first().is_some_and(|r| r.len() < content.len()) {
+                let mut all_traits = FxHashSet::default();
+                let mut all_verified = FxHashSet::default();
+                for range in ranges {
+                    let (t, v) = self.find_matches_classified_dense(&content[range]);
+                    all_traits.extend(t);
+                    all_verified.extend(v);
+                }
+                return (all_traits, all_verified);
+            }
+        }
+        self.find_matches_classified_dense(content)
+    }
+
+    fn find_matches_classified_dense(
+        &self,
+        content: &[u8],
+    ) -> (FxHashSet<usize>, FxHashSet<usize>) {
         const PARALLEL_MIN_BYTES: usize = 4 << 20;
         // The sweep and the patterns without a literal are independent full
         // scans of the content: side by side on a large one.

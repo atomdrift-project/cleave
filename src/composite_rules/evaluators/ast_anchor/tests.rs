@@ -252,13 +252,15 @@ fn anchors_need_a_bound_literal_capture_in_every_pattern() {
     assert!(!anchored(
         "((call_expression function: (identifier) @f) (#eq? @f \"eval\")) (new_expression) @n"
     ));
-    // Unrooted: a sibling sequence has no single node to start at.
-    assert!(!anchored(
+    // A top-level sibling sequence anchors at the shared parent (`depth + 1`)
+    // and runs one level down under a witness check; a sibling sequence inside
+    // a root alternation (`[...]`) stays unanchored.
+    assert!(anchored(
         "((identifier) @a . (identifier) @b (#eq? @a \"x\"))"
     ));
-    for sequence in SIBLING_SEQUENCES {
-        assert!(!anchored(sequence), "{sequence}");
-    }
+    assert!(anchored(SIBLING_SEQUENCES[0]));
+    assert!(anchored(SIBLING_SEQUENCES[1]));
+    assert!(!anchored(SIBLING_SEQUENCES[2]));
     // A wildcard parent whose first child is concrete starts at the child,
     // and is anchored with a root check by its witness capture.
     assert!(anchored(

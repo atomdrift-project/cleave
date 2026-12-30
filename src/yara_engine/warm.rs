@@ -171,6 +171,7 @@ impl YaraEngine {
         if crate::validation_performance::running_fixtures() {
             cold.retain(|&b| {
                 b == super::FALLBACK_BUCKET
+                    || b == super::INLINE_FALLBACK_BUCKET
                     || Some(b) == calib
                     || self.bucket_compile_weight(b).is_none_or(|w| w >= 48 * 1024)
             });

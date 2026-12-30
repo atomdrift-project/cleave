@@ -83,19 +83,28 @@ impl Anchors {
                     query.start_byte_for_pattern(pattern)..query.end_byte_for_pattern(pattern),
                 )?;
                 let shape = capture_depths(text)?;
-                // A sibling sequence has no single node to start at. Tree-sitter
-                // reports one as rooted when its first sibling holds an
-                // alternation, so the shape decides.
-                if shape.sequence {
+                // A sibling sequence has no single node to start at: its
+                // siblings share one parent, so every capture lies one level
+                // deeper below that parent (`depth + 1`) and the cursor starts
+                // one level down (`child_starts = true`). Root alternations
+                // containing a sequence (`[(A B) (C)]`) mix depths and stay
+                // unanchored.
+                if shape.sequence && !shape.top_sequence {
                     return None;
                 }
-                // A wildcard root is started at its first child.
-                if !query.is_pattern_rooted(pattern) {
-                    if shape.root != Some("_") {
-                        return None;
-                    }
+                let depth_shift = if shape.top_sequence {
                     child_starts = true;
-                }
+                    1u32
+                } else {
+                    // A wildcard root is started at its first child.
+                    if !query.is_pattern_rooted(pattern) {
+                        if shape.root != Some("_") {
+                            return None;
+                        }
+                        child_starts = true;
+                    }
+                    0u32
+                };
                 let kinds = capture_node_kinds(text);
                 let quantifiers = query.capture_quantifiers(pattern);
                 let bound = |capture: &str| {
@@ -127,10 +136,18 @@ impl Anchors {
                             })?,
                             Op::Match => regex_requirement(&arg)?,
                         };
+                        let depths: Box<[u32]> = shape
+                            .depths
+                            .get(capture)?
+                            .as_ref()?
+                            .iter()
+                            .map(|&d| d.checked_add(depth_shift))
+                            .collect::<Option<Vec<_>>>()?
+                            .into_boxed_slice();
                         Some(Anchor {
                             kind: id,
                             exact: op == Op::Eq,
-                            depths: shape.depths.get(capture)?.clone()?,
+                            depths,
                             literals,
                         })
                     })
@@ -140,7 +157,9 @@ impl Anchors {
                     .iter()
                     .filter(|(capture, _)| bound(capture))
                     .filter_map(|(capture, depths)| match depths.as_deref() {
-                        Some(&[depth]) => Some((Box::from(*capture), depth)),
+                        Some(&[depth]) => {
+                            Some((Box::from(*capture), depth.checked_add(depth_shift)?))
+                        }
                         _ => None,
                     })
                     .min();
@@ -389,6 +408,10 @@ struct Shape<'s> {
     /// Whether the pattern, or a branch of its root alternation, is a group
     /// of several sibling nodes.
     sequence: bool,
+    /// Whether the entire pattern is one unquantified parenthesized group of
+    /// sibling nodes (no enclosing root alternation), so every sibling shares
+    /// one parent at `depth + 1` above its captures.
+    top_sequence: bool,
 }
 
 /// Read one pattern's source into its [`Shape`]; `None` for syntax this
@@ -425,6 +448,7 @@ fn capture_depths(source: &str) -> Option<Shape<'_>> {
     // Named-node patterns at the top level: where each opens, and its kind.
     let mut top: Vec<(usize, &str)> = Vec::new();
     let mut sequence = false;
+    let mut outer_group_siblings: u32 = 0;
     for (i, &token) in tokens.iter().enumerate() {
         let in_predicate = stack.last().is_some_and(|open| open.predicate);
         match token {
@@ -470,7 +494,11 @@ fn capture_depths(source: &str) -> Option<Shape<'_>> {
             }
             "_" | "\"" if !in_predicate => sequence |= adds_sibling(&mut stack),
             ")" | "]" => {
-                opened_by.insert(i, stack.pop()?.at);
+                let open = stack.pop()?;
+                if open.at == 0 {
+                    outer_group_siblings = open.siblings.unwrap_or(0);
+                }
+                opened_by.insert(i, open.at);
             }
             _ if !in_predicate && token.starts_with('@') => {
                 let capture = &token[1..];
@@ -522,10 +550,15 @@ fn capture_depths(source: &str) -> Option<Shape<'_>> {
             (capture, depths)
         })
         .collect();
+    let top_sequence = sequence
+        && tokens.first() == Some(&"(")
+        && opened_by.get(&(tokens.len() - 1)) == Some(&0)
+        && outer_group_siblings > 1;
     Some(Shape {
         depths,
         root,
         sequence,
+        top_sequence,
     })
 }
 

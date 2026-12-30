@@ -2,6 +2,22 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.8.1 (2026-12-29)
+
+### Features
+
+- Library callers can diff against stored Hopper v8 results when the original artifact is unavailable.
+- Diffs report added or changed package entry points and count behavior families across complete artifacts when a new family appears.
+- Shell heredocs that write systemd services, timers, or sockets now get unit analysis.
+
+### Fixes
+
+- Following references preserves the file types behind composite findings when archive rules run again.
+
+### Optimizations
+
+- Symbol diffs retain imports and exports from compact archive members and copy only the additions and removals.
+
 ## 3.8.0 (2026-12-28)
 
 ### Features

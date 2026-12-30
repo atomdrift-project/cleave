@@ -716,7 +716,8 @@ impl YaraEngine {
         } else {
             public.iter().flat_map(derive).collect()
         };
-        for (r, context) in public.into_iter().zip(derived) {
+        let is_third_party = namespace.starts_with("3p.");
+        for (r, mut context) in public.into_iter().zip(derived) {
             let rule_text = &source[r.start..r.end];
             if context.filetypes.is_empty() {
                 tier_rules
@@ -724,6 +725,24 @@ impl YaraEngine {
                     .or_default()
                     .push(rule_text);
             } else {
+                // Drop buckets for types that do not take third-party YARA
+                // (text, data, json, unknown) without leaking rules targeted
+                // solely at those types into the always-scanned fallback.
+                context.filetypes.retain(|ft| {
+                    if is_third_party {
+                        !crate::analyzers::skips_third_party_yara_bucket(ft)
+                    } else {
+                        !ft.eq_ignore_ascii_case(crate::FileType::Unknown.label())
+                    }
+                });
+                if context.filetypes.is_empty() {
+                    tracing::trace!(
+                        rule = r.name,
+                        namespace,
+                        "Dropping YARA rule targeted only at excluded file types"
+                    );
+                    continue;
+                }
                 for ft in &context.filetypes {
                     tier_rules.entry(ft.clone()).or_default().push(rule_text);
                 }

@@ -660,13 +660,14 @@ impl ArchiveAnalyzer {
         start: std::time::Instant,
         guard: &ExtractionGuard,
         label: &'static str,
+        compressed_size: Option<u64>,
     ) -> Result<()> {
         use super::super::read_ahead::ReadAhead;
 
         std::thread::scope(|scope| {
             let reader = ReadAhead::spawn(scope, decoder, super::member_window_bytes())
                 .context("Failed to start the tar decode thread")?;
-            self.analyze_tar_archive_in_memory(reader, report, start, guard, label)
+            self.analyze_tar_archive_in_memory(reader, report, start, guard, label, compressed_size)
         })
     }
 
@@ -762,6 +763,7 @@ impl ArchiveAnalyzer {
         start: std::time::Instant,
         guard: &ExtractionGuard,
         label: &'static str,
+        compressed_size: Option<u64>,
     ) -> Result<()> {
         use super::super::guards::ExtractedMemberMetadata;
         use super::super::tar::tar_entry_type_label;
@@ -781,6 +783,7 @@ impl ArchiveAnalyzer {
             let mut window = MemberWindow::new_in(scope, self, "memory TAR");
             let mut pyarmor = pyarmor_members::Collector::default();
             let mut pushed = 0usize;
+            let mut total_uncompressed = 0u64;
             let mut stop_reason: Option<anyhow::Error> = None;
             let mut unidentified = Unidentified::default();
             let mut entries = archive.entries()?;
@@ -878,11 +881,17 @@ impl ArchiveAnalyzer {
                     continue;
                 }
 
-                let mut file_data = super::super::member_data::MemberData::for_tar(size);
+                // Check the compression ratio against decoded bytes as they
+                // stream rather than the TAR header's declared `size`: a
+                // truncated compressed archive can declare a large member
+                // while containing only a small readable prefix.
+                let mut file_data =
+                    super::super::member_data::MemberData::for_tar_named(size, &entry_name);
                 let mut limited = LimitedReader::new(&mut entry, MAX_FILE_SIZE);
                 let mut buf = [0u8; 65536];
                 let mut written = 0u64;
                 let mut read_err = None;
+                let mut bomb_refused = false;
                 loop {
                     if guard.is_cancelled() {
                         anyhow::bail!("cancelled");
@@ -900,6 +909,18 @@ impl ArchiveAnalyzer {
                     if n == 0 {
                         break;
                     }
+                    let next_written = written + n as u64;
+                    if let Some(cs) = compressed_size
+                        && !guard.check_compression_ratio(
+                            cs,
+                            total_uncompressed.saturating_add(next_written),
+                        )
+                    {
+                        bomb_refused = true;
+                        stop_reason =
+                            Some(anyhow::anyhow!("decompression bomb refused: {entry_name}"));
+                        break;
+                    }
                     if let Err(error) = file_data.append(&buf[..n]) {
                         read_err = Some(
                             anyhow::Error::from(error)
@@ -907,8 +928,12 @@ impl ArchiveAnalyzer {
                         );
                         break;
                     }
-                    written += n as u64;
+                    written = next_written;
                 }
+                if bomb_refused {
+                    break;
+                }
+                total_uncompressed = total_uncompressed.saturating_add(written);
                 // A stream cut inside this member (truncated download, damaged
                 // gzip) ends the walk, but the bytes read before the cut are
                 // genuine: the last member is often the payload a dropper
@@ -947,7 +972,8 @@ impl ArchiveAnalyzer {
                 }
 
                 pushed += 1;
-                if unidentified.push(rel_path, file_data, None) {
+                let precomputed_sha = file_data.finalize_sha256();
+                if unidentified.push(rel_path, file_data, precomputed_sha) {
                     for member in self.identify_members(&mut unidentified) {
                         pyarmor.observe(&member);
                         window.push(member);

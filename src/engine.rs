@@ -591,4 +591,26 @@ traits:
             &compact.with_compact_members(true).0
         ));
     }
+
+    #[test]
+    fn yara_skip_reason_allows_inline_yara_on_data_text_and_json() {
+        for (path, file_type) in [
+            ("records.csv", crate::FileType::Text),
+            ("records.tsv", crate::FileType::Data),
+            ("events.jsonl", crate::FileType::Text),
+            ("events.ndjson", crate::FileType::Data),
+            ("service.log", crate::FileType::Text),
+            ("payload.json", crate::FileType::Json),
+        ] {
+            assert_eq!(
+                yara_skip_reason(path, file_type, 1024),
+                None,
+                "{path} ({file_type:?}) should run first-party inline YARA"
+            );
+        }
+        assert_eq!(
+            yara_skip_reason("records.csv", crate::FileType::Unknown, 1024),
+            Some("no targeted YARA tier for file type"),
+        );
+    }
 }

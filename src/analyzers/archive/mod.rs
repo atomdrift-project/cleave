@@ -1076,9 +1076,17 @@ impl ArchiveAnalyzer {
                 let report = &mut report;
                 let guard = &guard;
                 let decoded_ahead = decoded_ahead.take();
+                let compressed_size = (file_type != FileType::Tar).then_some(data.len() as u64);
                 let walk = move || -> Result<()> {
                     if let Some(reader) = decoded_ahead {
-                        self.analyze_tar_archive_in_memory(reader, report, start, guard, label)?;
+                        self.analyze_tar_archive_in_memory(
+                            reader,
+                            report,
+                            start,
+                            guard,
+                            label,
+                            compressed_size,
+                        )?;
                     } else {
                         match file_type {
                             FileType::Tar => self.analyze_tar_archive_in_memory(
@@ -1087,6 +1095,7 @@ impl ArchiveAnalyzer {
                                 start,
                                 guard,
                                 label,
+                                None,
                             )?,
                             FileType::TarBz2 => self.analyze_slow_tar_archive(
                                 bzip2::read::BzDecoder::new(Cursor::new(data)),
@@ -1094,6 +1103,7 @@ impl ArchiveAnalyzer {
                                 start,
                                 guard,
                                 label,
+                                compressed_size,
                             )?,
                             FileType::TarXz => self.analyze_slow_tar_archive(
                                 xz2::read::XzDecoder::new(Cursor::new(data)),
@@ -1101,6 +1111,7 @@ impl ArchiveAnalyzer {
                                 start,
                                 guard,
                                 label,
+                                compressed_size,
                             )?,
                             FileType::TarZst => self.analyze_tar_archive_in_memory(
                                 zstd::stream::read::Decoder::new(Cursor::new(data))
@@ -1109,6 +1120,7 @@ impl ArchiveAnalyzer {
                                 start,
                                 guard,
                                 label,
+                                compressed_size,
                             )?,
                             _ => self.analyze_tar_archive_in_memory(
                                 flate2::read::GzDecoder::new(Cursor::new(data)),
@@ -1116,6 +1128,7 @@ impl ArchiveAnalyzer {
                                 start,
                                 guard,
                                 label,
+                                compressed_size,
                             )?,
                         }
                     }

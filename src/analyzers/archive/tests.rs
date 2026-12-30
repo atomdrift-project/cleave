@@ -3363,6 +3363,39 @@ fn truncated_large_tar_member_keeps_exact_readable_prefix() {
     );
 }
 
+#[test]
+fn compressed_tar_decompression_bomb_is_refused_while_streaming() {
+    use std::io::Write;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("bomb.tar.gz");
+    let bomb_size: u64 = 300 * 1024 * 1024;
+    let mut header = tar::Header::new_gnu();
+    header.set_path("bomb.bin").unwrap();
+    header.set_size(bomb_size);
+    header.set_mode(0o644);
+    header.set_cksum();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(header.as_bytes()).unwrap();
+    let zeros = vec![0u8; 1024 * 1024];
+    for _ in 0..(bomb_size / zeros.len() as u64) {
+        encoder.write_all(&zeros).unwrap();
+    }
+    let compressed = encoder.finish().unwrap();
+    assert!(
+        compressed.len() < 4 * 1024 * 1024,
+        "fixture must stay small"
+    );
+    std::fs::write(&path, compressed).unwrap();
+
+    let err = ArchiveAnalyzer::new().analyze(&path).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("decompression bomb refused: bomb.bin"),
+        "expected bomb refusal, got: {err:#}"
+    );
+}
+
 /// The in-memory ZIP path holds every member in RAM, so there is no
 /// temp_dir for the partial-extraction fallback to salvage. A member that
 /// fails to read must cost that member only.

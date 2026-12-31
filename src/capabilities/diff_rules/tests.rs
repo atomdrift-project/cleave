@@ -1,6 +1,6 @@
 use super::*;
 use crate::capabilities::CapabilityMapper;
-use crate::types::{Istr, TargetInfo};
+use crate::types::{Evidence, Istr, TargetInfo};
 
 /// Ordinary traits on both sides of every test: two HTTP clients in one
 /// directory, a launch, and an obfuscation.
@@ -283,6 +283,45 @@ composite_rules:
             "sees-new-release-trait=Notable",
             "uses-gain=Notable"
         ]
+    );
+}
+
+/// A package's findings are located in its members, and what is measured of
+/// the change is located nowhere.
+#[test]
+fn a_measurement_joins_a_finding_located_in_a_package_member() {
+    const RULES: &str = r#"
+defaults: {for: [npm], platforms: [all], crit: suspicious}
+traits:
+  - id: hostile
+    desc: Release gains a hostile finding
+    if: {type: metrics, field: delta.gained.hostile, min: 1}
+composite_rules:
+  - id: gains-client
+    desc: Release gains a client and a hostile finding
+    all: [{id: hostile}, {gained: micro-behaviors/net/http}]
+"#;
+    let (_dir, mapper) = mapper(RULES);
+    let mut client = finding(FETCH);
+    client.evidence = vec![Evidence {
+        location: Some("archive:package/index.js".to_owned()),
+        ..Evidence::default()
+    }];
+    let mut report = AnalysisReport::new(TargetInfo {
+        file_type: "npm".to_owned(),
+        ..TargetInfo::default()
+    });
+    report.filefacts_metrics = Some([("delta.gained.hostile".to_owned(), 1.0)].into());
+    let findings = [client];
+    let record = Record {
+        report,
+        old: Vec::new(),
+        new: visible(&findings),
+    };
+    let found = mapper.rules.diff_rules().evaluate(&record.context());
+    assert!(
+        found.iter().any(|f| f.id.ends_with("::gains-client")),
+        "{found:?}"
     );
 }
 

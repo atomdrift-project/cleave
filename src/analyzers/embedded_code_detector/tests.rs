@@ -563,6 +563,23 @@ fn base64_magic_precheck_rejects_multibyte_boundary_without_panicking() {
 }
 
 #[test]
+fn encoded_command_option_opens_the_gate_in_any_spelling() {
+    for command in [
+        "powershell -E 'VwByAGkAdABlAA=='",
+        "PowerShell.exe -NoP -Encod VwByAGkAdABlAA==",
+        "pwsh -EC VwByAGkAdABlAA==",
+    ] {
+        assert!(host_may_contain_script_obfuscation(command), "{command}");
+    }
+    assert!(!host_may_contain_script_obfuscation(
+        "grep -e name file.txt"
+    ));
+    assert!(!host_may_contain_script_obfuscation(
+        "powershell -File a.ps1"
+    ));
+}
+
+#[test]
 fn alternate_permutation_is_admitted_to_literal_analysis() {
     assert!(host_may_contain_script_obfuscation("5145329 charAt"));
     assert!(!host_may_contain_script_obfuscation("5145329"));

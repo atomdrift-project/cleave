@@ -847,6 +847,11 @@ fn filetype_cap_for_condition(cond: &Condition) -> usize {
         Condition::Text(TextQuery { .. })
         | Condition::Literal(LiteralQuery { .. })
         | Condition::Comment(CommentQuery { .. }) => BROAD_FILETYPE_THRESHOLD_TEXT,
+        // What changed between two versions is measured alike in every format,
+        // and only where two versions are compared.
+        Condition::Metrics(q) if q.field.starts_with(crate::capabilities::diff_rules::PREFIX) => {
+            usize::MAX
+        }
         Condition::Metrics(MetricsQuery { .. }) => BROAD_FILETYPE_THRESHOLD_METRICS,
         Condition::Path(PathQuery { basename: true, .. })
         | Condition::Path(PathQuery { dirname: true, .. }) => BROAD_FILETYPE_THRESHOLD_BASENAME,
@@ -881,6 +886,26 @@ fn all_platform_directory_allowed(id: &str) -> bool {
                 .strip_prefix(allowed)
                 .is_some_and(|suffix| suffix.starts_with('/'))
     })
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_measurement_of_a_change_is_no_wider_than_a_gained_reference() {
+    let metric = |field: &str| {
+        serde_json::from_value::<Condition>(
+            serde_json::json!({"type": "metrics", "field": field, "min": 1.0}),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        filetype_cap_for_condition(&metric("delta.gained.hostile")),
+        usize::MAX
+    );
+    assert_eq!(
+        filetype_cap_for_condition(&metric("file.size")),
+        BROAD_FILETYPE_THRESHOLD_METRICS
+    );
 }
 
 #[cfg(test)]

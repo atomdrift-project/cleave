@@ -2,6 +2,33 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.9.0 (2027-01-01)
+
+### Features
+
+- Diff rules can count the hostile and suspicious findings a release gained, through the new `delta.gained` metrics.
+- Go binaries now report the text they pass to calls like `exec.Command`, even after garble has been at them.
+- 32-bit x86 Go binaries now surrender their inline strings.
+- Text XORed with a repeating binary key behind an index mask is now decoded in x86-64 PE and ELF files.
+- MSI packages now expose their database tables, storage timestamps, and signer to rules; the signature itself is not verified.
+- Library users get the one true Hopper v8 parser as the public `v8_result` module; please stop writing others.
+
+### Fixes
+
+- JARs inside encrypted or nested archives now join their own findings with their members' under `scope: archive` rules.
+- Renaming the code section no longer hides a binary's code from rules that look in `.text`.
+- PowerShell is recognized under any filename, and `-EncodedCommand` is decoded however it is abbreviated or capitalized.
+- Stored v8 results that cite archive members by `sha256` now decode instead of failing.
+- Calls in x86-64 PE files now report arguments in the order Windows passes them.
+- Diff rules can combine measurements with findings inside a package, and decoded layers pair up across differing paths.
+
+### Optimizations
+
+- Identical files shipped in both a wheel and an sdist are analyzed once, not twice.
+- Large archive members reuse warm thread pools instead of spawning and burying one each.
+- Unicode regexes are skipped when a file lacks the bytes they need to match.
+- Servers can call `warm_server_file_types` at startup, so the first request does not pay for building indexes.
+
 ## 3.8.1 (2026-12-29)
 
 ### Security

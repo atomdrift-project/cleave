@@ -1040,7 +1040,18 @@ fn units_from_report(report: &AnalysisReport, root_rel: &str) -> Vec<DiffUnit> {
         local_declarations: local_declarations(report.filefacts.as_ref(), None),
     });
     for fa in &report.files {
-        out.push(unit_from_member(fa, root_rel, ARCHIVE_DELIMITER));
+        let mut unit = unit_from_member(fa, root_rel, ARCHIVE_DELIMITER);
+        // What was decoded out of the root is named after the path it was
+        // read from, which differs between the sides and is this machine's
+        // own business.
+        if let Some(layer) = fa
+            .path
+            .strip_prefix(report.target.path.as_str())
+            .filter(|layer| layer.starts_with("##") && !report.target.path.is_empty())
+        {
+            unit.path = format!("{root_rel}{layer}");
+        }
+        out.push(unit);
     }
     out
 }

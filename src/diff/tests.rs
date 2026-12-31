@@ -489,3 +489,26 @@ fn behavior_totals_include_unchanged_members_but_require_a_whole_inventory() {
     }
     assert!(!delta_facts(&pairs, &entries).contains_key("behavior_families_after"));
 }
+
+#[test]
+fn layers_of_a_standalone_file_are_named_after_the_root_not_its_local_path() {
+    let report = |path: &str| {
+        let mut report = AnalysisReport::new(TargetInfo {
+            path: path.to_owned(),
+            file_type: "javascript".to_owned(),
+            ..TargetInfo::default()
+        });
+        report.files = vec![crate::types::FileAnalysis {
+            path: format!("{path}##base64@0x10"),
+            ..Default::default()
+        }];
+        report
+    };
+    let layer = |path: &str| units_from_report(&report(path), "<root>")[1].path.clone();
+    assert_eq!(layer("/home/me/before/a.js"), "<root>##base64@0x10");
+    assert_eq!(
+        layer("/home/me/before/a.js"),
+        layer("/home/me/after/b.js"),
+        "the two sides pair"
+    );
+}

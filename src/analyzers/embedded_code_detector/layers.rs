@@ -130,10 +130,19 @@ pub(super) fn host_may_contain_script_obfuscation(content: &str) -> bool {
         // A page written through a rotating substitution alphabet.
         || (content.contains(".substring(1)") && content.contains("document"))
         || NEEDLES.iter().any(|needle| content.contains(*needle))
-        || content
-            .as_bytes()
-            .windows(7)
-            .any(|w| w.eq_ignore_ascii_case(b"execute"))
+        || contains_ignoring_case(content, b"execute")
+        // PowerShell takes any prefix of `-EncodedCommand`, in any case. stng
+        // checks the option itself; this only decides whether to ask it.
+        || ((contains_ignoring_case(content, b"powershell")
+            || contains_ignoring_case(content, b"pwsh"))
+            && contains_ignoring_case(content, b" -e"))
+}
+
+fn contains_ignoring_case(content: &str, needle: &[u8]) -> bool {
+    content
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 pub(super) fn encoded_powershell_finding(

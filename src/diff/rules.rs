@@ -156,6 +156,25 @@ impl<'a> Change<'a> {
                 }
             }
         }
+        let old_findings = match (old, self.removed.get(new.file_type.as_str())) {
+            (Some(old), _) => visible(&old.findings),
+            (None, Some(removed)) => removed.values().copied().collect(),
+            (None, None) => Vec::new(),
+        };
+        let new_findings = visible(&new.findings);
+        let had: FxHashSet<&str> = old_findings.iter().map(|f| f.id.as_str()).collect();
+        for (name, crit) in [
+            ("delta.gained.hostile", Criticality::Hostile),
+            ("delta.gained.suspicious", Criticality::Suspicious),
+        ] {
+            let gained: FxHashSet<&str> = new_findings
+                .iter()
+                .filter(|finding| finding.crit == crit)
+                .map(|finding| finding.id.as_str())
+                .filter(|id| !had.contains(id))
+                .collect();
+            metrics.insert(name.to_owned(), gained.len() as f64);
+        }
         let (moved, origin_pin_changes) = old.map_or_else(
             || (Vec::new(), Vec::new()),
             |old| {
@@ -212,12 +231,8 @@ impl<'a> Change<'a> {
         report.values_tree = Some(Box::new(values));
         Some(Record {
             report,
-            old: match (old, self.removed.get(new.file_type.as_str())) {
-                (Some(old), _) => visible(&old.findings),
-                (None, Some(removed)) => removed.values().copied().collect(),
-                (None, None) => Vec::new(),
-            },
-            new: visible(&new.findings),
+            old: old_findings,
+            new: new_findings,
         })
     }
 }

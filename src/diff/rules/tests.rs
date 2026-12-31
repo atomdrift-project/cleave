@@ -240,3 +240,42 @@ fn manifest_declarations_reach_only_the_resolved_diff_member() {
         }
     }
 }
+
+#[test]
+fn gained_severity_counts_each_new_id_once_and_no_id_the_old_side_had() {
+    let with = |sha: &str, findings: &[(&str, Criticality)]| DiffUnit {
+        findings: findings
+            .iter()
+            .map(|&(id, crit)| Finding {
+                id: id.into(),
+                crit,
+                ..Finding::default()
+            })
+            .collect(),
+        ..unit("a.js", sha, &[])
+    };
+    let report = facts(
+        Some(with(
+            "1",
+            &[
+                ("x::kept", Criticality::Hostile),
+                ("x::graver", Criticality::Notable),
+            ],
+        )),
+        with(
+            "2",
+            &[
+                ("x::kept", Criticality::Hostile),
+                // `gained` compares ids, so a graver finding is not a new one.
+                ("x::graver", Criticality::Hostile),
+                ("x::new", Criticality::Hostile),
+                ("x::new", Criticality::Hostile),
+                ("x::other", Criticality::Suspicious),
+                ("x::weak", Criticality::Notable),
+            ],
+        ),
+    );
+    let metrics = report.filefacts_metrics.as_ref().unwrap();
+    assert_eq!(metrics["delta.gained.hostile"], 1.0);
+    assert_eq!(metrics["delta.gained.suspicious"], 1.0);
+}

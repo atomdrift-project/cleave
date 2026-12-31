@@ -15,7 +15,7 @@
 use crate::composite_rules::condition::{KvQuery, MetricsQuery};
 use crate::composite_rules::{
     CompositeTrait, Condition, DowngradeConditions, EvaluationContext, FileType, FindingScope,
-    Platform, TraitDefinition,
+    Platform, Scope, TraitDefinition,
 };
 use crate::types::{AnalysisReport, Criticality, Finding};
 #[cfg(feature = "lint")]
@@ -43,6 +43,8 @@ pub(crate) const METRICS: &[&str] = &[
     "delta.scope_roc.symbols",
     "delta.scope_roc.strings",
     "delta.scope_roc.sections",
+    "delta.gained.hostile",
+    "delta.gained.suspicious",
     "delta.lost.hostile",
     "delta.lost.suspicious",
 ];
@@ -87,7 +89,13 @@ impl DiffRules {
             return Self::default();
         }
         let traits = extract(traits, |rule| ids.contains(&rule.id));
-        let (composites, rounds) = in_rounds(extract(composites, |rule| ids.contains(&rule.id)));
+        let mut composites = extract(composites, |rule| ids.contains(&rule.id));
+        for rule in &mut composites {
+            // A record is one unit, and its measurements have no location. A
+            // scope chosen from `for:` would hold them apart from the findings.
+            rule.scope.get_or_insert(Scope::Outer);
+        }
+        let (composites, rounds) = in_rounds(composites);
         Self {
             traits,
             composites,

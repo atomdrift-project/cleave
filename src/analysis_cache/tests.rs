@@ -991,7 +991,7 @@ fn enforce_table_bytes_evicts_least_recently_used_over_cap() {
         .expect("insert");
     }
 
-    // Cap 1000 → target 900; the mean-size estimate sheds the oldest rows.
+    // Cap 1000 → target 900, which the two newest rows fit in.
     enforce_table_bytes(&conn, "toplevel_report_cache", "report", 1000);
 
     let remaining: Vec<String> = conn
@@ -1003,9 +1003,88 @@ fn enforce_table_bytes_evicts_least_recently_used_over_cap() {
         .unwrap();
     assert_eq!(
         remaining,
-        vec!["s2".to_string(), "s3".to_string(), "s4".to_string()],
+        vec!["s3".to_string(), "s4".to_string()],
         "the least-recently-used entries are evicted first, newest kept"
     );
+}
+
+/// Insert `rows` file analyses named `f0..`, oldest first, two to a second so
+/// that eviction order depends on the rowid too.
+fn insert_file_analyses(conn: &Connection, rows: i64) {
+    let now = unix_timestamp();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?1)
+         INSERT INTO file_analysis_cache
+             (sha256, options_hash, traits_timestamp, file_analysis, created_at, last_accessed)
+         SELECT 'f' || i, 'h', 0, zeroblob(100), 0, ?2 - (?1 - i) / 2 FROM n",
+        rusqlite::params![rows, now],
+    )
+    .expect("insert");
+}
+
+fn file_analysis_rows(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM file_analysis_cache", [], |r| r.get(0))
+        .expect("count")
+}
+
+#[test]
+fn entry_cap_evicts_oldest_across_batches() {
+    let conn = file_analysis_test_conn();
+    let rows = EVICTION_BATCH_ROWS * 3 + 7;
+    insert_file_analyses(&conn, rows);
+
+    enforce_table_entries(&conn, "file_analysis_cache", rows);
+    assert_eq!(file_analysis_rows(&conn), rows, "at the cap nothing goes");
+
+    enforce_table_entries(&conn, "file_analysis_cache", 100);
+    assert_eq!(file_analysis_rows(&conn), 90, "down to 90% of the cap");
+    let oldest_kept: i64 = conn
+        .query_row(
+            "SELECT MIN(CAST(SUBSTR(sha256, 2) AS INTEGER)) FROM file_analysis_cache",
+            [],
+            |r| r.get(0),
+        )
+        .expect("oldest");
+    assert_eq!(oldest_kept, rows - 90, "the newest are the ones kept");
+}
+
+/// A pass that dies with its process must keep the batches it finished, or a
+/// table too far over its cap for one process to clear is never cleared.
+#[test]
+fn an_interrupted_eviction_keeps_its_progress() {
+    let conn = file_analysis_test_conn();
+    let rows = EVICTION_BATCH_ROWS * 4;
+    insert_file_analyses(&conn, rows);
+    // Fail the pass at a row in its third batch.
+    conn.execute_batch(&format!(
+        "CREATE TEMP TRIGGER stop BEFORE DELETE ON file_analysis_cache
+         WHEN old.sha256 = 'f{}' BEGIN SELECT RAISE(ABORT, 'stopped'); END;",
+        EVICTION_BATCH_ROWS * 2 + 1
+    ))
+    .expect("trigger");
+
+    enforce_table_entries(&conn, "file_analysis_cache", 100);
+    assert_eq!(file_analysis_rows(&conn), rows - EVICTION_BATCH_ROWS * 2);
+
+    conn.execute_batch("DROP TRIGGER stop").expect("drop");
+    enforce_table_entries(&conn, "file_analysis_cache", 100);
+    assert_eq!(file_analysis_rows(&conn), 90, "the next pass finishes");
+}
+
+#[test]
+fn only_an_oversized_database_is_recreated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("analysis-cache.db");
+    let wal = path.with_extension("db-wal");
+    remove_oversized_db(&path, 100);
+    std::fs::write(&path, [0u8; 100]).unwrap();
+    std::fs::write(&wal, b"wal").unwrap();
+
+    remove_oversized_db(&path, 100);
+    assert!(path.exists() && wal.exists(), "at the limit it is kept");
+
+    remove_oversized_db(&path, 99);
+    assert!(!path.exists() && !wal.exists(), "over it, all of it goes");
 }
 
 #[test]
@@ -1034,7 +1113,7 @@ fn table_size_is_checked_only_after_enough_bytes_were_stored() {
 
     unchecked.store(SIZE_CHECK_BYTES, Ordering::Relaxed);
     enforce_table_bytes_when_due(&conn, "toplevel_report_cache", "report", 1000, &unchecked);
-    assert_eq!(rows(), 3, "at the threshold the cap is enforced");
+    assert_eq!(rows(), 2, "at the threshold the cap is enforced");
     assert_eq!(
         unchecked.load(Ordering::Relaxed),
         0,

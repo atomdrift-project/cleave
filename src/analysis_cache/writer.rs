@@ -18,6 +18,9 @@ const MAX_ENTRIES: usize = 4096;
 /// the largest ones: a native binary's runs to tens of megabytes of JSON and a
 /// whole archive's to hundreds, and both compress about tenfold.
 const MAX_ITEM_BYTES: usize = 512 * 1024 * 1024;
+/// Nothing is stored while the cache's filesystem has less than this free: the
+/// last of a disk belongs to the work the cache only speeds up.
+const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 static WRITER: OnceLock<Option<Writer>> = OnceLock::new();
 
 struct Entry {
@@ -41,6 +44,7 @@ impl Writer {
             .name("cleave-cache-write".into())
             .spawn(move || {
                 let mut conn = None;
+                let mut low_disk = false;
                 while let Ok(first) = rx.recv() {
                     let mut entries = vec![first];
                     entries.extend(rx.try_iter().take(31));
@@ -51,7 +55,9 @@ impl Writer {
                             let _ = c.busy_timeout(std::time::Duration::from_millis(50));
                         }
                     }
-                    if let Some(c) = &conn {
+                    if let Some(c) = &conn
+                        && has_room(free_bytes(&path), &mut low_disk)
+                    {
                         persist(c, &entries);
                     }
                     pending.fetch_sub(bytes, Ordering::Release);
@@ -125,6 +131,46 @@ pub(super) fn flush() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+}
+
+/// Whether `free` bytes leave room to store more; unknown counts as room. Logs
+/// when the answer changes, which `low` carries from one call to the next.
+fn has_room(free: Option<u64>, low: &mut bool) -> bool {
+    let now_low = free.is_some_and(|free| free < MIN_FREE_BYTES);
+    if now_low != *low {
+        *low = now_low;
+        if now_low {
+            tracing::warn!(
+                free,
+                limit = MIN_FREE_BYTES,
+                "low disk space; analyses not cached"
+            );
+        } else {
+            tracing::info!(free, "disk space recovered; caching analyses again");
+        }
+    }
+    !now_low
+}
+
+/// Bytes this user can still write to the filesystem holding `path`.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // field widths differ by platform
+fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` is valid for writes.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `statvfs` returned success, so it filled `stat`.
+    let stat = unsafe { stat.assume_init() };
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 fn persist(conn: &Connection, entries: &[Entry]) {
@@ -207,6 +253,25 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn nothing_is_stored_while_the_disk_is_nearly_full() {
+        let mut low = false;
+        assert!(has_room(None, &mut low), "unknown free space is not low");
+        assert!(has_room(Some(MIN_FREE_BYTES), &mut low));
+        assert!(!has_room(Some(MIN_FREE_BYTES - 1), &mut low));
+        assert!(low);
+        assert!(has_room(Some(MIN_FREE_BYTES), &mut low), "and resumes");
+        assert!(!low);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_space_is_read_from_the_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_bytes(dir.path()).is_some_and(|free| free > 0));
+        assert_eq!(free_bytes(&dir.path().join("missing")), None);
+    }
+
     #[test]
     fn a_report_larger_than_the_backlog_bound_is_kept() {
         let dir = tempfile::tempdir().unwrap();

@@ -20,13 +20,19 @@
 //!
 //! # Eviction
 //!
-//! When the cache exceeds its entry cap, eviction runs down to 90% of the cap
-//! (sorted by last-access time). A store samples the eviction point 1-in-100
-//! and, when it fires, hands the work to a background thread with its own
-//! connection — the `SELECT COUNT(*)` gate and `DELETE` never block the
-//! storing thread. A per-table guard keeps at most one eviction in flight, so
-//! the cache stays close to the ceiling on long-running scans (10M+ files over
-//! multiple days) without ever stalling the hot path.
+//! Each table is held to an entry cap, a byte cap and an idle TTL, evicting the
+//! least recently used rows down to 90% of whichever cap is exceeded. A store
+//! samples the eviction point 1-in-100 and, when it fires, hands the work to a
+//! background thread with its own connection, so it never blocks the storing
+//! thread. A per-table guard keeps at most one eviction in flight per process.
+//!
+//! That thread dies with its process, and most processes are short, so a pass
+//! must make progress however little of it runs. Finding what to evict reads
+//! newest-first and stops at the cap, so its cost does not grow with the
+//! excess; deletion commits in small batches, so an interrupted pass keeps what
+//! it did. Counting the whole table and deleting the excess in one transaction
+//! did neither: once a table outgrew what one process could count, no pass
+//! ever finished, and one host's cache reached 1 TB.
 
 mod memo;
 mod single_flight;
@@ -66,10 +72,8 @@ const MAX_FILE_ANALYSIS_ENTRIES: i64 = 500_000;
 ///
 /// With cache caps in the 100k-entry range and a few dozen concurrent writers,
 /// `interval = 100` keeps overshoot under ~2.5 % of cap (at most
-/// `threads * (interval-1)` entries between checks). The eviction itself is
-/// cheap — an indexed range scan — but the `SELECT COUNT(*)` that gates it is
-/// O(n) on the table; running it once per 100 stores instead of once per 10
-/// cuts that gate cost by 10× on the cache-store hot path.
+/// `threads * (interval-1)` entries between checks). The check walks up to a
+/// cap's worth of index entries, too much to repeat on every store.
 const EVICTION_CHECK_INTERVAL: u64 = 100;
 
 /// After eviction, target this fraction of the cap. Bringing the cache down to
@@ -90,6 +94,24 @@ const MAX_IDLE_SECS: i64 = 30 * 24 * 60 * 60;
 /// the file stops growing even though it isn't shrunk back on disk. 2 GiB.
 const MAX_DB_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 
+/// A database file this large is deleted and started afresh. SQLite never
+/// returns evicted pages to the filesystem, so a file that once outgrew its cap
+/// would hold the space for good. Well above [`MAX_DB_BYTES`], so the overshoot
+/// of many concurrent writers never reaches it.
+const RECREATE_DB_BYTES: u64 = 4 * MAX_DB_BYTES.unsigned_abs();
+
+/// Rows deleted per eviction transaction: few enough that each commits quickly
+/// and holds the write lock briefly.
+const EVICTION_BATCH_ROWS: i64 = 500;
+
+/// How long an eviction waits for another connection's write lock. It runs on a
+/// background thread, so unlike a lookup it can afford to wait; with no wait, a
+/// busy database is never evicted from.
+const EVICTION_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The most WAL kept on disk once a checkpoint has emptied it.
+const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
 /// Each of the two cache tables is bounded to half of [`MAX_DB_BYTES`], so their
 /// combined live data stays within the ceiling.
 const MAX_TABLE_BYTES: i64 = MAX_DB_BYTES / 2;
@@ -102,9 +124,9 @@ static FILE_ANALYSIS_STORE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes a table takes on between size checks. A check leaves a table at or
 /// under nine tenths of its cap, so it cannot pass the cap before another
-/// tenth is stored; half of that covers an eviction that stopped short of its
-/// target. Summing a full table's blob lengths on every eviction pass cost a
-/// cold dependency scan ~37 core-seconds.
+/// tenth is stored; half of that covers an eviction that was cut short.
+/// Summing a full table's blob lengths on every eviction pass cost a cold
+/// dependency scan ~37 core-seconds.
 const SIZE_CHECK_BYTES: u64 = MAX_TABLE_BYTES.unsigned_abs() / 20;
 
 /// Bytes stored to each table since its last size check. Each starts at the
@@ -129,13 +151,57 @@ fn db_path() -> Option<&'static Path> {
     }
     DB_PATH
         .get_or_init(|| match cache_dir() {
-            Ok(dir) => Some(dir.join("analysis-cache.db")),
+            Ok(dir) => {
+                let path = dir.join("analysis-cache.db");
+                remove_oversized_db(&path, RECREATE_DB_BYTES);
+                Some(path)
+            }
             Err(e) => {
                 tracing::warn!("Cache directory unavailable: {}", e);
                 None
             }
         })
         .as_deref()
+}
+
+/// Delete the database at `path` if its file is larger than `limit`. Called
+/// before this process opens it. Best-effort.
+///
+/// A process that already has it open keeps the unlinked file until it exits,
+/// as when a corrupt database is recreated. The lock, with the size read again
+/// under it, keeps a second process from deleting the first one's replacement.
+fn remove_oversized_db(path: &Path, limit: u64) {
+    let size = || std::fs::metadata(path).map_or(0, |m| m.len());
+    if size() <= limit {
+        return;
+    }
+    let Ok(lock) = std::fs::File::create(path.with_extension("db-recreate.lock")) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let bytes = size();
+    if bytes <= limit {
+        return;
+    }
+    tracing::warn!(path = %path.display(), bytes, limit, "Analysis cache far over its cap; recreating it");
+    remove_db_files(path);
+}
+
+/// Remove a database file and its WAL and shared-memory companions.
+fn remove_db_files(path: &Path) {
+    for file in [
+        path.to_path_buf(),
+        path.with_extension("db-wal"),
+        path.with_extension("db-shm"),
+    ] {
+        if let Err(e) = std::fs::remove_file(&file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(path = %file.display(), "Failed to remove cache file: {}", e);
+        }
+    }
 }
 
 /// The longest a new connection waits on another's lock while it sets up.
@@ -157,6 +223,7 @@ fn open_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
     // read (see `is_corruption_error`). With fsync, the WAL checkpoint
     // every few runs inherit at exit cost ~25 ms, almost all of it flushing.
     conn.pragma_update(None, "synchronous", "OFF")?;
+    conn.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS toplevel_report_cache (
             sha256 TEXT NOT NULL,
@@ -238,15 +305,7 @@ fn with_conn<T>(f: impl FnOnce(&Connection) -> T) -> Option<T> {
                     }
                     // The database file itself is corrupt — delete and recreate.
                     tracing::debug!("Cache open failed, recreating: {}", e);
-                    if let Err(e) = std::fs::remove_file(path) {
-                        tracing::debug!("Failed to remove corrupt cache db: {}", e);
-                    }
-                    if let Err(e) = std::fs::remove_file(path.with_extension("db-wal")) {
-                        tracing::debug!("Failed to remove corrupt cache WAL: {}", e);
-                    }
-                    if let Err(e) = std::fs::remove_file(path.with_extension("db-shm")) {
-                        tracing::debug!("Failed to remove corrupt cache SHM: {}", e);
-                    }
+                    remove_db_files(path);
                     open_connection(path)
                 })
                 .map_err(|e| {
@@ -345,8 +404,7 @@ static REPORT_EVICTING: AtomicBool = AtomicBool::new(false);
 static FILE_ANALYSIS_EVICTING: AtomicBool = AtomicBool::new(false);
 
 /// Run a table eviction on a background thread with its own connection, so
-/// the `SELECT COUNT(*)` gate and `DELETE` never block the storing thread.
-/// No-op if an eviction for this table is already running, caching is
+/// neither the search nor the deletes block the storing thread. No-op if an eviction for this table is already running, caching is
 /// disabled, or the thread/connection cannot be created.
 fn spawn_eviction(guard: &'static AtomicBool, evict: fn(&Connection)) {
     if guard
@@ -362,8 +420,12 @@ fn spawn_eviction(guard: &'static AtomicBool, evict: fn(&Connection)) {
     let spawned = std::thread::Builder::new()
         .name("cleave-cache-evict".into())
         .spawn(move || {
-            if let Ok(conn) = open_connection(&path) {
-                evict(&conn);
+            match open_connection(&path).and_then(|conn| {
+                conn.busy_timeout(EVICTION_BUSY_TIMEOUT)?;
+                Ok(conn)
+            }) {
+                Ok(conn) => evict(&conn),
+                Err(e) => log_eviction_error("all", &e),
             }
             guard.store(false, Ordering::Release);
         });
@@ -372,17 +434,82 @@ fn spawn_eviction(guard: &'static AtomicBool, evict: fn(&Connection)) {
     }
 }
 
+/// Report an eviction that stopped early. A cache that cannot evict grows
+/// without bound, so this is never silent; contention alone is expected.
+fn log_eviction_error(table: &str, err: &rusqlite::Error) {
+    if is_busy_error(err) {
+        tracing::info!(
+            table,
+            "Cache eviction cut short by a busy database: {}",
+            err
+        );
+    } else {
+        tracing::warn!(table, "Cache eviction failed: {}", err);
+    }
+}
+
+/// A row's place in eviction order: `(last_accessed, rowid)`.
+type Age = (i64, i64);
+
+/// Delete the rows of `table` at or before `newest` in eviction order, oldest
+/// first, committing every [`EVICTION_BATCH_ROWS`]. Returns the rows deleted.
+/// `table` is a trusted literal from this module, never user input, here and
+/// below, so the interpolation is safe.
+fn delete_through(conn: &Connection, table: &str, newest: Age) -> usize {
+    let sql = format!(
+        "DELETE FROM {table} WHERE rowid IN
+         (SELECT rowid FROM {table} WHERE (last_accessed, rowid) <= (?1, ?2)
+          ORDER BY last_accessed, rowid LIMIT ?3)"
+    );
+    let mut deleted = 0;
+    loop {
+        match conn.execute(
+            &sql,
+            rusqlite::params![newest.0, newest.1, EVICTION_BATCH_ROWS],
+        ) {
+            Ok(0) => return deleted,
+            Ok(n) => deleted += n,
+            Err(e) => {
+                log_eviction_error(table, &e);
+                return deleted;
+            }
+        }
+    }
+}
+
 /// Delete entries in `table` not accessed within [`MAX_IDLE_SECS`] (the 30-day
-/// TTL). Best-effort; `table` is a trusted literal from this module, never user
-/// input, so the interpolation is safe.
+/// TTL). Best-effort.
 fn evict_idle(conn: &Connection, table: &str) {
     let cutoff = unix_timestamp() - MAX_IDLE_SECS;
-    if let Ok(n) = conn.execute(
-        &format!("DELETE FROM {table} WHERE last_accessed < ?1"),
-        rusqlite::params![cutoff],
-    ) && n > 0
-    {
-        tracing::info!(deleted = n, table, "Evicted cache entries past 30d TTL");
+    let deleted = delete_through(conn, table, (cutoff - 1, i64::MAX));
+    if deleted > 0 {
+        tracing::info!(deleted, table, "Evicted cache entries past 30d TTL");
+    }
+}
+
+/// When `table` holds more than `max_entries` rows, delete the least recently
+/// used down to 90% of that. Reads at most `max_entries` index entries, however
+/// many rows there are. Best-effort.
+fn enforce_table_entries(conn: &Connection, table: &str, max_entries: i64) {
+    let nth_newest = |n: i64| {
+        conn.query_row(
+            &format!(
+                "SELECT last_accessed, rowid FROM {table}
+                 ORDER BY last_accessed DESC, rowid DESC LIMIT 1 OFFSET ?1"
+            ),
+            rusqlite::params![n],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    };
+    let target = max_entries * EVICTION_TARGET_NUMERATOR / EVICTION_TARGET_DENOMINATOR;
+    let newest = match nth_newest(max_entries).and_then(|_| nth_newest(target)) {
+        Ok(age) => age,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return,
+        Err(e) => return log_eviction_error(table, &e),
+    };
+    let deleted = delete_through(conn, table, newest);
+    if deleted > 0 {
+        tracing::info!(deleted, table, "Evicted cache entries over the entry cap");
     }
 }
 
@@ -403,74 +530,51 @@ fn enforce_table_bytes_when_due(
 }
 
 /// Keep `table`'s live data within its byte share ([`MAX_TABLE_BYTES`]) by
-/// deleting the least-recently-used rows (by `last_accessed`). The row count to
-/// delete is estimated from the mean entry size — approximate, but eviction is
-/// sampled repeatedly and converges. `blob` is the size-bearing column;
-/// `table`/`blob` are trusted module literals, never user input. Best-effort.
+/// deleting the least recently used rows beyond 90% of it. Sizes are summed
+/// newest-first and only until that target is passed, so an overgrown table
+/// costs no more to check than a full one. `blob` is the size-bearing column, a
+/// trusted module literal. Best-effort.
 fn enforce_table_bytes(conn: &Connection, table: &str, blob: &str, max_bytes: i64) {
-    let used: i64 = conn
-        .query_row(
-            &format!("SELECT COALESCE(SUM(LENGTH({blob})), 0) FROM {table}"),
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
     let target = max_bytes / 10 * 9;
-    if used <= target {
-        return;
-    }
-    let count: i64 = conn
-        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-        .unwrap_or(0);
-    let avg = used.checked_div(count).unwrap_or(0).max(1);
-    let to_delete = (used - target) / avg;
-    if to_delete <= 0 {
-        return;
-    }
-    if let Ok(n) = conn.execute(
-        &format!(
-            "DELETE FROM {table} WHERE rowid IN
-             (SELECT rowid FROM {table} ORDER BY last_accessed ASC LIMIT ?1)"
-        ),
-        rusqlite::params![to_delete],
-    ) && n > 0
-    {
-        tracing::info!(
-            deleted = n,
-            table,
-            "Evicted cache entries over the byte cap"
-        );
+    let newest = match newest_beyond_bytes(conn, table, blob, target) {
+        Ok(Some(age)) => age,
+        Ok(None) => return,
+        Err(e) => return log_eviction_error(table, &e),
+    };
+    let deleted = delete_through(conn, table, newest);
+    if deleted > 0 {
+        tracing::info!(deleted, table, "Evicted cache entries over the byte cap");
     }
 }
 
-/// Evict oldest entries from the toplevel report cache when over
-/// `MAX_REPORT_ENTRIES`, down to 90% of the cap so the cache doesn't
-/// re-trigger eviction immediately. Runs on a background thread.
-fn evict_report_cache(conn: &Connection) {
-    evict_idle(conn, "toplevel_report_cache");
-
-    let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM toplevel_report_cache", [], |row| {
-            row.get(0)
-        })
-        .unwrap_or(0);
-
-    if total > MAX_REPORT_ENTRIES {
-        let target = MAX_REPORT_ENTRIES * EVICTION_TARGET_NUMERATOR / EVICTION_TARGET_DENOMINATOR;
-        let to_delete = total - target;
-        if let Ok(n) = conn.execute(
-            "DELETE FROM toplevel_report_cache WHERE rowid IN
-             (SELECT rowid FROM toplevel_report_cache ORDER BY last_accessed ASC LIMIT ?1)",
-            rusqlite::params![to_delete],
-        ) {
-            tracing::info!(
-                deleted = n,
-                remaining = total - n as i64,
-                "Evicted old toplevel report cache entries"
-            );
+/// The most recently used row of `table` that does not fit in `target` bytes
+/// together with every row used after it; `None` when they all fit.
+fn newest_beyond_bytes(
+    conn: &Connection,
+    table: &str,
+    blob: &str,
+    target: i64,
+) -> Result<Option<Age>, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT last_accessed, rowid, LENGTH({blob}) FROM {table}
+         ORDER BY last_accessed DESC, rowid DESC"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut used = 0_i64;
+    while let Some(row) = rows.next()? {
+        used = used.saturating_add(row.get(2)?);
+        if used > target {
+            return Ok(Some((row.get(0)?, row.get(1)?)));
         }
     }
+    Ok(None)
+}
 
+/// Hold the toplevel report cache to its TTL and caps. Runs on a background
+/// thread.
+fn evict_report_cache(conn: &Connection) {
+    evict_idle(conn, "toplevel_report_cache");
+    enforce_table_entries(conn, "toplevel_report_cache", MAX_REPORT_ENTRIES);
     enforce_table_bytes_when_due(
         conn,
         "toplevel_report_cache",
@@ -1242,35 +1346,11 @@ pub(crate) fn file_analysis_cache_store(
     }
 }
 
-/// Evict oldest entries from the file analysis cache when over
-/// `MAX_FILE_ANALYSIS_ENTRIES`, down to 90% of the cap. Runs on a
-/// background thread.
+/// Hold the file analysis cache to its TTL and caps. Runs on a background
+/// thread.
 fn evict_file_analysis_cache(conn: &Connection) {
     evict_idle(conn, "file_analysis_cache");
-
-    let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM file_analysis_cache", [], |row| {
-            row.get(0)
-        })
-        .unwrap_or(0);
-
-    if total > MAX_FILE_ANALYSIS_ENTRIES {
-        let target =
-            MAX_FILE_ANALYSIS_ENTRIES * EVICTION_TARGET_NUMERATOR / EVICTION_TARGET_DENOMINATOR;
-        let to_delete = total - target;
-        if let Ok(n) = conn.execute(
-            "DELETE FROM file_analysis_cache WHERE rowid IN
-             (SELECT rowid FROM file_analysis_cache ORDER BY last_accessed ASC LIMIT ?1)",
-            rusqlite::params![to_delete],
-        ) {
-            tracing::info!(
-                deleted = n,
-                remaining = total - n as i64,
-                "Evicted old file cache entries"
-            );
-        }
-    }
-
+    enforce_table_entries(conn, "file_analysis_cache", MAX_FILE_ANALYSIS_ENTRIES);
     enforce_table_bytes_when_due(
         conn,
         "file_analysis_cache",

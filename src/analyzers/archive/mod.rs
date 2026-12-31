@@ -79,17 +79,19 @@ pub(super) fn locate_archive_root_findings(findings: &mut [Finding]) {
 
 /// Return a member path relative to this archive, using the single `!`
 /// separator expected by `Evidence.location` and archive-scope bucketing.
+///
+/// Either path may arrive in the `!` spelling of archive entries or the `!!`
+/// of the file tree. A path that is not under the container is already
+/// relative to it.
 fn archive_member_relative_path(container_path: &str, member_path: &str) -> String {
-    let prefix = format!("{container_path}!!");
-    let relative = member_path
-        .strip_prefix(&prefix)
-        .or_else(|| {
-            member_path
-                .strip_prefix(container_path)
-                .map(|p| p.trim_start_matches('!'))
-        })
-        .unwrap_or(member_path);
-    relative.replace("!!", "!")
+    let container = container_path.replace("!!", "!");
+    let member = member_path.replace("!!", "!");
+    match member.strip_prefix(&container) {
+        Some(rest) if rest.starts_with('!') || rest.starts_with("##") => {
+            rest.trim_start_matches('!').to_string()
+        }
+        _ => member,
+    }
 }
 
 /// Attribute evidence from an analyzed member to its containing archive path.

@@ -597,10 +597,13 @@ impl ArchiveAnalyzer {
             } else {
                 let nested = self.nested_archive_analyzer(relative_path);
                 // Extraction already hashed the exact member bytes for the
-                // archive index. Reuse that digest for the nested target.
+                // archive index. Reuse that digest for the nested target. It is
+                // named as the archive names it, never by the temporary path
+                // it was extracted to: path rules read the name.
                 let analyze = || {
-                    let id = filefacts::FileId::from_path_and_bytes(file_path, data);
-                    nested.analyze_archive_bytes(data, file_path, Some((id, sha256)), None, None)
+                    let path = Path::new(relative_path);
+                    let id = filefacts::FileId::from_path_and_bytes(path, data);
+                    nested.analyze_archive_bytes(data, path, Some((id, sha256)), None, None)
                 };
                 let nested_depth = self.current_depth + 1;
 

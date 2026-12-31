@@ -26,6 +26,9 @@ pub(crate) struct SectionInfo {
 pub(crate) struct SectionMap {
     sections: Vec<SectionInfo>,
     file_size: u64,
+    /// File range of the largest executable section. A `.text` constraint
+    /// falls back to it when the build names its code section something else.
+    code: Option<(u64, u64)>,
     /// Cache for section bounds lookups (shared across clones)
     bounds_cache: Arc<RwLock<FxHashMap<String, Option<(u64, u64)>>>>,
 }
@@ -37,6 +40,7 @@ impl SectionMap {
         Self {
             sections: Vec::new(),
             file_size,
+            code: None,
             bounds_cache: Arc::new(RwLock::new(FxHashMap::default())),
         }
     }
@@ -44,6 +48,13 @@ impl SectionMap {
     /// Create a section map from cleave's report-side section list.
     #[must_use]
     pub(crate) fn from_report_sections(sections: &[crate::types::Section], file_size: u64) -> Self {
+        let code = largest_range(sections.iter().filter_map(|s| {
+            let start = s.offset?;
+            s.flags
+                .iter()
+                .any(|flag| flag == "executable")
+                .then(|| (start, start.saturating_add(s.size)))
+        }));
         let mut sections: Vec<SectionInfo> = sections
             .iter()
             .filter_map(|s| {
@@ -59,6 +70,7 @@ impl SectionMap {
         Self {
             sections,
             file_size,
+            code,
             bounds_cache: Arc::new(RwLock::new(FxHashMap::default())),
         }
     }
@@ -66,6 +78,13 @@ impl SectionMap {
     /// Create a section map from a borrowed filefacts parse.
     #[must_use]
     pub(crate) fn from_filefacts(parsed: &filefacts::ParsedFile<'_>, file_size: u64) -> Self {
+        let code = largest_range(
+            parsed
+                .sections()
+                .iter()
+                .filter(|s| s.flags.contains(&filefacts::SectionFlag::Executable))
+                .map(|s| (s.file_offset, s.file_offset.saturating_add(s.file_size))),
+        );
         let mut sections: Vec<SectionInfo> = parsed
             .sections()
             .iter()
@@ -79,6 +98,7 @@ impl SectionMap {
         Self {
             sections,
             file_size,
+            code,
             bounds_cache: Arc::new(RwLock::new(FxHashMap::default())),
         }
     }
@@ -225,6 +245,12 @@ impl SectionMap {
             }
         }
 
+        // Section names are free text to the loader. Builders that randomize
+        // them (`.text` -> `fgFmU`) must not hide code from `.text` rules.
+        if matches!(name, ".text" | "text") {
+            return self.code;
+        }
+
         None
     }
 
@@ -298,9 +324,17 @@ impl SectionMap {
                 })
                 .collect(),
             file_size,
+            code: None,
             bounds_cache: Arc::new(RwLock::new(FxHashMap::default())),
         }
     }
+}
+
+/// The largest non-empty file range, or `None` when every range is empty.
+fn largest_range(ranges: impl Iterator<Item = (u64, u64)>) -> Option<(u64, u64)> {
+    ranges
+        .filter(|(start, end)| start < end)
+        .max_by_key(|(start, end)| end - start)
 }
 
 /// Expose bytes after the last mapped section as the synthetic `overlay`
@@ -439,6 +473,43 @@ mod tests {
         let map = SectionMap::from_report_sections(&sections, 0x500);
         assert_eq!(map.bounds("overlay"), Some((0x300, 0x500)));
         assert_eq!(map.bounds("any"), Some((0x100, 0x300)));
+    }
+
+    #[test]
+    fn text_falls_back_to_the_executable_section_when_renamed() {
+        let section = |name: &str, offset, size, flags: &[&str]| crate::types::Section {
+            name: name.to_string(),
+            address: None,
+            offset: Some(offset),
+            size,
+            entropy: 0.0,
+            permissions: None,
+            flags: flags.iter().map(ToString::to_string).collect(),
+        };
+        let code = ["code", "executable", "readable"];
+
+        let renamed = [
+            section("aB3", 0x200, 0x10, &code),
+            section("fgFmU", 0x400, 0x200, &code),
+            section("tFXPS", 0x600, 0x900, &["initialized_data", "readable"]),
+        ];
+        let map = SectionMap::from_report_sections(&renamed, 0xF00);
+        assert_eq!(map.bounds(".text"), Some((0x400, 0x600)));
+        assert_eq!(map.bounds("text"), Some((0x400, 0x600)));
+        assert_eq!(map.bounds(".rdata"), None);
+
+        // A conventional name wins over a larger executable section.
+        let named = [
+            section(".text", 0x200, 0x10, &code),
+            section("fgFmU", 0x400, 0x200, &code),
+        ];
+        let map = SectionMap::from_report_sections(&named, 0x600);
+        assert_eq!(map.bounds(".text"), Some((0x200, 0x210)));
+
+        // No executable section, no fallback.
+        let data = [section("tFXPS", 0x600, 0x900, &["readable"])];
+        let map = SectionMap::from_report_sections(&data, 0xF00);
+        assert_eq!(map.bounds(".text"), None);
     }
 
     #[test]

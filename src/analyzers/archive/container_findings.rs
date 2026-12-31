@@ -149,10 +149,18 @@ impl ArchiveAnalyzer {
             b.crit.cmp(&a.crit).then_with(|| b.conf.total_cmp(&a.conf))
         });
         ranked.truncate(MAX_NESTED_FINDINGS);
+        // A nested archive's members are named under its path from the
+        // outermost archive, which its own report's path is only one level
+        // down. Left on, the prefix puts them in another archive than this
+        // one's own findings, and no `scope: archive` rule can join the two.
+        let container_path = self
+            .archive_path_prefix
+            .as_deref()
+            .unwrap_or(&report.target.path);
         let located = |(finding, member_path): (&Finding, Option<&str>)| {
             let mut finding = finding.clone();
             if let Some(member_path) = member_path {
-                let relative_path = archive_member_relative_path(&report.target.path, member_path);
+                let relative_path = archive_member_relative_path(container_path, member_path);
                 locate_archive_member_finding(&mut finding, &relative_path);
             }
             finding

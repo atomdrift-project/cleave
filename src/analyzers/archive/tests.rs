@@ -517,6 +517,122 @@ traits:
 }
 
 #[test]
+fn member_paths_are_relative_to_their_container_in_either_spelling() {
+    for (container, member, expected) in [
+        ("in.jar", "in.jar!a/B.class", "a/B.class"),
+        ("mid.zip!in.jar", "mid.zip!in.jar!a/B.class", "a/B.class"),
+        ("mid.zip!in.jar", "mid.zip!!in.jar!!x.zip!!y", "x.zip!y"),
+        ("/tmp/out.zip", "/tmp/out.zip!!in.jar", "in.jar"),
+        ("in.jar", "in.jar##xor@0x10", "##xor@0x10"),
+        // Not under the container: already relative, or a mere namesake.
+        ("/tmp/out.zip", "in.jar!B.class", "in.jar!B.class"),
+        ("lib", "library/a.py", "library/a.py"),
+    ] {
+        assert_eq!(
+            archive_member_relative_path(container, member),
+            expected,
+            "{member} in {container}"
+        );
+    }
+}
+
+/// An archive's own findings and its members' join under `scope: archive`
+/// however the archive was reached: read in memory, extracted to disk because
+/// its container is encrypted, or nested deeper than one level.
+#[test]
+fn nested_archive_composites_do_not_depend_on_how_it_was_reached() {
+    use zip::unstable::write::FileOptionsExt;
+
+    let yaml = r#"
+traits:
+  - id: "test/nested::own-entry"
+    desc: "entry list marker"
+    crit: notable
+    for: [jar]
+    platforms: [all]
+    if: {type: raw, substr: "marker-entry.dat"}
+  - id: "test/nested::member-text"
+    desc: "member marker"
+    crit: notable
+    for: [javascript]
+    platforms: [all]
+    if: {type: text, substr: "MEMBER_MARKER"}
+  - id: "test/nested::temporary-path"
+    desc: "extraction directory leaked"
+    crit: notable
+    for: [jar]
+    platforms: [all]
+    if: {type: path, substr: "cleave-archive-"}
+composite_rules:
+  - id: "test/nested::joined"
+    desc: "archive joined with its member"
+    crit: suspicious
+    for: [jar, javascript]
+    platforms: [all]
+    scope: archive
+    all:
+      - id: "test/nested::own-entry"
+      - id: "test/nested::member-text"
+"#;
+    type Options = zip::write::SimpleFileOptions;
+    let stored = Options::default().compression_method(zip::CompressionMethod::Stored);
+    let zip_of = |options: Options, members: &[(&str, &[u8])]| {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in members {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let jar = zip_of(
+        stored,
+        &[
+            ("META-INF/MANIFEST.MF", &b"Manifest-Version: 1.0\n"[..]),
+            ("marker-entry.dat", b"0"),
+            ("run.js", b"var a = 'MEMBER_MARKER'; console.log(a);\n"),
+        ],
+    );
+    let encrypted = stored.with_deprecated_encryption(b"infected").unwrap();
+    let plain = zip_of(stored, &[("in.jar", &jar)]);
+    let traits_file = write_test_traits(yaml);
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes, member) in [
+        ("plain.zip", plain.clone(), "in.jar"),
+        (
+            "encrypted.zip",
+            zip_of(encrypted, &[("in.jar", &jar)]),
+            "in.jar",
+        ),
+        (
+            "deep.zip",
+            zip_of(stored, &[("mid.zip", &plain)]),
+            "mid.zip!!in.jar",
+        ),
+        (
+            "deep-encrypted.zip",
+            zip_of(encrypted, &[("mid.zip", &plain)]),
+            "mid.zip!!in.jar",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let report = ArchiveAnalyzer::new()
+            .with_capability_mapper(CapabilityMapper::from_yaml(traits_file.path()).unwrap())
+            .with_zip_passwords(vec!["infected".to_string()])
+            .analyze(&path)
+            .unwrap();
+        let jar = report
+            .files
+            .iter()
+            .find(|file| file.path.replace("!!", "!") == member.replace("!!", "!"))
+            .expect("inner jar reported");
+        let fired = |id: &str| jar.findings.iter().any(|f| f.id.as_ref() == id);
+        assert!(fired("test/nested::joined"), "{name}: {:?}", jar.findings);
+        assert!(!fired("test/nested::temporary-path"), "{name}");
+    }
+}
+
+#[test]
 fn container_composites_attribute_member_evidence_to_archive_paths() {
     let yaml = r#"
 defaults:

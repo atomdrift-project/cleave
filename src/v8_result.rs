@@ -111,6 +111,9 @@ pub struct FileEntry<'a> {
     /// File LLM juror opinion object.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub llm: Option<&'a RawValue>,
+    /// Diff-rule (`gained:`, `lost:`, `delta.`) drift juror opinion object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift_traits: Option<&'a RawValue>,
     /// Heuristic drift juror opinion object.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift_heuristic: Option<&'a RawValue>,

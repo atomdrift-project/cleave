@@ -239,7 +239,7 @@ fn softpeak_live_real_sample_is_hostile_by_behavior() {
         trait_ids(f)
     );
     assert!(
-        crit("micro-behaviors/communications/url/host/name::softpeak-install-url-reference")
+        crit("micro-behaviors/communications/url/host/name/site::softpeak-install-url-reference")
             .is_some_and(|c| c < HOSTILE),
         "the install URL stays a non-hostile endpoint observation: {:?}",
         trait_ids(f)

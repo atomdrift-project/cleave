@@ -51,7 +51,7 @@ jobs:
             --dir compat
 
       - name: Smoke test on OpenIndiana
-        uses: vmactions/openindiana-vm@b0669479e0325a25198dc7ed2a4b6089e98f91b3 # v1.2.0
+        uses: vmactions/openindiana-vm@2a1c91e17bbf79558ea94ae96e523e72ea796f0c # v1.2.1
         with:
           release: "202604"
           usesh: true
@@ -122,7 +122,7 @@ jobs:
             --dir compat
 
       - name: Smoke test on GhostBSD
-        uses: vmactions/ghostbsd-vm@d223228c76e4b31b3cd534b66d58e8bb7ca9d1a7 # v1.0.5
+        uses: vmactions/ghostbsd-vm@52d469c081a48e5e3284ddfda69c19ad69dfa021 # v1.0.6
         with:
           release: "26.1"
           usesh: true
@@ -154,7 +154,7 @@ jobs:
           chmod +x compat/cleave
 
       - name: Smoke test on openEuler
-        uses: vmactions/openeuler-vm@87b5f241a9f6c408a66662a31b69b7c6a0334aec # v1.0.4
+        uses: vmactions/openeuler-vm@18f210f27cc42c4db9ba9fb1c79343d4c48bf202 # v1.0.5
         with:
           release: "25.09"
           usesh: true
@@ -187,7 +187,7 @@ jobs:
       # artifact is static and only asks BlissOS for a compatible Linux kernel
       # and permission to execute files copied into the VM.
       - name: Probe static musl binary on BlissOS
-        uses: vmactions/blissos-vm@82636c0172e31a2427f353e234414bd7378201be # v1.0.3
+        uses: vmactions/blissos-vm@84e7edcab73e2334fef13764e90f341fba129254 # v1.0.4
         with:
           release: "16"
           sync: scp

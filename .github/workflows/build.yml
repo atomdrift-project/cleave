@@ -487,7 +487,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build in FreeBSD VM
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1.6.2
         with:
           usesh: true
           # Newest stable image the builder publishes, pinned explicitly rather than
@@ -579,7 +579,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build in FreeBSD aarch64 VM
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1.6.2
         with:
           usesh: true
           # Same pin and the same 15.x-only reach tradeoff as the x86_64 job.
@@ -644,7 +644,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build in OpenBSD VM
-        uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        uses: vmactions/openbsd-vm@e134fcc94e49365caeaf8934e490b79381d4b1b4 # v1.5.0
         with:
           usesh: true
           # Newest image available. OpenBSD makes no cross-release ABI promise,
@@ -723,7 +723,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build in NetBSD VM
-        uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1.5.3
+        uses: vmactions/netbsd-vm@95591e4c694c9b657f0e8ecb0497b3b9043d6259 # v1.5.4
         with:
           usesh: true
           # Latest stable image published by vmactions.
@@ -776,7 +776,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build in DragonFlyBSD VM
-        uses: vmactions/dragonflybsd-vm@84881684c8771163f1dd37820a358aa3cd8bc2f2 # v1.3.5
+        uses: vmactions/dragonflybsd-vm@e9e83dd4b7e413e002ff2a651fa8061f292fb50e # v1.3.6
         with:
           usesh: true
           # This is the newest image vmactions publishes. DragonFly's official
@@ -832,7 +832,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build in Haiku VM
-        uses: vmactions/haiku-vm@4d49d1f4d8c265fe5b27c41aa98b7153255d9d4c # v1.1.6
+        uses: vmactions/haiku-vm@d39ca573dff1e0dbc1cb8661548e668469c8e347 # v1.1.7
         with:
           release: "r1beta5"
           cpu: "4"
@@ -884,7 +884,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build in GNU/Hurd VM
-        uses: vmactions/hurd-vm@430b769cb10d4019d62abb78fa4c48d29ef51765 # v1.0.2
+        uses: vmactions/hurd-vm@64527c433e89eeb0e5e9979c87b059a16bcffb60 # v1.0.3
         with:
           release: "2025"
           cpu: "4"
@@ -954,7 +954,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build in Solaris VM
-        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1.4.2
+        uses: vmactions/solaris-vm@0789af046d9216799cc19b0e364ca8a2271ed532 # v1.4.3
         with:
           release: "11.4-gcc"
           cpu: "4"
@@ -1033,7 +1033,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build in OmniOS VM
-        uses: vmactions/omnios-vm@aeee92416495d9685b2997d954f6b063ae5b832d # v1.3.8
+        uses: vmactions/omnios-vm@1995d6b3842e005f2cfde74b9c49d44139fc21cb # v1.3.9
         with:
           usesh: true
           # Newest image the builder publishes. Unlike the FreeBSD pin, newer

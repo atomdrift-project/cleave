@@ -1171,7 +1171,7 @@ pub fn filetype_from_magic(body: &str) -> Option<&'static str> {
         return Some("rtf");
     }
 
-    if condensed.contains("uint16(0)==0x504b")
+    if condensed.contains("uint16(0)==0x4b50")
         || condensed.contains("uint32(0)==0x04034b50")
         || condensed.contains("uint32be(0)==0x504b0304")
     {

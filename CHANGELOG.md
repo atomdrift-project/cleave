@@ -19,7 +19,7 @@ All notable changes to cleave. Versions follow [semantic versioning](https://sem
 - Renaming the code section no longer hides a binary's code from rules that look in `.text`.
 - PowerShell is recognized under any filename, and `-EncodedCommand` is decoded however it is abbreviated or capitalized.
 - Stored v8 results that cite archive members by `sha256` now decode instead of failing.
-- Calls in x86-64 PE files now report arguments in the order Windows passes them.
+- The analysis cache now stays under its size cap; eviction used to lose the race, once by a full terabyte.
 - Diff rules can combine measurements with findings inside a package, and decoded layers pair up across differing paths.
 
 ### Optimizations

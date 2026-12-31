@@ -1985,5 +1985,6 @@ pub(crate) use cache::{
 use cache::{cached_ast_query, cached_ast_query_for_source};
 use compile::compile_missing;
 pub(super) use compile::compile_query;
+pub(crate) use compile::warm_ast_queries;
 use match_sink::MatchSink;
 pub(crate) use roots::CommentFreeAst;

@@ -62,7 +62,10 @@ pub(super) fn build(
         return Ok(None);
     }
     use crate::composite_rules::FileType;
-    let incremental = matches!(file_type, FileType::JavaScript | FileType::TypeScript);
+    let incremental = matches!(
+        file_type,
+        FileType::JavaScript | FileType::TypeScript | FileType::Go | FileType::Rust
+    );
     let mut masked = source.as_bytes().to_vec();
     let mut edits: Vec<tree_sitter::InputEdit> = Vec::new();
     for range in ranges {
@@ -76,10 +79,11 @@ pub(super) fn build(
             }
         }
         if incremental {
-            // Nearby comments can share one same-width edit. Distant runs of
-            // unchanged syntax remain available to the incremental parser.
+            // Merge adjacent comments (e.g. consecutive `//` lines) into one
+            // same-width edit while keeping distant code blocks intact so the
+            // incremental parser reuses unchanged subtrees between comments.
             if let Some(last) = edits.last_mut()
-                && range.start_byte.saturating_sub(last.old_end_byte) < 4096
+                && range.start_byte.saturating_sub(last.old_end_byte) < 64
             {
                 last.old_end_byte = range.end_byte;
                 last.new_end_byte = range.end_byte;
@@ -97,10 +101,10 @@ pub(super) fn build(
             }
         }
     }
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&original.language())
-        .map_err(|_language_error| ViewError::ParseChanged)?;
+    thread_local! {
+        static COMMENT_VIEW_PARSER: std::cell::RefCell<tree_sitter::Parser> =
+            std::cell::RefCell::new(tree_sitter::Parser::new());
+    }
     let mut interrupted = None;
     let mut parse_steps = 0usize;
     let mut progress = |_state: &tree_sitter::ParseState| {
@@ -123,7 +127,14 @@ pub(super) fn build(
             tree.edit(&edit);
         }
     }
-    let parsed = parser.parse_with_options(&mut read, previous.as_ref(), Some(options));
+    let parsed =
+        COMMENT_VIEW_PARSER.with(|cell| -> Result<Option<tree_sitter::Tree>, ViewError> {
+            let mut parser = cell.borrow_mut();
+            parser
+                .set_language(&original.language())
+                .map_err(|_language_error| ViewError::ParseChanged)?;
+            Ok(parser.parse_with_options(&mut read, previous.as_ref(), Some(options)))
+        })?;
     if let Some(reason) = interrupted {
         return Err(reason);
     }

@@ -273,7 +273,7 @@ pub(crate) fn log_raw_gate_stats() {
 pub(crate) fn record_ast_kind_node(
     kind: &str,
     node: &tree_sitter::Node<'_>,
-    source: &[u8],
+    source: &str,
     required_node_types: &FxHashSet<String>,
     call_node_types: &FxHashSet<&'static str>,
     cache: &mut AstKindCache,
@@ -281,27 +281,15 @@ pub(crate) fn record_ast_kind_node(
     if !required_node_types.contains(kind) {
         return;
     }
-    // Only the first `EVIDENCE_CHARS` chars of the node's text are kept, so
-    // validate and count a bounded prefix instead of the node's whole span:
-    // on a deeply nested tree (a 5 MB single-expression JSFuck bundle) every
-    // ancestor node spans megabytes, and `utf8_text` plus a full char count
-    // per node was 48% of that file's main-thread time. `source` is the
-    // UTF-8 view the AST was parsed from, so a prefix that is cut inside a
-    // multi-byte char is the only way the bounded validation can fail.
+    // `source` is already validated UTF-8, so `source.get` checks bounds and
+    // char boundaries in O(1) without rescanning the node's bytes; `nth(100)`
+    // stops after at most 100 chars even on multi-MB ancestor nodes.
     const EVIDENCE_CHARS: usize = 100;
-    const PREFIX_BYTES: usize = EVIDENCE_CHARS * 4 + 4;
-    let span = &source[node.start_byte()..node.end_byte()];
-    let prefix = &span[..span.len().min(PREFIX_BYTES)];
-    let text = match std::str::from_utf8(prefix) {
-        Ok(text) => text,
-        Err(err) if err.error_len().is_none() && prefix.len() < span.len() => {
-            // Cut mid-char at the prefix boundary: keep the complete chars.
-            std::str::from_utf8(&prefix[..err.valid_up_to()]).unwrap_or_default()
-        }
-        Err(_) => return,
+    let Some(text) = source.get(node.byte_range()) else {
+        return;
     };
     let alt_value = if call_node_types.contains(kind) {
-        crate::analyzers::symbol_extraction::extract_function_name(node, source)
+        crate::analyzers::symbol_extraction::extract_function_name(node, source.as_bytes())
     } else {
         None
     };
@@ -398,7 +386,7 @@ impl super::CapabilityMapper {
             record_ast_kind_node(
                 node.kind(),
                 &node,
-                source.as_bytes(),
+                &source,
                 &plan.required,
                 &plan.call_types,
                 &mut cache,
@@ -703,8 +691,9 @@ impl super::CapabilityMapper {
             .match_indexes()
             .raw_content_regex_index
             .find_matches_detailed(bytes, &file_type, false);
-        let hex_matched_traits =
-            (!text.hex_match_index.is_empty()).then(|| text.hex_match_index.find_matches(bytes));
+        let hex_matched_traits = (!text.hex_match_index.is_empty()
+            && self.has_hex_traits(file_type))
+        .then(|| text.hex_match_index.find_matches(bytes));
         Some(ByteSweeps {
             file_type,
             raw_regex_hits,
@@ -814,7 +803,7 @@ impl super::CapabilityMapper {
                 self.match_indexes()
                     .raw_content_regex_index
                     .find_matches_detailed(binary_data, &file_type, record_offsets),
-                (!text.hex_match_index.is_empty())
+                (!text.hex_match_index.is_empty() && self.has_hex_traits(file_type))
                     .then(|| text.hex_match_index.find_matches(binary_data)),
                 None,
             ),
@@ -1001,11 +990,12 @@ impl super::CapabilityMapper {
         }
 
         let literal_candidates = text.literal_match_index.find_candidates(report);
-        let hex_matched_traits = if text.hex_match_index.is_empty() {
-            None
-        } else {
-            Some(text.hex_match_index.find_matches(binary_data))
-        };
+        let hex_matched_traits =
+            if text.hex_match_index.is_empty() || !self.has_hex_traits(file_type) {
+                None
+            } else {
+                Some(text.hex_match_index.find_matches(binary_data))
+            };
         let file_signatures = OnceLock::new();
         let eval_bits = OnceLock::new();
         let file_caches = crate::composite_rules::context::FileEvalCaches::default();
@@ -1752,25 +1742,27 @@ impl super::CapabilityMapper {
                 FxHashMap::default()
             };
 
-        let eval_chunk = |trait_ctx: &mut _, chunk: &[usize]| -> Vec<Finding> {
-            chunk
-                .iter()
-                .filter_map(|&idx| {
-                    if let Some(found) = precomputed.get(&idx) {
-                        return found.clone();
+        let eval_chunk_into = |trait_ctx: &mut _, chunk: &[usize], out: &mut Vec<Finding>| {
+            for &idx in chunk {
+                if let Some(found) = precomputed.get(&idx) {
+                    if let Some(f) = found {
+                        out.push(f.clone());
                     }
-                    self.eval_one_trait(
-                        trait_ctx,
-                        idx,
-                        cache,
-                        eval_flags,
-                        dependent_only,
-                        use_string_prefilters,
-                        is_raw_text,
-                        base_cached_evidence,
-                    )
-                })
-                .collect::<Vec<_>>()
+                    continue;
+                }
+                if let Some(f) = self.eval_one_trait(
+                    trait_ctx,
+                    idx,
+                    cache,
+                    eval_flags,
+                    dependent_only,
+                    use_string_prefilters,
+                    is_raw_text,
+                    base_cached_evidence,
+                ) {
+                    out.push(f);
+                }
+            }
         };
         let eval_parallel = |indices: &[usize]| -> Vec<Finding> {
             indices
@@ -1781,7 +1773,9 @@ impl super::CapabilityMapper {
                 .with_max_len(1)
                 .flat_map_iter(|chunk| {
                     let mut trait_ctx = ctx.clone();
-                    eval_chunk(&mut trait_ctx, chunk)
+                    let mut out = Vec::new();
+                    eval_chunk_into(&mut trait_ctx, chunk, &mut out);
+                    out
                 })
                 .collect()
         };
@@ -1800,7 +1794,7 @@ impl super::CapabilityMapper {
             let mut remaining = indices;
             while !remaining.is_empty() {
                 let (chunk, rest) = remaining.split_at(remaining.len().min(trait_chunk));
-                findings.extend(eval_chunk(&mut trait_ctx, chunk));
+                eval_chunk_into(&mut trait_ctx, chunk, &mut findings);
                 remaining = rest;
                 if !remaining.is_empty() && crate::rayon_nest::inner_work_parallel() {
                     findings.extend(eval_parallel(remaining));

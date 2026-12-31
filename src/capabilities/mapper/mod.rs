@@ -367,6 +367,8 @@ impl DependentTraitRefIndex {
 pub(super) struct CompositeTypeLists {
     pub(super) positive: Vec<u32>,
     pub(super) negative: Vec<u32>,
+    pub(super) positive_bits: super::indexes::TraitBitSet,
+    pub(super) negative_bits: super::indexes::TraitBitSet,
     // Container passes must keep file-local legs separate from pooled member legs.
     local: Vec<u32>,
     pooled_positive: Vec<u32>,
@@ -1162,7 +1164,12 @@ impl CapabilityMapper {
         if let Some(hit) = self.composite_worklists.read().get(&file_type) {
             return Arc::clone(hit);
         }
-        let mut lists = CompositeTypeLists::default();
+        let count = self.rules.composite_count();
+        let mut lists = CompositeTypeLists {
+            positive_bits: super::indexes::TraitBitSet::with_capacity(count),
+            negative_bits: super::indexes::TraitBitSet::with_capacity(count),
+            ..CompositeTypeLists::default()
+        };
         for (i, rule) in self.rules.loaded_composites() {
             if !crate::composite_rules::platforms_intersect(&rule.platforms, &self.platforms) {
                 continue;
@@ -1180,8 +1187,10 @@ impl CapabilityMapper {
             let negative = rule.has_negative_conditions();
             if negative {
                 lists.negative.push(idx);
+                lists.negative_bits.insert(i);
             } else {
                 lists.positive.push(idx);
+                lists.positive_bits.insert(i);
             }
             if matches!(
                 rule.effective_scope(),
@@ -1511,10 +1520,28 @@ impl CapabilityMapper {
             RuleFileType::Whl,
             RuleFileType::PythonSdist,
         ];
+        // Build per-type text/symbol/literal/hex indexes for the 8 core
+        // package-ecosystem file types BEFORE `all_text_indexes()` so
+        // `text_indexes(ft)` serves each core language its own compact,
+        // language-scoped automata instead of falling back to the all-corpus
+        // (PE/ELF/Mach-O/Java/PHP/PowerShell) indexes.
+        const CORE_TEXT_INDEX_TYPES: &[RuleFileType] = &[
+            RuleFileType::Go,
+            RuleFileType::Rust,
+            RuleFileType::JavaScript,
+            RuleFileType::TypeScript,
+            RuleFileType::Python,
+            RuleFileType::Shell,
+            RuleFileType::Json,
+            RuleFileType::Yaml,
+        ];
         rayon::join(
             || {
                 rayon::join(
                     || {
+                        CORE_TEXT_INDEX_TYPES.par_iter().for_each(|&ft| {
+                            let _ = self.text_indexes(ft);
+                        });
                         let _ = self.all_text_indexes();
                     },
                     || {
@@ -1533,6 +1560,121 @@ impl CapabilityMapper {
                     let _ = self.composite_worklists(ft);
                     let _ = self.ast_kind_cache_plan(ft);
                 });
+                // Pre-compile tree-sitter AST queries for the core package
+                // source languages and ungated `raw`/`text` regexes that run
+                // on every matching file so the first request burst never pays
+                // cold query/Thompson-NFA compilation.
+                const AST_LANGS: &[(RuleFileType, &str)] = &[
+                    (RuleFileType::Go, "go"),
+                    (RuleFileType::Rust, "rust"),
+                    (RuleFileType::JavaScript, "javascript"),
+                    (RuleFileType::TypeScript, "typescript"),
+                    (RuleFileType::Python, "python"),
+                ];
+                const REGEX_TYPES: &[RuleFileType] = &[
+                    RuleFileType::All,
+                    RuleFileType::Go,
+                    RuleFileType::Rust,
+                    RuleFileType::JavaScript,
+                    RuleFileType::TypeScript,
+                    RuleFileType::Python,
+                    RuleFileType::Json,
+                    RuleFileType::Yaml,
+                ];
+                rayon::join(
+                    || {
+                        AST_LANGS.par_iter().for_each(|&(ft, lang_name)| {
+                            let queries: Vec<&str> = indexes
+                                .trait_index
+                                .applicable(&ft)
+                                .into_indices_static()
+                                .filter_map(|idx| {
+                                    let t = self.rules.trait_def(idx);
+                                    if !crate::composite_rules::platforms_intersect(
+                                        &t.platforms,
+                                        &self.platforms,
+                                    ) {
+                                        return None;
+                                    }
+                                    match &t.r#if {
+                                        crate::composite_rules::Condition::TreeSitter(q) => {
+                                            q.query.as_deref()
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                                .collect();
+                            crate::composite_rules::evaluators::warm_ast_queries(
+                                ft, lang_name, &queries,
+                            );
+                        });
+                    },
+                    || {
+                        let mut raw_patterns: Vec<(&str, bool)> = Vec::new();
+                        let mut str_patterns: Vec<(&str, bool)> = Vec::new();
+                        for (_, t) in self.rules.loaded_traits() {
+                            if !crate::composite_rules::platforms_intersect(
+                                &t.platforms,
+                                &self.platforms,
+                            ) || !t.r#for.iter().any(|ft| REGEX_TYPES.contains(ft))
+                            {
+                                continue;
+                            }
+                            match &t.r#if {
+                                crate::composite_rules::Condition::Raw(q) => {
+                                    if let Some(r) = q.regex.as_deref() {
+                                        raw_patterns.push((r, q.case_insensitive));
+                                    }
+                                }
+                                crate::composite_rules::Condition::Text(q) => {
+                                    if let Some(r) = q.regex.as_deref() {
+                                        raw_patterns.push((r, q.case_insensitive));
+                                    }
+                                }
+                                crate::composite_rules::Condition::Symbol(q) => {
+                                    if let Some(r) = q.regex.as_deref() {
+                                        str_patterns.push((r, false));
+                                    }
+                                }
+                                crate::composite_rules::Condition::Comment(q) => {
+                                    if let Some(r) = q.regex.as_deref() {
+                                        str_patterns.push((r, q.case_insensitive));
+                                    }
+                                }
+                                crate::composite_rules::Condition::Literal(q) => {
+                                    if let Some(r) = q.regex.as_deref() {
+                                        str_patterns.push((r, q.case_insensitive));
+                                    }
+                                }
+                                crate::composite_rules::Condition::Encoded(q) => {
+                                    if let Some(r) = q.regex.as_deref() {
+                                        str_patterns.push((r, q.case_insensitive));
+                                    }
+                                }
+                                crate::composite_rules::Condition::Path(q) => {
+                                    if let Some(r) = q.regex.as_deref() {
+                                        str_patterns.push((r, q.case_insensitive));
+                                    }
+                                }
+                                crate::composite_rules::Condition::Kv(q) => {
+                                    if let Some(r) = q.regex.as_deref() {
+                                        str_patterns.push((r, q.case_insensitive));
+                                    }
+                                }
+                                crate::composite_rules::Condition::TreeSitter(q) => {
+                                    if let Some(r) = q.regex.as_deref() {
+                                        str_patterns.push((r, q.case_insensitive));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Warm byte-mode raw/text engines first so shared engines
+                        // are already populated when `warm_str_regexes` wraps them.
+                        crate::composite_rules::evaluators::warm_raw_regexes(&raw_patterns);
+                        crate::composite_rules::condition::warm_str_regexes(&str_patterns);
+                    },
+                );
             },
         );
     }

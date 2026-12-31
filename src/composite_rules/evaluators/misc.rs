@@ -281,8 +281,17 @@ fn member_relative_tail(path: &str) -> Option<&str> {
 /// [`TraitDefinition::constrains_whole_file`] for the case where it is not
 /// enough on its own.
 pub(crate) fn fragment_host_path(path: &str) -> Option<&str> {
-    path.split_once(crate::types::file_analysis::ENCODING_DELIMITER)
-        .map(|(host, _)| host)
+    let bytes = path.as_bytes();
+    // `ENCODING_DELIMITER` is "##"; reject the 99.9% of paths with no '#'
+    // using SIMD `memchr` instead of constructing a Two-Way `StrSearcher`.
+    let mut i = memchr::memchr(b'#', bytes)?;
+    loop {
+        if bytes.get(i + 1) == Some(&b'#') {
+            return Some(&path[..i]);
+        }
+        let next = memchr::memchr(b'#', &bytes[i + 1..])?;
+        i += 1 + next;
+    }
 }
 
 /// Evaluate a `type: path` condition against the file path. Matches the full

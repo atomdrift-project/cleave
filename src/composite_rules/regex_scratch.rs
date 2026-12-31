@@ -255,6 +255,19 @@ fn global_take(id: u64) -> Option<Box<Entry>> {
     entry
 }
 
+/// Maximum byte size of a single cache eligible for the secondary per-thread
+/// small-cache ring. Large DFA caches (`> 128 KiB`) still demote immediately
+/// to the global pool on regex switch so they can never be pinned across
+/// threads.
+const SMALL_HOT_MAX_ENTRY_BYTES: usize = 128 * 1024;
+
+/// Maximum aggregate bytes retained in one thread's secondary small-cache ring
+/// (`16 threads × 1 MiB = 16 MiB`, ~6% of the 256 MiB global budget).
+const SMALL_HOT_MAX_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// Maximum entries retained in one thread's secondary small-cache ring.
+const SMALL_HOT_MAX_ENTRIES: usize = 32;
+
 /// Drop parked caches and this thread's hot cache for `id`, releasing their
 /// bytes. Called when the
 /// engine that owns `id` is dropped: without this, a regex evicted from its
@@ -272,18 +285,26 @@ pub(crate) fn forget(id: u64) {
         .map_or(0, |stack| stack.iter().map(|e| e.size).sum::<usize>());
     // Engine owners can also be destroyed during TLS teardown, after HOT
     // itself has gone away. try_with keeps that cleanup order harmless.
-    let hot = HOT
+    let hot_freed = HOT
         .try_with(|slot| {
             let mut slot = slot.try_borrow_mut().ok()?;
-            if slot.id == id {
-                slot.entry.take()
-            } else {
-                None
+            let mut freed = 0usize;
+            if slot.id == id
+                && let Some(entry) = slot.entry.take()
+            {
+                freed += entry.size;
             }
+            if let Some(pos) = slot.small.iter().position(|(k, _)| *k == id) {
+                let (_, entry) = slot.small.swap_remove(pos);
+                slot.small_bytes = slot.small_bytes.saturating_sub(entry.size);
+                freed += entry.size;
+            }
+            Some(freed)
         })
         .ok()
-        .flatten();
-    release_cached(parked_bytes + hot.as_ref().map_or(0, |entry| entry.size));
+        .flatten()
+        .unwrap_or(0);
+    release_cached(parked_bytes + hot_freed);
 }
 
 /// Park an already-reserved cache for other threads. The byte budget was
@@ -372,21 +393,55 @@ pub(crate) fn usage() -> (usize, usize) {
     (CACHED_BYTES.load(Ordering::Acquire), global_budget_bytes())
 }
 
-/// This thread's most recent (regex id, cache): repeat searches with one
-/// regex — the overwhelmingly common pattern in trait evaluation — never
-/// touch a lock.
+/// This thread's most recent (regex id, cache) plus a byte-capped ring of
+/// recent small caches (`<= 32 KiB`, total `<= 512 KiB/thread`): repeat
+/// searches and hot small regexes across traits/symbols stay lock-free without
+/// pinning large DFA caches out of the shared global budget.
 struct HotSlot {
     id: u64,
     entry: Option<Box<Entry>>,
+    small: Vec<(u64, Box<Entry>)>,
+    small_bytes: usize,
+}
+
+impl HotSlot {
+    /// Demote `(id, entry)` into the small-cache ring if it fits the per-entry
+    /// cap; returns any entries evicted (or `(id, entry)` itself if too large)
+    /// for the caller to park in the global pool outside the TLS borrow.
+    fn demote_into_small(
+        &mut self,
+        id: u64,
+        entry: Box<Entry>,
+    ) -> smallvec::SmallVec<[(u64, Box<Entry>); 2]> {
+        let mut to_park = smallvec::SmallVec::new();
+        if entry.size > SMALL_HOT_MAX_ENTRY_BYTES || self.small.iter().any(|(k, _)| *k == id) {
+            to_park.push((id, entry));
+            return to_park;
+        }
+        while !self.small.is_empty()
+            && (self.small.len() >= SMALL_HOT_MAX_ENTRIES
+                || self.small_bytes + entry.size > SMALL_HOT_MAX_TOTAL_BYTES)
+        {
+            let (ev_id, ev_entry) = self.small.remove(0);
+            self.small_bytes = self.small_bytes.saturating_sub(ev_entry.size);
+            to_park.push((ev_id, ev_entry));
+        }
+        self.small_bytes += entry.size;
+        self.small.push((id, entry));
+        to_park
+    }
 }
 
 impl Drop for HotSlot {
     fn drop(&mut self) {
         // TLS destruction frees the cache too. Leaving its reservation behind
         // eventually fills the pool with phantom bytes as workers come and go.
-        if let Some(entry) = self.entry.take() {
-            release_cached(entry.size);
+        let mut freed = self.entry.take().map_or(0, |entry| entry.size);
+        for (_, entry) in self.small.drain(..) {
+            freed += entry.size;
         }
+        self.small_bytes = 0;
+        release_cached(freed);
     }
 }
 
@@ -395,6 +450,8 @@ thread_local! {
         RefCell::new(HotSlot {
             id: u64::MAX,
             entry: None,
+            small: Vec::new(),
+            small_bytes: 0,
         })
     };
 }
@@ -422,12 +479,38 @@ fn with_cache_inner<R>(
     batch: bool,
     f: impl FnOnce(&mut meta::Cache) -> R,
 ) -> R {
-    // Fast path: repeat use of this thread's most recent regex.
-    let hot = HOT.with(|h| {
+    // Fast path: repeat use of this thread's most recent regex, or a hit in
+    // this thread's byte-capped small-cache ring.
+    let (local_hit, to_park) = HOT.with(|h| {
         let mut h = h.borrow_mut();
-        if h.id == id { h.entry.take() } else { None }
+        if h.id == id
+            && let Some(entry) = h.entry.take()
+        {
+            return (Some(entry), smallvec::SmallVec::new());
+        }
+        if let Some(pos) = h.small.iter().position(|(k, _)| *k == id) {
+            let (_, entry) = h.small.remove(pos);
+            h.small_bytes = h.small_bytes.saturating_sub(entry.size);
+            let prev = h.entry.take().map(|e| (h.id, e));
+            h.id = id;
+            let evicted = match prev {
+                Some((prev_id, prev_entry)) => h.demote_into_small(prev_id, prev_entry),
+                None => smallvec::SmallVec::new(),
+            };
+            return (Some(entry), evicted);
+        }
+        let prev = h.entry.take().map(|e| (h.id, e));
+        h.id = id;
+        let evicted = match prev {
+            Some((prev_id, prev_entry)) => h.demote_into_small(prev_id, prev_entry),
+            None => smallvec::SmallVec::new(),
+        };
+        (None, evicted)
     });
-    if let Some(mut entry) = hot {
+    for (ev_id, ev_entry) in to_park {
+        global_park(ev_id, ev_entry);
+    }
+    if let Some(mut entry) = local_hit {
         let mut reservation = CheckoutReservation {
             bytes: entry.size,
             counter: &CACHED_BYTES,
@@ -437,17 +520,8 @@ fn with_cache_inner<R>(
         finish(id, entry, true, batch);
         return result;
     }
-    // Slow path: demote the current hot cache to the global pool, then steal
-    // or create one for this id.
-    let stolen = HOT.with(|h| {
-        let mut h = h.borrow_mut();
-        if let Some(prev) = h.entry.take() {
-            let prev_id = h.id;
-            global_park(prev_id, prev);
-        }
-        h.id = id;
-        global_take(id)
-    });
+    // Slow path: steal from the global pool or create a fresh cache.
+    let stolen = global_take(id);
     let was_reserved = stolen.is_some();
     let mut entry = stolen.unwrap_or_else(|| {
         BUILT.fetch_add(1, Ordering::Relaxed);
@@ -603,14 +677,24 @@ mod tests {
             assert!(hot.entry.as_ref().unwrap().size > 0);
             hot.id
         });
-        // Switching engines parks the original cache for later reuse.
-        with_cache(next_regex_id(), &engine("literal"), |_| {});
+        // Switching through enough distinct regexes evicts the original cache
+        // out of the per-thread small ring into the global shard for reuse.
+        let filler = engine("literal");
+        let mut fids = Vec::with_capacity(SMALL_HOT_MAX_ENTRIES + 1);
+        for _ in 0..=SMALL_HOT_MAX_ENTRIES {
+            let fid = next_regex_id();
+            with_cache(fid, &filler, |_| {});
+            fids.push(fid);
+        }
         assert!(lock(shard_for(id)).contains(&id));
         drop(re);
         assert!(
             !lock(shard_for(id)).contains(&id),
             "the dead engine's ID can never retrieve this parked cache",
         );
+        for fid in fids {
+            forget(fid);
+        }
     }
 
     #[test]
@@ -672,9 +756,21 @@ mod tests {
         assert!(with_cache(ida, &a, |c| a
             .search_half_with(c, &regex_automata::Input::new("fooy"))
             .is_some()));
-        // After the switches at least one demoted cache is parked for
-        // stealing (this thread's hot slot holds `ida`; `idb` was demoted).
+        // Switching through more than SMALL_HOT_MAX_ENTRIES distinct regexes
+        // evicts `idb` from the thread-local small ring into the global pool.
+        let filler = engine("baz[0-9]+");
+        let mut fids = Vec::with_capacity(SMALL_HOT_MAX_ENTRIES + 1);
+        for _ in 0..=SMALL_HOT_MAX_ENTRIES {
+            let fid = next_regex_id();
+            with_cache(fid, &filler, |c| {
+                let _ = filler.search_half_with(c, &regex_automata::Input::new("baz1"));
+            });
+            fids.push(fid);
+        }
         assert!(global_take(idb).is_some());
+        for fid in fids {
+            forget(fid);
+        }
     }
 
     #[test]

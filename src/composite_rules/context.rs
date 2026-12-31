@@ -375,6 +375,31 @@ impl JoinedTexts {
 pub(crate) struct JoinedTextCaches {
     function_names: OnceLock<Option<JoinedTexts>>,
     string_values: OnceLock<Option<JoinedTexts>>,
+    non_ascii_bytes: OnceLock<[u64; 2]>,
+}
+
+/// Bitset of all bytes `>= 0x80` occurring in `data` (bit `b - 0x80`).
+/// Fast-skips 8 ASCII bytes per word on predominantly ASCII source files.
+pub(crate) fn compute_non_ascii_byte_mask(data: &[u8]) -> [u64; 2] {
+    let mut mask = [0u64; 2];
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        if (u64::from_ne_bytes(chunk) & 0x8080_8080_8080_8080) != 0 {
+            for b in chunk {
+                if b >= 0x80 {
+                    let idx = usize::from(b - 0x80);
+                    mask[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+        }
+    }
+    for &b in remainder {
+        if b >= 0x80 {
+            let idx = usize::from(b - 0x80);
+            mask[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+    mask
 }
 
 /// Per-file lazy caches shared by every [`EvaluationContext`] built for one
@@ -774,6 +799,15 @@ impl<'a> EvaluationContext<'a> {
             .get_or_init(|| JoinedTexts::of(strings.iter().map(|s| s.value.as_str())))
             .as_ref()
             .filter(|joined| joined.len() == strings.len())
+    }
+
+    /// Bitset of all non-ASCII bytes (`0x80..=0xFF`) present in `binary_data`,
+    /// computed once per file and shared across contexts.
+    pub(crate) fn non_ascii_byte_mask(&self) -> [u64; 2] {
+        *self
+            .joined_texts
+            .non_ascii_bytes
+            .get_or_init(|| compute_non_ascii_byte_mask(self.binary_data))
     }
 
     /// The byte offset each line of `binary_data` starts at, built on first

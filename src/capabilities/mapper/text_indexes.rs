@@ -71,6 +71,23 @@ impl CapabilityMapper {
         ))
     }
 
+    /// Whether any trait applicable to `file_type` (independent or dependent)
+    /// is gated by `HexMatchIndex`. Skips whole-file binary hex AC sweeps on
+    /// text/source formats that fell back to `all_text_indexes()`.
+    pub(super) fn has_hex_traits(&self, file_type: RuleFileType) -> bool {
+        self.trait_worklist(file_type, false)
+            .hex_gated
+            .words()
+            .iter()
+            .any(|&w| w != 0)
+            || self
+                .trait_worklist(file_type, true)
+                .hex_gated
+                .words()
+                .iter()
+                .any(|&w| w != 0)
+    }
+
     /// Build the string and symbol indexes that evaluating a file of
     /// `file_type` (a report label, such as `elf`) reads, if nothing has yet.
     ///

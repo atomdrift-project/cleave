@@ -88,8 +88,9 @@ pub(super) const MAX_ATOM_OFFSETS: usize = 2048;
 const BYTES_PER_ATOM_OFFSET: usize = 1024;
 
 pub(super) struct OffsetRecorder {
-    pub(super) map: FxHashMap<usize, Vec<u32>>,
-    pub(super) overflowed: FxHashSet<usize>,
+    /// `Some(offsets)` holds recorded atom starts; `None` marks an overflowed
+    /// trait so both states live in one hash lookup instead of two tables.
+    pub(super) map: FxHashMap<usize, Option<Vec<u32>>>,
     /// Offsets a trait may hold before it is dropped.
     cap: usize,
 }
@@ -104,7 +105,6 @@ impl OffsetRecorder {
     pub(super) fn with_cap(cap: usize) -> Self {
         Self {
             map: FxHashMap::default(),
-            overflowed: FxHashSet::default(),
             cap,
         }
     }
@@ -127,44 +127,77 @@ impl OffsetRecorder {
     /// Record `offset` for `trait_idx`. Returns `true` if `trait_idx` is now
     /// overflowed and no longer accepts offsets.
     pub(super) fn hit(&mut self, trait_idx: usize, offset: u32) -> bool {
-        if self.overflowed.contains(&trait_idx) {
+        let slot = self
+            .map
+            .entry(trait_idx)
+            .or_insert_with(|| Some(Vec::new()));
+        let Some(offsets) = slot.as_mut() else {
             return true;
-        }
-        let entry = self.map.entry(trait_idx).or_default();
-        if entry.last() == Some(&offset) {
+        };
+        if offsets.last() == Some(&offset) {
             return false;
         }
-        if entry.len() >= self.cap {
-            self.map.remove(&trait_idx);
-            self.overflowed.insert(trait_idx);
+        if offsets.len() >= self.cap {
+            *slot = None;
             return true;
         }
-        entry.push(offset);
+        offsets.push(offset);
         false
     }
 
     /// Take what `pass` recorded as if it had recorded here, after
     /// everything this holds.
     pub(super) fn absorb(&mut self, pass: Self) {
-        for (trait_idx, offsets) in pass.map {
-            for offset in offsets {
-                if self.hit(trait_idx, offset) {
-                    break;
+        use std::collections::hash_map::Entry;
+        for (trait_idx, incoming) in pass.map {
+            let Some(offsets) = incoming else {
+                self.map.insert(trait_idx, None);
+                continue;
+            };
+            if offsets.is_empty() {
+                continue;
+            }
+            match self.map.entry(trait_idx) {
+                Entry::Vacant(v) => {
+                    if offsets.len() > self.cap {
+                        v.insert(None);
+                    } else {
+                        v.insert(Some(offsets));
+                    }
+                }
+                Entry::Occupied(mut o) => {
+                    let Some(existing) = o.get_mut().as_mut() else {
+                        continue;
+                    };
+                    let mut overflowed = false;
+                    for offset in offsets {
+                        if existing.last() == Some(&offset) {
+                            continue;
+                        }
+                        if existing.len() >= self.cap {
+                            overflowed = true;
+                            break;
+                        }
+                        existing.push(offset);
+                    }
+                    if overflowed {
+                        *o.get_mut() = None;
+                    }
                 }
             }
         }
-        for trait_idx in pass.overflowed {
-            self.map.remove(&trait_idx);
-            self.overflowed.insert(trait_idx);
-        }
     }
 
-    pub(super) fn finish(mut self) -> FxHashMap<usize, Vec<u32>> {
-        for v in self.map.values_mut() {
-            v.sort_unstable();
-            v.dedup();
+    pub(super) fn finish(self) -> FxHashMap<usize, Vec<u32>> {
+        let mut out = FxHashMap::with_capacity_and_hasher(self.map.len(), Default::default());
+        for (trait_idx, slot) in self.map {
+            if let Some(mut v) = slot {
+                v.sort_unstable();
+                v.dedup();
+                out.insert(trait_idx, v);
+            }
         }
-        self.map
+        out
     }
 }
 

@@ -1327,23 +1327,41 @@ impl<'a: 'scope, 's, 'scope> MemberWindow<'a, 's, 'scope> {
         // analysis finds, and every one of them is in hand: read after the
         // members, a bundle's 357 Go files were 0.4 s between its last
         // member and its report.
-        let go_context = std::thread::scope(|threads| {
-            let beside = (!go.sources.is_empty() && crate::rayon_nest::inner_work_parallel())
-                .then(|| {
-                    std::thread::Builder::new()
+        // Run `go.context()` beside the final flush on the *current* Rayon pool
+        // via `rayon::join` when on a dedicated per-request pool, avoiding both
+        // a serial tail after `rolling.wait` and a standalone OS thread whose
+        // `par_iter` would spill onto the global pool and oversubscribe sibling
+        // server lanes.
+        let go_context = if !go.sources.is_empty() && crate::rayon_nest::inner_work_parallel() {
+            if crate::rayon_nest::on_dedicated_pool() {
+                let ((), ctx) = rayon::join(
+                    || {
+                        self.flush(true);
+                    },
+                    || go.context(),
+                );
+                self.rolling.wait(|state| state.windows == 0);
+                Some(ctx)
+            } else {
+                std::thread::scope(|threads| {
+                    let beside = std::thread::Builder::new()
                         .name("go-context".into())
                         .spawn_scoped(threads, || go.context())
-                        .ok()
+                        .ok();
+                    self.flush(true);
+                    self.rolling.wait(|state| state.windows == 0);
+                    beside.map(|context| {
+                        context
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
                 })
-                .flatten();
+            }
+        } else {
             self.flush(true);
             self.rolling.wait(|state| state.windows == 0);
-            beside.map(|context| {
-                context
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-        });
+            None
+        };
         let mut folded = std::mem::take(&mut self.rolling.state.lock().folded);
         folded.push(((self.acc_from, false), self.acc));
         // In archive order: what was folded here before a window on the

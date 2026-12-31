@@ -48,5 +48,19 @@ pub(super) fn compile_missing(
         missing.par_iter().for_each(|q| {
             cached_ast_query(lang, file_type, q);
         });
+    } else if let Some(&q) = missing.first() {
+        cached_ast_query(lang, file_type, q);
+    }
+}
+
+/// Pre-compile all AST queries for a language into `QUERY_CACHE` across the
+/// rayon pool during server startup so the first request of that language never
+/// pays cold tree-sitter query compilation.
+pub(crate) fn warm_ast_queries(file_type: FileType, language_name: &str, query_strs: &[&str]) {
+    if query_strs.is_empty() {
+        return;
+    }
+    if let Ok((lang, _)) = filefacts::compile_source_query(language_name, "(_)") {
+        compile_missing(&lang, file_type, query_strs);
     }
 }

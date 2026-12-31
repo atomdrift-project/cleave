@@ -401,17 +401,12 @@ mod tests {
                     content.escape_ascii()
                 );
                 assert_eq!(got.map, want.map, "{}", content.escape_ascii());
-                assert_eq!(
-                    got.overflowed,
-                    want.overflowed,
-                    "{}",
-                    content.escape_ascii()
-                );
             }
-            dropped += want.overflowed.len();
+            dropped += want.map.values().filter(|v| v.is_none()).count();
             kept += want
                 .map
                 .values()
+                .flatten()
                 .filter(|offsets| offsets.len() > MAX_ATOM_OFFSETS / 2)
                 .count();
         }

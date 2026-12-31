@@ -173,46 +173,61 @@ impl Requirement {
 impl Signature {
     fn mark_grams(bits: &mut [u64; 1024], bytes: &[u8]) {
         const ZERO_SKIP_CHUNK: usize = 4096;
-        let mark = |bits: &mut [u64; 1024], id: u16| {
+        #[inline(always)]
+        fn mark(bits: &mut [u64; 1024], id: u16) {
             let i = usize::from(id);
-            bits[i >> 6] |= 1 << (i & 63);
-        };
+            bits[(i >> 6) & 1023] |= 1_u64 << (i & 63);
+        }
         let Some(&first) = bytes.first() else {
             return;
         };
+        let mut low = [bits[0], bits[1], bits[2], bits[3]];
         let mut a = first.to_ascii_lowercase();
-        mark(bits, u16::from(a));
+        low[usize::from(a >> 6)] |= 1_u64 << (a & 63);
         let Some(&second) = bytes.get(1) else {
+            bits[0..4].copy_from_slice(&low);
             return;
         };
         let mut b = second.to_ascii_lowercase();
-        mark(bits, u16::from(b));
-        mark(bits, pair(a, b));
+        low[usize::from(b >> 6)] |= 1_u64 << (b & 63);
+        let mut a251 = u16::from(a).wrapping_mul(251);
+        let mut b251 = u16::from(b).wrapping_mul(251);
+        mark(bits, (a251.wrapping_add(u16::from(b))) ^ 0xabcd);
         let rest = &bytes[2..];
         for chunk in rest.chunks(ZERO_SKIP_CHUNK) {
             // Fast-path all-zero runs (e.g. unbacked sparse snapshots): an
             // all-zero block of length >= 3 only contributes boundary grams
             // into 0 plus (0), (0,0), (0,0,0), leaving (a, b) = (0, 0).
             if chunk.len() >= 3 && chunk.iter().all(|&byte| byte == 0) {
+                low[0] |= 1;
+                mark(bits, b251 ^ 0xabcd);
+                mark(bits, a251.wrapping_mul(251).wrapping_add(b251));
+                mark(bits, 0xabcd);
+                mark(bits, b251.wrapping_mul(251));
                 mark(bits, 0);
-                mark(bits, pair(b, 0));
-                mark(bits, trigram(a, b, 0));
-                mark(bits, pair(0, 0));
-                mark(bits, trigram(b, 0, 0));
-                mark(bits, trigram(0, 0, 0));
                 a = 0;
                 b = 0;
+                a251 = 0;
+                b251 = 0;
                 continue;
             }
             for &raw_c in chunk {
                 let c = raw_c.to_ascii_lowercase();
-                mark(bits, u16::from(c));
-                mark(bits, pair(b, c));
-                mark(bits, trigram(a, b, c));
+                low[usize::from(c >> 6)] |= 1_u64 << (c & 63);
+                let cu = u16::from(c);
+                let p = b251.wrapping_add(cu);
+                mark(bits, p ^ 0xabcd);
+                mark(bits, a251.wrapping_mul(251).wrapping_add(p));
                 a = b;
                 b = c;
+                a251 = b251;
+                b251 = cu.wrapping_mul(251);
             }
         }
+        for i in 0..4 {
+            bits[i] |= low[i];
+        }
+        let _ = (a, b);
     }
 
     fn add_text(&mut self, bytes: &[u8]) {

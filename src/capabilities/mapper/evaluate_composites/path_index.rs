@@ -108,7 +108,30 @@ impl PathTraitIndex {
         let mut slots: [rustc_hash::FxHashMap<String, usize>; 2] = Default::default();
         let mut atom_to_traits: [Vec<Vec<u32>>; 2] = [Vec::new(), Vec::new()];
         for (ti, pt) in traits.iter().enumerate() {
-            if pt.exact.is_some() || pt.substr.is_some() || pt.regex.is_none() {
+            if let Some(needle) = pt.exact.as_deref().or(pt.substr.as_deref()) {
+                // Scoped targets (basename / dirname) are substrings of the
+                // full entry name, so an ASCII atom match on the full entry
+                // name is a sound superset for both exact and substr path
+                // traits. Non-ASCII literals stay ungated to preserve full
+                // Unicode case-folding semantics.
+                if !needle.is_empty() && needle.is_ascii() {
+                    gated[ti] = true;
+                    let k = usize::from(pt.case_insensitive);
+                    let key = if pt.case_insensitive {
+                        needle.to_ascii_lowercase()
+                    } else {
+                        needle.to_owned()
+                    };
+                    let slot = *slots[k].entry(key.clone()).or_insert_with(|| {
+                        patterns[k].push(key);
+                        atom_to_traits[k].push(Vec::new());
+                        patterns[k].len() - 1
+                    });
+                    atom_to_traits[k][slot].push(ti as u32);
+                }
+                continue;
+            }
+            if pt.regex.is_none() {
                 continue;
             }
             let Condition::Path(PathQuery {

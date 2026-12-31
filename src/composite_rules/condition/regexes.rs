@@ -9,6 +9,10 @@ impl Engine {
         Engine {
             re,
             id: super::super::regex_scratch::next_regex_id(),
+            min_len: 0,
+            window_shape: None,
+            minified_delim: None,
+            window_atoms: std::sync::OnceLock::new(),
             run: None,
         }
     }
@@ -16,6 +20,9 @@ impl Engine {
     /// An engine for the pattern `hir` was parsed to, which `re` compiles.
     fn of_hir(re: regex_automata::meta::Regex, hir: &regex_syntax::hir::Hir) -> Engine {
         let mut engine = Engine::new(re);
+        engine.min_len = hir.properties().minimum_len().unwrap_or(0);
+        engine.window_shape = Some(super::super::evaluators::window_shape_of_hir(hir));
+        engine.minified_delim = super::super::evaluators::minified_delim_of_hir(hir);
         engine.run = class_run::ClassRun::of(hir);
         engine
     }
@@ -86,7 +93,7 @@ impl Drop for Engine {
 #[derive(Debug)]
 pub(crate) struct TraitRegex {
     /// The one compiled engine, byte-searching in either syntax mode.
-    pub(super) engine: Arc<Engine>,
+    pub(crate) engine: Arc<Engine>,
     /// The source pattern, kept for diagnostics (`as_str` parity).
     pub(super) pattern: Box<str>,
     /// Minimum haystack length that can possibly match — shorter inputs
@@ -96,6 +103,11 @@ pub(crate) struct TraitRegex {
     /// literals, so this skips the majority of pool roundtrips). A property
     /// of the pattern, identical for both engines.
     pub(super) min_len: usize,
+    /// Required non-ASCII byte masks (`0x80..=0xFF`, bit `b - 0x80`) derived
+    /// from the pattern HIR for codepoint-mode engines. When `Some((lead, tail))`,
+    /// every match must contain at least one byte in `lead` (and at least one
+    /// byte in `tail` when `tail != [0, 0]`).
+    pub(crate) required_non_ascii: Option<([u64; 2], [u64; 2])>,
 }
 
 /// Shared meta-engine options: no onepass DFA (capture extraction only —
@@ -140,19 +152,35 @@ impl TraitRegex {
                 engine,
                 pattern: pattern.into(),
                 min_len,
+                required_non_ascii: None,
             });
         }
-        let min_len = regex_syntax::parse(pattern)
-            .ok()?
-            .properties()
-            .minimum_len()
-            .unwrap_or(0);
-        let engine = Arc::new(Engine::new(compile_codepoint(pattern)?));
+        let hir = regex_syntax::parse(pattern).ok()?;
+        let min_len = hir.properties().minimum_len().unwrap_or(0);
+        let required_non_ascii = required_non_ascii_masks(&hir);
+        let engine = Arc::new(Engine::of_hir(compile_codepoint(pattern)?, &hir));
         Some(TraitRegex {
             engine,
             pattern: pattern.into(),
             min_len,
+            required_non_ascii,
         })
+    }
+
+    /// Whether a haystack whose non-ASCII byte presence mask is `file_mask`
+    /// can possibly match this regex.
+    #[inline]
+    pub(crate) fn matches_non_ascii_mask(&self, file_mask: [u64; 2]) -> bool {
+        let Some((lead, tail)) = self.required_non_ascii else {
+            return true;
+        };
+        if (file_mask[0] & lead[0]) | (file_mask[1] & lead[1]) == 0 {
+            return false;
+        }
+        if (tail[0] | tail[1]) != 0 && (file_mask[0] & tail[0]) | (file_mask[1] & tail[1]) == 0 {
+            return false;
+        }
+        true
     }
 
     /// Heap footprint of the engine, for the byte-budgeted store.
@@ -252,6 +280,70 @@ impl TraitRegex {
         });
     }
 
+    /// Iterate non-overlapping leftmost-first matches only within `spans`
+    /// (byte ranges in `haystack`), snapping each span outward to UTF-8 char
+    /// boundaries so matches keep haystack-absolute offsets and full context.
+    pub(crate) fn for_each_find_spans<'v>(
+        &self,
+        haystack: &'v str,
+        spans: &[(usize, usize)],
+        mut f: impl FnMut(usize, &'v str) -> bool,
+    ) {
+        if haystack.len() < self.min_len
+            || !spans
+                .iter()
+                .any(|&(lo, hi)| lo < hi && hi <= haystack.len() && hi - lo >= self.min_len)
+        {
+            return;
+        }
+        let engine = &self.engine;
+        super::super::regex_scratch::with_cache(engine.id, &engine.re, |cache| {
+            let mut search_span = |lo: usize, hi: usize| -> bool {
+                if hi - lo < self.min_len {
+                    return true;
+                }
+                let input = regex_automata::Input::new(haystack).span(lo..hi);
+                let mut it = regex_automata::util::iter::Searcher::new(input);
+                loop {
+                    let m = it.advance(|input| Ok(engine.search(cache, input)));
+                    let Some(m) = m else { return true };
+                    let Some(span) = haystack.get(m.start()..m.end()) else {
+                        continue;
+                    };
+                    if !f(m.start(), span) {
+                        return false;
+                    }
+                }
+            };
+            let mut cur: Option<(usize, usize)> = None;
+            for &(raw_lo, raw_hi) in spans {
+                if raw_lo >= raw_hi || raw_hi > haystack.len() {
+                    continue;
+                }
+                let lo = haystack.floor_char_boundary(raw_lo);
+                let hi = haystack.ceil_char_boundary(raw_hi);
+                if lo >= hi {
+                    continue;
+                }
+                match cur {
+                    Some((c_lo, c_hi)) if lo <= c_hi => {
+                        cur = Some((c_lo, c_hi.max(hi)));
+                    }
+                    Some((c_lo, c_hi)) => {
+                        if !search_span(c_lo, c_hi) {
+                            return;
+                        }
+                        cur = Some((lo, hi));
+                    }
+                    None => cur = Some((lo, hi)),
+                }
+            }
+            if let Some((c_lo, c_hi)) = cur {
+                let _ = search_span(c_lo, c_hi);
+            }
+        });
+    }
+
     pub(crate) fn for_each_find_cached<'v>(
         &self,
         haystack: &'v str,
@@ -338,13 +430,29 @@ fn shared_byte_engine_with_min_len(
     let min_len = hir.properties().minimum_len().unwrap_or(0);
     // A caret in a negated character class and a literal dollar do not
     // change meaning in multiline mode. Share the byte matcher across both
-    // modes whenever the translated expression has no line anchors.
+    // modes whenever the translated expression has no line anchors, and alias
+    // the multiline key so subsequent multiline lookups hit without re-parsing.
+    let mut alias_multiline = false;
     if multiline && !hir.properties().look_set().contains_anchor_line() {
         key.2 = false;
-        let existing = ENGINES
-            .lock()
-            .peek(&key)
-            .and_then(|(weak, min_len)| Some((weak.upgrade()?, *min_len)));
+        alias_multiline = true;
+        let existing = {
+            let mut engines = ENGINES.lock();
+            if let Some((weak, cached_min)) = engines.peek(&key)
+                && let Some(engine) = weak.upgrade()
+            {
+                let cached_min = *cached_min;
+                engines.put(
+                    (Box::from(pattern), insensitive, true),
+                    (Arc::downgrade(&engine), cached_min),
+                );
+                drop(engines);
+                Some((engine, cached_min))
+            } else {
+                drop(engines);
+                None
+            }
+        };
         if let Some(existing) = existing {
             return Some(existing);
         }
@@ -355,13 +463,26 @@ fn shared_byte_engine_with_min_len(
         .ok()?;
     let engine = Arc::new(Engine::of_hir(re, &hir));
     let mut engines = ENGINES.lock();
-    if let Some(existing) = engines
-        .peek(&key)
-        .and_then(|(weak, min_len)| Some((weak.upgrade()?, *min_len)))
+    if let Some((weak, cached_min)) = engines.peek(&key)
+        && let Some(existing) = weak.upgrade()
     {
-        return Some(existing);
+        let cached_min = *cached_min;
+        if alias_multiline {
+            engines.put(
+                (Box::from(pattern), insensitive, true),
+                (Arc::downgrade(&existing), cached_min),
+            );
+        }
+        return Some((existing, cached_min));
     }
-    engines.put(key, (Arc::downgrade(&engine), min_len));
+    let weak = Arc::downgrade(&engine);
+    if alias_multiline {
+        engines.put(
+            (Box::from(pattern), insensitive, true),
+            (weak.clone(), min_len),
+        );
+    }
+    engines.put(key, (weak, min_len));
     drop(engines);
     Some((engine, min_len))
 }
@@ -475,6 +596,136 @@ pub(super) fn compile_codepoint(pattern: &str) -> Option<regex_automata::meta::R
         .configure(engine_config().utf8_empty(true))
         .build(pattern)
         .ok()
+}
+
+/// Set bit `b - 0x80` in a 128-bit mask covering bytes `0x80..=0xFF`.
+#[inline]
+fn set_non_ascii_bit(mask: &mut [u64; 2], b: u8) {
+    if b >= 0x80 {
+        let idx = usize::from(b - 0x80);
+        mask[idx >> 6] |= 1u64 << (idx & 63);
+    }
+}
+
+/// Set bits for every byte in `lo..=hi` (clamped to `>= 0x80`).
+#[inline]
+fn set_non_ascii_range(mask: &mut [u64; 2], lo: u8, hi: u8) {
+    for b in lo.max(0x80)..=hi {
+        set_non_ascii_bit(mask, b);
+    }
+}
+
+/// Compute a sound `(lead, tail)` non-ASCII byte-presence requirement for
+/// `hir`: every match of `hir` is guaranteed to contain at least one byte in
+/// `lead`, and (when `tail != [0, 0]`) also at least one byte in `tail`.
+fn required_non_ascii_masks(hir: &regex_syntax::hir::Hir) -> Option<([u64; 2], [u64; 2])> {
+    use regex_syntax::hir::{Class, Hir, HirKind};
+
+    fn score(pair: ([u64; 2], [u64; 2])) -> u32 {
+        let l = pair.0[0].count_ones() + pair.0[1].count_ones();
+        let t = if (pair.1[0] | pair.1[1]) != 0 {
+            pair.1[0].count_ones() + pair.1[1].count_ones()
+        } else {
+            128
+        };
+        l + t
+    }
+
+    fn walk(hir: &Hir) -> Option<([u64; 2], [u64; 2])> {
+        match hir.kind() {
+            HirKind::Literal(lit) => {
+                let lead_b = lit
+                    .0
+                    .iter()
+                    .copied()
+                    .find(|&b| b >= 0xC0)
+                    .or_else(|| lit.0.iter().copied().find(|&b| b >= 0x80))?;
+                let mut lead = [0u64; 2];
+                set_non_ascii_bit(&mut lead, lead_b);
+                let mut tail = [0u64; 2];
+                if let Some(tail_b) = lit
+                    .0
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&b| b >= 0x80 && b != lead_b)
+                {
+                    set_non_ascii_bit(&mut tail, tail_b);
+                }
+                Some((lead, tail))
+            }
+            HirKind::Class(Class::Unicode(c)) => {
+                if c.ranges().is_empty() || c.ranges().iter().any(|r| (r.start() as u32) < 0x80) {
+                    return None;
+                }
+                let mut lead = [0u64; 2];
+                let mut tail = [0u64; 2];
+                let mut tail_valid = true;
+                for r in c.ranges() {
+                    let mut sb = [0u8; 4];
+                    let mut eb = [0u8; 4];
+                    let s = r.start().encode_utf8(&mut sb).as_bytes();
+                    let e = r.end().encode_utf8(&mut eb).as_bytes();
+                    // UTF-8 preserves codepoint order, so lead bytes lie in s[0]..=e[0].
+                    set_non_ascii_range(&mut lead, s[0], e[0]);
+                    // When start and end share their prefix bytes (same 64-char UTF-8
+                    // block), the final continuation byte is bounded to s[last]..=e[last].
+                    if tail_valid && s.len() == e.len() && s[..s.len() - 1] == e[..e.len() - 1] {
+                        set_non_ascii_range(&mut tail, s[s.len() - 1], e[e.len() - 1]);
+                    } else {
+                        tail_valid = false;
+                    }
+                }
+                Some((lead, if tail_valid { tail } else { [0, 0] }))
+            }
+            HirKind::Class(Class::Bytes(c)) => {
+                if c.ranges().is_empty() || c.ranges().iter().any(|r| r.start() < 0x80) {
+                    return None;
+                }
+                let mut lead = [0u64; 2];
+                for r in c.ranges() {
+                    set_non_ascii_range(&mut lead, r.start(), r.end());
+                }
+                Some((lead, [0, 0]))
+            }
+            HirKind::Capture(c) => walk(&c.sub),
+            HirKind::Repetition(r) => (r.min >= 1).then(|| walk(&r.sub)).flatten(),
+            HirKind::Concat(items) => {
+                let mut best: Option<([u64; 2], [u64; 2])> = None;
+                for item in items {
+                    if let Some(cand) = walk(item)
+                        && best.is_none_or(|b| score(cand) < score(b))
+                    {
+                        best = Some(cand);
+                    }
+                }
+                best
+            }
+            HirKind::Alternation(items) => {
+                if items.is_empty() {
+                    return None;
+                }
+                let mut lead = [0u64; 2];
+                let mut tail = [0u64; 2];
+                let mut all_have_tail = true;
+                for item in items {
+                    let (l, t) = walk(item)?;
+                    lead[0] |= l[0];
+                    lead[1] |= l[1];
+                    if (t[0] | t[1]) != 0 {
+                        tail[0] |= t[0];
+                        tail[1] |= t[1];
+                    } else {
+                        all_have_tail = false;
+                    }
+                }
+                Some((lead, if all_have_tail { tail } else { [0, 0] }))
+            }
+            HirKind::Empty | HirKind::Look(_) => None,
+        }
+    }
+
+    walk(hir)
 }
 
 /// The engine of a tree-sitter `#match?` pattern, with the semantics of the
@@ -606,6 +857,33 @@ fn memo_slot_verifies_the_compiled_pattern_and_flags() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn non_ascii_mask_gates_unicode_patterns_soundly() -> anyhow::Result<()> {
+    use crate::composite_rules::context::compute_non_ascii_byte_mask;
+    use anyhow::Context;
+
+    let zw = TraitRegex::compile(r"[\u200B-\u200F]").context("zero-width")?;
+    assert!(zw.required_non_ascii.is_some());
+    // ASCII and common non-ASCII punctuation (`©`, `—`, `’`) are rejected.
+    assert!(!zw.matches_non_ascii_mask(compute_non_ascii_byte_mask(b"plain ascii")));
+    assert!(!zw.matches_non_ascii_mask(compute_non_ascii_byte_mask("© 2026 — it’s ok".as_bytes())));
+    // Actual zero-width space U+200B passes the mask.
+    assert!(zw.matches_non_ascii_mask(compute_non_ascii_byte_mask("a\u{200B}b".as_bytes())));
+
+    let cyr = TraitRegex::compile(r"\p{Cyrillic}+").context("cyrillic")?;
+    assert!(cyr.required_non_ascii.is_some());
+    assert!(!cyr.matches_non_ascii_mask(compute_non_ascii_byte_mask("© café".as_bytes())));
+    assert!(cyr.matches_non_ascii_mask(compute_non_ascii_byte_mask("привет".as_bytes())));
+
+    // Mixed ASCII/Unicode alternation or optional repetition must not filter.
+    let mixed = TraitRegex::compile(r"(?:foo|\p{Cyrillic})").context("mixed")?;
+    assert!(mixed.required_non_ascii.is_none());
+    let opt = TraitRegex::compile(r"foo\p{Cyrillic}*").context("optional")?;
+    assert!(opt.required_non_ascii.is_none());
+    Ok(())
+}
+
 pub(crate) fn cached_regex(pattern: &str) -> Option<Arc<TraitRegex>> {
     // Hottest path: this thread's own memo, no shared state touched at all.
     let slot = local_regex_slot(pattern, false);
@@ -688,6 +966,48 @@ pub(crate) fn clear_cached_regex() {
     }
 }
 
+/// Batch-compile `patterns` into [`REGEX_CACHE`] in parallel during server
+/// warmup so the first burst of requests skips cold Thompson-NFA builds.
+pub(crate) fn warm_str_regexes(patterns: &[(&str, bool)]) {
+    use rayon::prelude::*;
+    let mut unique: rustc_hash::FxHashSet<String> =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(patterns.len(), Default::default());
+    for &(pat, ci) in patterns {
+        if ci {
+            unique.insert(format!("(?i){pat}"));
+        } else {
+            unique.insert(pat.to_string());
+        }
+    }
+    let missing: Vec<String> = {
+        let Ok(cache) = REGEX_CACHE.read() else {
+            return;
+        };
+        unique
+            .into_iter()
+            .filter(|k| cache.peek(k.as_str()).is_none())
+            .collect()
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let compiled: Vec<(String, Arc<TraitRegex>, usize)> = missing
+        .into_par_iter()
+        .filter_map(|key| {
+            let arc = Arc::new(TraitRegex::compile(&key)?);
+            let size = arc.heap_bytes();
+            Some((key, arc, size))
+        })
+        .collect();
+    if let Ok(mut cache) = REGEX_CACHE.write() {
+        for (key, arc, size) in compiled {
+            if cache.peek(key.as_str()).is_none() {
+                cache.put(key, arc, size);
+            }
+        }
+    }
+}
+
 /// Resolve a `regex:` pattern through [`cached_regex`], applying the `(?i)`
 /// prefix for case-insensitivity. This is the **only** place the extracted-
 /// string path builds a `regex::Regex`: `word:`/`substr:`/`exact:` are literal
@@ -719,6 +1039,39 @@ pub(crate) fn raw_regex_pattern(pattern: &str, case_insensitive: bool) -> String
     } else {
         format!("(?m){pattern}")
     }
+}
+
+/// Resolve a Unicode raw-matcher regex (`(?m)` / `(?im)`) through the local
+/// thread memo without formatting a `String` on warm hits.
+pub(crate) fn cached_raw_unicode_regex(
+    pattern: &str,
+    case_insensitive: bool,
+) -> Option<Arc<TraitRegex>> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    if case_insensitive {
+        "(?im)".hash(&mut hasher);
+    } else {
+        "(?m)".hash(&mut hasher);
+    }
+    pattern.hash(&mut hasher);
+    false.hash(&mut hasher);
+    let slot = (hasher.finish() as usize) % LOCAL_REGEX_SLOTS;
+    let prefix = if case_insensitive { "(?im)" } else { "(?m)" };
+    if let Some(arc) = LOCAL_REGEX.with(|cache| {
+        let cache = cache.borrow();
+        let regex = cache.get(slot)?.upgrade()?;
+        let rest = regex.pattern.strip_prefix(prefix)?;
+        (rest == pattern).then_some(regex)
+    }) {
+        return Some(arc);
+    }
+    let flagged = raw_regex_pattern(pattern, case_insensitive);
+    let compiled = cached_regex(&flagged);
+    if let Some(ref arc) = compiled {
+        local_regex_put(slot, arc);
+    }
+    compiled
 }
 
 /// Shared, lazy, leaked case-sensitive substring searcher per unique needle.

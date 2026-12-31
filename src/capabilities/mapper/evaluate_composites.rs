@@ -425,28 +425,59 @@ impl super::CapabilityMapper {
         // composite's finding carries its own id, so the flag is exactly the
         // former string-set membership without hashing a rule id per rule per
         // fixed-point round (a measured leaf on many-member archives).
-        let eval_rules = |rules: &[u32],
-                          seen_rules: &[bool],
+        let eval_rules = |worklist_bits: &TraitBitSet,
+                          seen_rules: &TraitBitSet,
                           candidates: &TraitBitSet,
                           matched_bits: &TraitBitSet,
                           ctx: &EvaluationContext<'_>|
          -> Vec<(usize, Finding)> {
             use rayon::prelude::*;
-            let evaluate = |&i: &u32| {
-                let pos = i as usize;
-                let rule = self.rules.composite(pos);
-                if !candidates.contains(pos)
-                    || seen_rules[pos]
-                    || !matched_bits.contains_all(&rule.required_trait_indices)
-                {
-                    return None;
-                }
-                rule.evaluate_pregated(ctx).map(|finding| (pos, finding))
-            };
+            let wl_words = worklist_bits.words();
+            let cand_words = candidates.words();
+            let seen_words = seen_rules.words();
+            let word_count = wl_words.len().min(cand_words.len());
             if parallel_rules && crate::rayon_nest::inner_work_parallel() {
-                rules.par_iter().filter_map(evaluate).collect()
+                let mut active: Vec<usize> = Vec::new();
+                for w in 0..word_count {
+                    let mut mask =
+                        wl_words[w] & cand_words[w] & !seen_words.get(w).copied().unwrap_or(0);
+                    let base = w * 64;
+                    while mask != 0 {
+                        let tz = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        active.push(base + tz);
+                    }
+                }
+                active
+                    .par_iter()
+                    .filter_map(|&pos| {
+                        let rule = self.rules.composite(pos);
+                        if !matched_bits.contains_all(&rule.required_trait_indices) {
+                            return None;
+                        }
+                        rule.evaluate_pregated(ctx).map(|finding| (pos, finding))
+                    })
+                    .collect()
             } else {
-                rules.iter().filter_map(evaluate).collect()
+                let mut out = Vec::new();
+                for w in 0..word_count {
+                    let mut mask =
+                        wl_words[w] & cand_words[w] & !seen_words.get(w).copied().unwrap_or(0);
+                    let base = w * 64;
+                    while mask != 0 {
+                        let tz = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let pos = base + tz;
+                        let rule = self.rules.composite(pos);
+                        if !matched_bits.contains_all(&rule.required_trait_indices) {
+                            continue;
+                        }
+                        if let Some(finding) = rule.evaluate_pregated(ctx) {
+                            out.push((pos, finding));
+                        }
+                    }
+                }
+                out
             }
         };
 
@@ -468,10 +499,10 @@ impl super::CapabilityMapper {
         // never a pass over the rule set: that pass, per archive member, cost
         // more than the string-set checks it replaced).
         let composite_by_id = self.composite_id_index();
-        let mut seen_rules: Vec<bool> = vec![false; self.rules.composite_count()];
+        let mut seen_rules = TraitBitSet::with_capacity(self.rules.composite_count());
         for finding in report.findings.iter().chain(layer_findings) {
             if let Some(&pos) = composite_by_id.get(finding.id.as_str()) {
-                seen_rules[pos] = true;
+                seen_rules.insert(pos);
             }
             gate.add(finding.id.as_str(), &mut candidates);
             if let Some(&idx) = self.trait_id_map.get(finding.id.as_str()) {
@@ -524,7 +555,7 @@ impl super::CapabilityMapper {
 
             // Evaluate positive rules (parallel only for container-scale reports)
             let new_findings: Vec<(usize, Finding)> = eval_rules(
-                &worklists.positive,
+                &worklists.positive_bits,
                 &seen_rules,
                 &candidates,
                 &matched_bits,
@@ -537,7 +568,7 @@ impl super::CapabilityMapper {
 
             // Add new findings to the accumulated set
             for (pos, finding) in new_findings {
-                seen_rules[pos] = true;
+                seen_rules.insert(pos);
                 gate.add(finding.id.as_str(), &mut candidates);
                 if let Some(&idx) = self.trait_id_map.get(finding.id.as_str()) {
                     matched_bits.insert(idx);
@@ -576,7 +607,7 @@ impl super::CapabilityMapper {
             }
 
             let negative_findings: Vec<(usize, Finding)> = eval_rules(
-                &worklists.negative,
+                &worklists.negative_bits,
                 &seen_rules,
                 &candidates,
                 &matched_bits,
@@ -588,7 +619,7 @@ impl super::CapabilityMapper {
             }
             drop(ctx);
             for (pos, finding) in negative_findings {
-                seen_rules[pos] = true;
+                seen_rules.insert(pos);
                 gate.add(finding.id.as_str(), &mut candidates);
                 if let Some(&idx) = self.trait_id_map.get(finding.id.as_str()) {
                     matched_bits.insert(idx);
@@ -617,7 +648,7 @@ impl super::CapabilityMapper {
                 }
 
                 let new_findings: Vec<(usize, Finding)> = eval_rules(
-                    &worklists.positive,
+                    &worklists.positive_bits,
                     &seen_rules,
                     &candidates,
                     &matched_bits,
@@ -629,7 +660,7 @@ impl super::CapabilityMapper {
                 }
                 drop(ctx);
                 for (pos, finding) in new_findings {
-                    seen_rules[pos] = true;
+                    seen_rules.insert(pos);
                     gate.add(finding.id.as_str(), &mut candidates);
                     if let Some(&idx) = self.trait_id_map.get(finding.id.as_str()) {
                         matched_bits.insert(idx);
@@ -1052,7 +1083,7 @@ impl super::CapabilityMapper {
                     })
                 }
             } else {
-                entry_names.iter().find(|entry_name| {
+                let matches_literal = |entry_name: &&String| {
                     let target: &str = pt.scope.of(entry_name);
                     if target.is_empty() {
                         return false;
@@ -1072,7 +1103,22 @@ impl super::CapabilityMapper {
                     } else {
                         false
                     }
-                })
+                };
+                if index.gated[ti] {
+                    let start = nominated.partition_point(|&(t, _)| (t as usize) < ti);
+                    let end = nominated.partition_point(|&(t, _)| (t as usize) <= ti);
+                    let slice = &nominated[start..end];
+                    if slice.is_empty() {
+                        None
+                    } else {
+                        slice
+                            .iter()
+                            .map(|&(_, ei)| &entry_names[ei as usize])
+                            .find(matches_literal)
+                    }
+                } else {
+                    entry_names.iter().find(matches_literal)
+                }
             }?;
             let trait_def = self.rules.trait_def(pt.trait_idx);
             Some(Finding {

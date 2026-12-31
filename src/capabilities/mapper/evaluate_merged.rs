@@ -534,7 +534,7 @@ impl super::CapabilityMapper {
             )
         };
         let prefilter_hex = || {
-            (!text.hex_match_index.is_empty())
+            (!text.hex_match_index.is_empty() && self.has_hex_traits(file_type))
                 .then(|| text.hex_match_index.find_matches(binary_data))
         };
         // Each reads the report and the bytes and writes a set of its own. On

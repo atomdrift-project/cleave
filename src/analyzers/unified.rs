@@ -1054,11 +1054,10 @@ impl UnifiedSourceAnalyzer {
         nodes_by_kind: &mut crate::composite_rules::context::AstNodesByKind<'a>,
         seen_strings: &mut SeenStrings,
     ) {
-        let source = content.as_bytes();
         let mut cursor = tree.walk();
         self.walk_ast_facts(
             &mut cursor,
-            source,
+            content,
             report,
             required_node_types,
             call_node_types,
@@ -1074,7 +1073,7 @@ impl UnifiedSourceAnalyzer {
     fn walk_ast_facts<'a, 'src>(
         &self,
         cursor: &mut tree_sitter::TreeCursor<'a>,
-        source: &'src [u8],
+        source: &'src str,
         report: &mut AnalysisReport,
         required_node_types: &FxHashSet<String>,
         call_node_types: &FxHashSet<&'static str>,
@@ -1191,7 +1190,7 @@ impl UnifiedSourceAnalyzer {
                         is_python && is_python_docstring_literal(cursor),
                     );
                 } else if f & F_NUMERIC != 0 {
-                    if let Ok(text) = node.utf8_text(source)
+                    if let Some(text) = source.get(node.byte_range())
                         && let Some((value, radix)) = parse_numeric_literal(text)
                     {
                         report.strings.push(StringInfo {
@@ -1205,7 +1204,7 @@ impl UnifiedSourceAnalyzer {
                         });
                     }
                 } else if f & F_COMMENT != 0
-                    && let Ok(text) = node.utf8_text(source)
+                    && let Some(text) = source.get(node.byte_range())
                 {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() && trimmed.len() < 10000 {
@@ -1256,12 +1255,12 @@ impl UnifiedSourceAnalyzer {
     fn collect_string_node(
         &self,
         node: &tree_sitter::Node<'_>,
-        source: &[u8],
+        source: &str,
         report: &mut AnalysisReport,
         seen_strings: &mut SeenStrings,
         is_docstring: bool,
     ) {
-        let Ok(text) = node.utf8_text(source) else {
+        let Some(text) = source.get(node.byte_range()) else {
             return;
         };
         let s = text
@@ -1326,16 +1325,16 @@ impl UnifiedSourceAnalyzer {
                 text.starts_with('[')
                     || node.parent().is_some_and(|parent| {
                         parent.kind() == "string"
-                            && parent
-                                .utf8_text(source)
-                                .is_ok_and(|raw| raw.starts_with('['))
+                            && source
+                                .get(parent.byte_range())
+                                .is_some_and(|raw| raw.starts_with('['))
                     })
             }
             "python" => {
                 is_python_raw(text)
                     || node.parent().is_some_and(|parent| {
                         parent.kind() == "string"
-                            && parent.utf8_text(source).is_ok_and(is_python_raw)
+                            && source.get(parent.byte_range()).is_some_and(is_python_raw)
                     })
             }
             "go" | "rust" => node.kind() == "raw_string_literal",
@@ -1348,32 +1347,29 @@ impl UnifiedSourceAnalyzer {
             }
             _ => false,
         };
-        let decoded_escapes = if is_raw_string {
-            // Raw/verbatim string literals preserve backslashes verbatim.
-            s.to_string()
-        } else {
-            filefacts::decode_source_escapes_for_type(
+        if !is_raw_string && s.as_bytes().contains(&b'\\') {
+            let decoded_escapes = filefacts::decode_source_escapes_for_type(
                 s,
                 FileType::from_label(self.config.file_type).unwrap_or(FileType::Unknown),
-            )
-        };
-        if decoded_escapes != s {
-            let unescaped = StringInfo {
-                value: decoded_escapes.into(),
-                offset: Some(offset),
-                string_type: None,
-                encoding: "utf-8".to_string(),
-                section: Some(if is_docstring { "ast-docstring" } else { "ast" }.to_string()),
-                // Deliberately no encoding chain. This is the same datum as the
-                // source literal, normalised — not a concealment layer wrapped
-                // around it. Recording it as encoded would make every ordinary
-                // string that merely contains a `\n` look deliberately hidden,
-                // and `type: encoded` rules exist precisely to find the strings
-                // someone took the trouble to hide.
-                encoding_chain: Vec::new(),
-                fragments: None,
-            };
-            push_unique_string(report, seen_strings, unescaped);
+            );
+            if decoded_escapes != s {
+                let unescaped = StringInfo {
+                    value: decoded_escapes.into(),
+                    offset: Some(offset),
+                    string_type: None,
+                    encoding: "utf-8".to_string(),
+                    section: Some(if is_docstring { "ast-docstring" } else { "ast" }.to_string()),
+                    // Deliberately no encoding chain. This is the same datum as the
+                    // source literal, normalised — not a concealment layer wrapped
+                    // around it. Recording it as encoded would make every ordinary
+                    // string that merely contains a `\n` look deliberately hidden,
+                    // and `type: encoded` rules exist precisely to find the strings
+                    // someone took the trouble to hide.
+                    encoding_chain: Vec::new(),
+                    fragments: None,
+                };
+                push_unique_string(report, seen_strings, unescaped);
+            }
         }
 
         // stng intentionally uses a conservative threshold
@@ -1433,7 +1429,7 @@ impl UnifiedSourceAnalyzer {
     fn extract_function_name<'a>(
         &self,
         node: &tree_sitter::Node<'a>,
-        source: &[u8],
+        source: &str,
     ) -> Option<String> {
         // Try the configured field name first
         if let Some(name_node) = node.child_by_field_name(self.config.function_name_field)
@@ -1448,7 +1444,7 @@ impl UnifiedSourceAnalyzer {
             loop {
                 let child = cursor.node();
                 if (child.kind() == "identifier" || child.kind() == "name")
-                    && let Ok(name) = child.utf8_text(source)
+                    && let Some(name) = source.get(child.byte_range())
                     && !name.is_empty()
                 {
                     return Some(name.to_string());
@@ -1511,7 +1507,7 @@ fn is_python_docstring_literal(at: &tree_sitter::TreeCursor<'_>) -> bool {
 /// cannot recurse without end.
 fn declarator_identifier(
     node: &tree_sitter::Node<'_>,
-    source: &[u8],
+    source: &str,
     depth: usize,
 ) -> Option<String> {
     const MAX_DECLARATOR_DEPTH: usize = 32;
@@ -1528,9 +1524,8 @@ fn declarator_identifier(
             | "simple_identifier"
             | "word"
     ) {
-        return node
-            .utf8_text(source)
-            .ok()
+        return source
+            .get(node.byte_range())
             .map(str::to_string)
             .filter(|n| !n.is_empty());
     }

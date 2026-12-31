@@ -61,6 +61,17 @@ static REGEX_CACHE: std::sync::LazyLock<
 pub(crate) struct Engine {
     pub(crate) re: regex_automata::meta::Regex,
     pub(crate) id: u64,
+    /// Minimum byte length of any match, for O(1) short-haystack rejection
+    /// before leasing a scratch cache.
+    pub(crate) min_len: usize,
+    /// Precomputed window shape from the engine's HIR (`None` when constructed
+    /// without an HIR, `Some(None)` when the pattern is not windowable).
+    pub(crate) window_shape: Option<Option<super::evaluators::WindowShape>>,
+    /// Precomputed excluded statement delimiter for minified single-line files.
+    pub(crate) minified_delim: Option<u8>,
+    /// Lazily-cached mandatory/extended/prefix atoms for raw-window verification,
+    /// avoiding repeated `derivation_memo` map lookups and `(?i)` formatting.
+    pub(crate) window_atoms: std::sync::OnceLock<Option<Box<[(Box<[u8]>, bool)]>>>,
     /// The pattern as one run of a byte class, when it is one: searched
     /// without the automaton (see [`class_run::ClassRun`]).
     pub(crate) run: Option<class_run::ClassRun>,

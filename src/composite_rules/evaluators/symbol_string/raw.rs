@@ -109,46 +109,61 @@ pub(crate) fn eval_numeric_literal<'a>(
 /// recorded offsets, the pattern is cross-line unbounded (`(?s).*` /
 /// `[\s\S]*`), or `\A`/`\z`. Line-local `.*` / `[^\n]*` and whitespace `\s*`
 /// (capped at `UNBOUNDED_WS_CAP`) window.
-pub(super) fn source_raw_windows(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn source_raw_windows_into(
     ctx: &EvaluationContext<'_>,
     pattern: &str,
     case_insensitive: bool,
+    lean: &super::super::LeanRegex,
     search_start: usize,
     search_end: usize,
-) -> Option<Vec<(usize, usize)>> {
+    spans: &mut Vec<(usize, usize)>,
+) -> bool {
     use super::super::raw_window_stats as ws;
     let Some(idx) = ctx.current_trait_idx else {
         ws::bump(&ws::NO_TRAIT_IDX);
         ws::LAST_REASON.with(|r| r.set(3));
-        return None;
+        return false;
     };
     let Some(hits) = ctx.raw_atom_offsets.and_then(|m| m.get(&idx)) else {
         ws::bump(&ws::NO_ATOMS);
         ws::LAST_REASON.with(|r| r.set(1));
-        return None;
+        return false;
     };
     // Offsets were recorded for this trait's *indexed* regex (usually `if:`).
     // `unless:` / extra `type: text` regexes share `current_trait_idx` but not
     // those atoms — windowing them around the `if` hits misses their matches
     // (`loopback-http-url-reference`, `bearer-token`).
-    let flagged = crate::composite_rules::condition::raw_regex_pattern(pattern, case_insensitive);
-    if !super::super::hits_are_pattern_atoms(ctx.binary_data, hits, &flagged) {
+    let Some(atoms) = lean
+        .window_atoms
+        .get_or_init(|| super::super::compute_window_atoms(pattern, case_insensitive))
+        .as_deref()
+    else {
         ws::bump(&ws::ATOM_MISMATCH);
         ws::LAST_REASON.with(|r| r.set(3));
-        return None;
+        return false;
+    };
+    if !super::super::hits_match_window_atoms(ctx.binary_data, hits, atoms) {
+        ws::bump(&ws::ATOM_MISMATCH);
+        ws::LAST_REASON.with(|r| r.set(3));
+        return false;
     }
-    let windows = super::super::windows_from_atom_hits(
+    let ok = super::super::windows_from_atom_hits_into(
         ctx.binary_data,
         hits,
-        &flagged,
+        pattern,
+        case_insensitive,
+        lean.window_shape,
+        lean.minified_delim,
         search_start,
         search_end,
+        spans,
     );
-    if windows.is_none() {
+    if !ok {
         ws::bump(&ws::UNBOUNDED);
         ws::LAST_REASON.with(|r| r.set(2));
     }
-    windows
+    ok
 }
 
 /// Used by `type: raw` conditions to search raw file content rather than extracted strings.
@@ -559,6 +574,9 @@ impl RawScan<'_, '_> {
             let Some(lean) = cached_bytes_regex(pattern_str, case_insensitive, tls_hit) else {
                 return 0;
             };
+            if self.data.len() < lean.min_len {
+                return 0;
+            }
             // `is:` judges the first capture group, when the pattern has one.
             let flagged = self.is_check.is_some().then(|| {
                 crate::composite_rules::condition::raw_regex_pattern(pattern_str, case_insensitive)
@@ -590,13 +608,21 @@ impl RawScan<'_, '_> {
             };
             // Reuse atom offsets the raw-content gate already paid for. No
             // second memmem. Missing offsets / unbounded / PE → full scan.
-            if let Some(spans) = source_raw_windows(
+            thread_local! {
+                static RAW_WINDOW_SPANS: std::cell::RefCell<Vec<(usize, usize)>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let mut spans = RAW_WINDOW_SPANS.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
+            let windowed = source_raw_windows_into(
                 self.ctx,
                 pattern_str,
                 case_insensitive,
+                &lean,
                 self.start,
                 self.end,
-            ) {
+                &mut spans,
+            );
+            if windowed {
                 ws::bump(&ws::WINDOWED);
                 ws::add_bytes(
                     &ws::WINDOWED_BYTES,
@@ -615,18 +641,31 @@ impl RawScan<'_, '_> {
                     visit_bytes(self.start + start, self.start + end)
                 });
             }
+            if spans.capacity() <= 1024 {
+                spans.clear();
+                RAW_WINDOW_SPANS.with(|buf| *buf.borrow_mut() = spans);
+            }
         } else {
             // UNICODE PATH: compile the unicode engine now — only non-ASCII
             // patterns reach here. A compile failure (unreachable for corpus
             // patterns, which compiled before) simply yields no matches.
-            ws::bump(&ws::STR_ENGINE);
-            ws::bump(&ws::FULL);
-            ws::add_bytes(&ws::FULL_BYTES, self.end - self.start);
-            let flagged =
-                crate::composite_rules::condition::raw_regex_pattern(pattern_str, case_insensitive);
-            if let Some(re) = crate::composite_rules::condition::cached_regex(&flagged) {
+            if let Some(re) = crate::composite_rules::condition::cached_raw_unicode_regex(
+                pattern_str,
+                case_insensitive,
+            ) {
+                if re.required_non_ascii.is_some() {
+                    let file_mask = if self.start == 0 && self.end == self.ctx.binary_data.len() {
+                        self.ctx.non_ascii_byte_mask()
+                    } else {
+                        crate::composite_rules::context::compute_non_ascii_byte_mask(self.data)
+                    };
+                    if !re.matches_non_ascii_mask(file_mask) {
+                        return 0;
+                    }
+                }
+                ws::bump(&ws::STR_ENGINE);
                 let content = self.utf8();
-                re.for_each_find(&content, |start, text| {
+                let visit_str = |start: usize, text: &str| -> bool {
                     if let Err(keep_scanning) = admit(text.len()) {
                         return keep_scanning;
                     }
@@ -641,7 +680,50 @@ impl RawScan<'_, '_> {
                     record_raw_match(evidence, text, self.start + start, text.len());
                     match_count += 1;
                     self.needs_count && match_count < self.count_bound.max(MAX_EVIDENCE_PER_TRAIT)
-                });
+                };
+                // Reuse gate atom windows on valid-UTF-8 full-file scans so
+                // Unicode-path regexes with `\b` don't fall back to full-file
+                // PikeVM sweeps across multi-kilobyte source files.
+                let can_window = self.start == 0
+                    && self.end == self.ctx.binary_data.len()
+                    && content.len() == self.ctx.binary_data.len();
+                if can_window {
+                    thread_local! {
+                        static UNICODE_WINDOW_SPANS: std::cell::RefCell<Vec<(usize, usize)>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let mut spans =
+                        UNICODE_WINDOW_SPANS.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
+                    let windowed = source_raw_windows_into(
+                        self.ctx,
+                        pattern_str,
+                        case_insensitive,
+                        &re.engine,
+                        self.start,
+                        self.end,
+                        &mut spans,
+                    );
+                    if windowed {
+                        ws::bump(&ws::WINDOWED);
+                        ws::add_bytes(
+                            &ws::WINDOWED_BYTES,
+                            spans.iter().map(|(a, b)| b - a).sum::<usize>(),
+                        );
+                        re.for_each_find_spans(&content, &spans, visit_str);
+                    } else {
+                        ws::bump(&ws::FULL);
+                        ws::add_bytes(&ws::FULL_BYTES, self.end - self.start);
+                        re.for_each_find(&content, visit_str);
+                    }
+                    if spans.capacity() <= 1024 {
+                        spans.clear();
+                        UNICODE_WINDOW_SPANS.with(|buf| *buf.borrow_mut() = spans);
+                    }
+                } else {
+                    ws::bump(&ws::FULL);
+                    ws::add_bytes(&ws::FULL_BYTES, self.end - self.start);
+                    re.for_each_find(&content, visit_str);
+                }
             }
         }
         match_count

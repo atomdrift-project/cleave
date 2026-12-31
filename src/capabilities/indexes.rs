@@ -315,14 +315,24 @@ impl TraitBitSet {
 pub(crate) struct ScratchRegex {
     meta: regex_automata::meta::Regex,
     id: u64,
+    min_len: usize,
 }
 
 impl ScratchRegex {
     fn new(pattern: &str) -> Result<Self, Box<regex_automata::meta::BuildError>> {
+        let min_len = regex_syntax::parse(pattern)
+            .ok()
+            .and_then(|hir| hir.properties().minimum_len())
+            .unwrap_or(0);
         Ok(Self {
             meta: regex_automata::meta::Regex::new(pattern).map_err(Box::new)?,
             id: crate::composite_rules::regex_scratch::next_regex_id(),
+            min_len,
         })
+    }
+
+    pub(crate) fn min_len(&self) -> usize {
+        self.min_len
     }
 
     /// Lease one scratch cache for a batch of `regex::Regex::is_match`-style
@@ -331,11 +341,17 @@ impl ScratchRegex {
     /// cache out and back in per symbol was ~31 s of a benign corpus run
     /// (`regex_scratch::finish` + `global_take`), more than many searches.
     pub(crate) fn with_matcher<R>(&self, f: impl FnOnce(&mut dyn FnMut(&str) -> bool) -> R) -> R {
+        let min_len = self.min_len;
         crate::composite_rules::regex_scratch::with_batch_cache(self.id, &self.meta, |cache| {
             let mut is_match = |haystack: &str| {
-                self.meta
-                    .search_half_with(cache, &regex_automata::Input::new(haystack).earliest(true))
-                    .is_some()
+                haystack.len() >= min_len
+                    && self
+                        .meta
+                        .search_half_with(
+                            cache,
+                            &regex_automata::Input::new(haystack).earliest(true),
+                        )
+                        .is_some()
             };
             f(&mut is_match)
         })

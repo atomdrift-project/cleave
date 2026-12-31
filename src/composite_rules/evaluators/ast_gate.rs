@@ -524,7 +524,7 @@ impl<'src> NodeTextIndex<'src> {
         &mut self,
         kind: &str,
         node: &tree_sitter::Node<'_>,
-        source: &'src [u8],
+        source: &'src str,
         is_ast_comment: bool,
         is_for_stmt: bool,
         is_pair: bool,
@@ -544,11 +544,11 @@ impl<'src> NodeTextIndex<'src> {
         }
         if is_pair
             && let Some(key) = node.child_by_field_name("key")
-            && let Ok(text) = key.utf8_text(source)
+            && let Some(text) = source.get(key.byte_range())
         {
             self.record("pair:key", text);
         }
-        if is_indexed && let Ok(text) = node.utf8_text(source) {
+        if is_indexed && let Some(text) = source.get(node.byte_range()) {
             self.record(kind, text);
         }
     }
@@ -557,7 +557,7 @@ impl<'src> NodeTextIndex<'src> {
         &mut self,
         kind: &str,
         node: &tree_sitter::Node<'_>,
-        source: &'src [u8],
+        source: &'src str,
     ) {
         if super::ast_comment_view::is_comment(kind, node)
             && self
@@ -578,12 +578,12 @@ impl<'src> NodeTextIndex<'src> {
         // truncated spelling, so absence is a sound negative even for `_`.
         if kind == "pair"
             && let Some(key) = node.child_by_field_name("key")
-            && let Ok(text) = key.utf8_text(source)
+            && let Some(text) = source.get(key.byte_range())
         {
             self.record("pair:key", text);
         }
         if indexed_kind(kind)
-            && let Ok(text) = node.utf8_text(source)
+            && let Some(text) = source.get(node.byte_range())
         {
             self.record(kind, text);
         }
@@ -603,7 +603,7 @@ impl<'src> NodeTextIndex<'src> {
         let mut depth: u32 = 0;
         loop {
             let node = cursor.node();
-            values.record_node(node.kind(), &node, source.as_bytes());
+            values.record_node(node.kind(), &node, source);
             if cursor.goto_first_child() {
                 depth += 1;
                 values.note_depth(depth);

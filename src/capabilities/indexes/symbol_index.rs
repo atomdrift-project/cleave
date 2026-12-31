@@ -496,6 +496,11 @@ impl SymbolMatchIndex {
         }
 
         if !symbols.is_empty() {
+            let max_sym_len = symbols
+                .iter()
+                .map(|s| normalize(s).len())
+                .max()
+                .unwrap_or(0);
             // 1. Verify only the gated fallbacks actually nominated by an atom hit.
             for group in fallback_candidates.chunk_by(|a, b| a.0 == b.0) {
                 let fi = group[0].0 as usize;
@@ -506,6 +511,13 @@ impl SymbolMatchIndex {
                 let Some(re) = self.fallback_regex(fi) else {
                     continue;
                 };
+                if re.min_len() > max_sym_len
+                    || group
+                        .iter()
+                        .all(|&(_, pos)| normalize(symbols[pos as usize]).len() < re.min_len())
+                {
+                    continue;
+                }
                 re.with_matcher(|is_match| {
                     for &(_, pos) in group {
                         let symbol = symbols[pos as usize];
@@ -531,6 +543,9 @@ impl SymbolMatchIndex {
                 let Some(re) = self.fallback_regex(fi) else {
                     continue;
                 };
+                if re.min_len() > max_sym_len {
+                    continue;
+                }
                 re.with_matcher(|is_match| {
                     for &symbol in symbols {
                         let normalized = normalize(symbol);

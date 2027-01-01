@@ -931,7 +931,7 @@ fn test_inject_zip_from_pk_magic() {
     meta:
         description = "ZIP archive"
     condition:
-        uint16(0) == 0x504B
+        uint16(0) == 0x4b50
 }"#;
     let output = inject_condition_filetype_hints(source);
     assert!(

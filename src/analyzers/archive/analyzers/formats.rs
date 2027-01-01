@@ -694,14 +694,12 @@ impl ArchiveAnalyzer {
         sharing: Option<filefacts::Inflating>,
     ) -> Option<super::super::read_ahead::ReadAhead> {
         use super::super::read_ahead::{ReadAhead, SharedXz};
-        use std::io::Cursor;
+        use super::super::streams::{Codec, Streams};
 
         let ahead = super::member_window_bytes();
         match file_type {
             FileType::TarXz => ReadAhead::spawn(scope, SharedXz::new(data, sharing), ahead),
-            FileType::TarBz2 => {
-                ReadAhead::spawn(scope, bzip2::read::BzDecoder::new(Cursor::new(data)), ahead)
-            }
+            FileType::TarBz2 => ReadAhead::spawn(scope, Streams::new(Codec::Bzip2, data), ahead),
             _ => return None,
         }
         .ok()

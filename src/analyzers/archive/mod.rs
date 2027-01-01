@@ -17,6 +17,7 @@ mod read_ahead;
 mod rpa;
 mod source_context;
 mod squashfs;
+pub(crate) mod streams;
 mod system_packages;
 mod tar;
 pub(crate) mod tar_repair;
@@ -44,6 +45,7 @@ pub(crate) use guards::MAX_TOTAL_SIZE;
 use guards::{
     ExtractedMemberMetadata, ExtractionGuard, escaped_relative_path, names_extraction_root,
 };
+use streams::{Codec, Streams};
 use utils::calculate_sha256;
 
 mod decompress;
@@ -141,6 +143,7 @@ fn is_tar_container(file_type: FileType) -> bool {
             | FileType::PythonSdist
             | FileType::TarBz2
             | FileType::TarXz
+            | FileType::TarLzma
             | FileType::TarZst
     )
 }
@@ -1100,7 +1103,7 @@ impl ArchiveAnalyzer {
                                 None,
                             )?,
                             FileType::TarBz2 => self.analyze_slow_tar_archive(
-                                bzip2::read::BzDecoder::new(Cursor::new(data)),
+                                Streams::new(Codec::Bzip2, data),
                                 report,
                                 start,
                                 guard,
@@ -1108,7 +1111,15 @@ impl ArchiveAnalyzer {
                                 compressed_size,
                             )?,
                             FileType::TarXz => self.analyze_slow_tar_archive(
-                                xz2::read::XzDecoder::new(Cursor::new(data)),
+                                Streams::new(Codec::Xz, data),
+                                report,
+                                start,
+                                guard,
+                                label,
+                                compressed_size,
+                            )?,
+                            FileType::TarLzma => self.analyze_slow_tar_archive(
+                                lzma_alone_decoder(Cursor::new(data))?,
                                 report,
                                 start,
                                 guard,
@@ -1125,7 +1136,7 @@ impl ArchiveAnalyzer {
                                 compressed_size,
                             )?,
                             _ => self.analyze_tar_archive_in_memory(
-                                flate2::read::GzDecoder::new(Cursor::new(data)),
+                                Streams::new(Codec::Gzip, data),
                                 report,
                                 start,
                                 guard,
@@ -1497,18 +1508,17 @@ impl ArchiveAnalyzer {
             | FileType::Pub
             | FileType::Cran
             | FileType::Cpan
-            | FileType::Hackage => tar::extract_tar_entries_safe(
-                flate2::read::GzDecoder::new(Cursor::new(data)),
-                dest_dir,
-                guard,
-            ),
-            FileType::TarBz2 => tar::extract_tar_entries_safe(
-                bzip2::read::BzDecoder::new(Cursor::new(data)),
-                dest_dir,
-                guard,
-            ),
-            FileType::TarXz => tar::extract_tar_entries_safe(
-                xz2::read::XzDecoder::new(Cursor::new(data)),
+            | FileType::Hackage => {
+                tar::extract_tar_entries_safe(Streams::new(Codec::Gzip, data), dest_dir, guard)
+            }
+            FileType::TarBz2 => {
+                tar::extract_tar_entries_safe(Streams::new(Codec::Bzip2, data), dest_dir, guard)
+            }
+            FileType::TarXz => {
+                tar::extract_tar_entries_safe(Streams::new(Codec::Xz, data), dest_dir, guard)
+            }
+            FileType::TarLzma => tar::extract_tar_entries_safe(
+                lzma_alone_decoder(Cursor::new(data))?,
                 dest_dir,
                 guard,
             ),
@@ -1534,14 +1544,14 @@ impl ArchiveAnalyzer {
                 guard,
             ),
             FileType::Bz2 => decompress_to_file(
-                bzip2::read::BzDecoder::new(Cursor::new(data)),
+                Streams::new(Codec::Bzip2, data),
                 archive_path,
                 dest_dir,
                 data.len() as u64,
                 guard,
             ),
             FileType::Xz => decompress_to_file(
-                xz2::read::XzDecoder::new(Cursor::new(data)),
+                Streams::new(Codec::Xz, data),
                 archive_path,
                 dest_dir,
                 data.len() as u64,

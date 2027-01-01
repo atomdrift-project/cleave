@@ -2,6 +2,7 @@
 //! thread that reads it.
 
 use super::guards::MIN_ZIP_BOMB_UNCOMPRESSED_SIZE;
+use super::streams::{Codec, Streams};
 use super::utils::calculate_sha256;
 use crate::types::ArchiveEntry;
 use std::io::{self, Read};
@@ -108,72 +109,81 @@ impl Read for ReadAhead {
 /// file's last byte, the parse inflates the rest itself.
 pub(super) struct SharedXz<'a> {
     data: &'a [u8],
-    decoder: xz2::read::XzDecoder<io::Cursor<&'a [u8]>>,
-    sharing: Option<filefacts::Inflating>,
-    // Bytes yielded while shared: where an unlimited decoder takes over.
+    shared: Option<SharedStream<'a>>,
+    /// What the walk reads once nothing is shared.
+    own: Streams<&'a [u8]>,
+}
+
+/// The file's first xz stream, decoded within the parse's memory limit.
+struct SharedStream<'a> {
+    decoder: xz2::bufread::XzDecoder<&'a [u8]>,
+    sharing: filefacts::Inflating,
+    /// Bytes yielded: where an unlimited decoder takes over.
     made: u64,
 }
 
 impl<'a> SharedXz<'a> {
     /// A decoder of `data` that writes what it yields to `sharing`.
     pub(super) fn new(data: &'a [u8], sharing: Option<filefacts::Inflating>) -> Self {
-        let limited = sharing.as_ref().and_then(|_| {
-            xz2::stream::Stream::new_stream_decoder(filefacts::Inflating::XZ_MEMORY, 0).ok()
+        let shared = sharing.and_then(|sharing| {
+            let stream =
+                xz2::stream::Stream::new_stream_decoder(filefacts::Inflating::XZ_MEMORY, 0).ok()?;
+            Some(SharedStream {
+                decoder: xz2::bufread::XzDecoder::new_stream(data, stream),
+                sharing,
+                made: 0,
+            })
         });
-        let input = io::Cursor::new(data);
-        let (decoder, sharing) = match limited {
-            Some(stream) => (xz2::read::XzDecoder::new_stream(input, stream), sharing),
-            None => (xz2::read::XzDecoder::new(input), None),
-        };
         Self {
             data,
-            decoder,
-            sharing,
-            made: 0,
+            shared,
+            own: Streams::new(Codec::Xz, data),
         }
     }
 }
 
 impl Read for SharedXz<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.sharing.is_none() {
-            return self.decoder.read(buf);
+        if buf.is_empty() {
+            return Ok(0);
         }
-        match self.decoder.read(buf) {
-            Ok(0) if !buf.is_empty() => {
-                // A stream that ends before the file does is followed by
-                // another, which the parse reads on into and the walk does
-                // not.
-                if let Some(sharing) = self.sharing.take()
-                    && self.decoder.total_in() == self.data.len() as u64
-                {
-                    sharing.whole();
+        let Some(mut shared) = self.shared.take() else {
+            return self.own.read(buf);
+        };
+        match shared.decoder.read(buf) {
+            Ok(0) => {
+                // The walk reads on into any stream after this one without
+                // the limit; the parse, its bytes cut here, reads on alone.
+                let rest = shared.decoder.into_inner();
+                if rest.is_empty() {
+                    shared.sharing.whole();
                 }
-                Ok(0)
+                self.own = Streams::after(Codec::Xz, rest);
+                self.own.read(buf)
             }
             Ok(n) => {
-                if let (Some(sharing), Some(made)) = (&mut self.sharing, buf.get(..n)) {
-                    sharing.push(made);
+                if let Some(made) = buf.get(..n) {
+                    shared.sharing.push(made);
                 }
-                self.made += n as u64;
+                shared.made += n as u64;
+                self.shared = Some(shared);
                 Ok(n)
             }
             Err(error) => {
-                self.sharing = None;
                 let limited = error
                     .get_ref()
                     .and_then(|inner| inner.downcast_ref::<xz2::stream::Error>())
                     .is_some_and(|inner| matches!(inner, xz2::stream::Error::MemLimit));
                 if !limited {
+                    self.own = Streams::after(Codec::Xz, &[]);
                     return Err(error);
                 }
                 // The limit was the parse's. A read that fails may have
                 // decoded bytes it did not return, so the stream is taken
                 // from its start, past what was returned.
-                let mut decoder = xz2::read::XzDecoder::new(io::Cursor::new(self.data));
-                io::copy(&mut decoder.by_ref().take(self.made), &mut io::sink())?;
-                self.decoder = decoder;
-                self.decoder.read(buf)
+                self.own = Streams::new(Codec::Xz, self.data);
+                io::copy(&mut self.own.by_ref().take(shared.made), &mut io::sink())?;
+                self.own.read(buf)
             }
         }
     }
@@ -423,7 +433,7 @@ mod tests {
 
     /// Sharing the walk's decode changes neither what the walk reads nor
     /// what the parse reports: for a clean stream, one followed by another
-    /// (which only the parse reads into), one that needs more memory than
+    /// (which each then reads for itself), one that needs more memory than
     /// the parse allows (which only the walk decodes), and a corrupt one.
     #[test]
     fn a_shared_xz_decode_changes_nothing_for_the_walk_or_the_parse() {
@@ -460,11 +470,11 @@ mod tests {
                     assert_eq!(shared_walk.unwrap(), tar, "{name}");
                     assert_eq!(shared_members, 0, "{name}");
                 }
-                // The first stream's tar ends the listing, and the walk's
-                // decoder stops at the end of its one stream.
+                // The first stream's tar ends the listing; the walk's decoder
+                // goes on.
                 "two streams" => {
                     assert_eq!(shared_members, 2, "{name}");
-                    assert_eq!(shared_walk.unwrap(), tar, "{name}");
+                    assert_eq!(shared_walk.unwrap(), tar.repeat(2), "{name}");
                 }
                 _ => assert!(shared_walk.is_err(), "{name}"),
             }

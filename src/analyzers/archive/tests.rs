@@ -3773,6 +3773,109 @@ fn test_analyze_standalone_lzma() {
     assert_eq!(child.size, original_content.len() as u64);
 }
 
+/// `tar` unpacks every compressed stream in a file, so a member past the end
+/// of the first is installed like any other.
+#[test]
+fn a_tarball_cut_into_two_streams_hides_nothing() {
+    type Compress = fn(&[u8]) -> Vec<u8>;
+    let codecs: [(&str, Compress); 3] = [
+        ("gz", |data| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).expect("write gzip");
+            e.finish().expect("finish gzip")
+        }),
+        ("bz2", |data| {
+            let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+            e.write_all(data).expect("write bzip2");
+            e.finish().expect("finish bzip2")
+        }),
+        ("xz", |data| {
+            let mut e = xz2::write::XzEncoder::new(Vec::new(), 1);
+            e.write_all(data).expect("write xz");
+            e.finish().expect("finish xz")
+        }),
+    ];
+    let mut builder = ::tar::Builder::new(Vec::new());
+    for (path, body) in [
+        ("first.sh", &b"#!/bin/sh\nid\n"[..]),
+        ("second.sh", b"#!/bin/sh\nls\n"),
+    ] {
+        let mut header = ::tar::Header::new_ustar();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        builder
+            .append_data(&mut header, path, body)
+            .expect("append member");
+    }
+    let tar = builder.into_inner().expect("finish tar");
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    for (ext, compress) in codecs {
+        // The first member's header and body are a block each. Junk after the
+        // last stream is ignored, as gzip and bzip2 ignore it.
+        let (front, back) = tar.split_at(1024);
+        let split = [compress(front), compress(back), b"junk".to_vec()].concat();
+        // Under its own name, and as the payload of a further wrapper.
+        for (name, data) in [
+            (format!("split.tar.{ext}"), split.clone()),
+            (format!("nested.tar.{ext}.gz"), codecs[0].1(&split)),
+        ] {
+            let path = temp_dir.path().join(&name);
+            std::fs::write(&path, &data).expect("write archive");
+            let analyzer =
+                ArchiveAnalyzer::new().with_analysis_options(Arc::new(crate::AnalysisOptions {
+                    all_files: true,
+                    ..crate::AnalysisOptions::default()
+                }));
+            let report = analyzer.analyze(&path).expect("analyze split tarball");
+            for member in ["first.sh", "second.sh"] {
+                assert!(
+                    report.files.iter().any(|f| f.path.ends_with(member)),
+                    "{name} should list {member}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_lzma_tarball_is_a_tar_whatever_its_name() {
+    let mut builder = ::tar::Builder::new(Vec::new());
+    for (path, body) in [("bin/run.sh", &b"#!/bin/sh\nid\n"[..]), ("README", b"hi\n")] {
+        let mut header = ::tar::Header::new_ustar();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, path, body)
+            .expect("append member");
+    }
+    let options = xz2::stream::LzmaOptions::new_preset(6).expect("LZMA options");
+    let stream = xz2::stream::Stream::new_lzma_encoder(&options).expect("LZMA-alone encoder");
+    let mut encoder = xz2::write::XzEncoder::new_stream(Vec::new(), stream);
+    encoder
+        .write_all(&builder.into_inner().expect("finish tar"))
+        .expect("write LZMA");
+    let data = encoder.finish().expect("finish LZMA");
+
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    for name in ["tools.tar.lzma", "blob"] {
+        let path = temp_dir.path().join(name);
+        std::fs::write(&path, &data).expect("write archive");
+        let analyzer =
+            ArchiveAnalyzer::new().with_analysis_options(Arc::new(crate::AnalysisOptions {
+                all_files: true,
+                ..crate::AnalysisOptions::default()
+            }));
+        let report = analyzer.analyze(&path).expect("analyze .tar.lzma");
+        assert_eq!(report.target.file_type, "tar.lzma", "{name}");
+        for member in ["bin/run.sh", "README"] {
+            assert!(
+                report.files.iter().any(|f| f.path.ends_with(member)),
+                "{name} should list {member}"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_analyze_standalone_bz2_wrapped_tar_without_tar_extension() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");

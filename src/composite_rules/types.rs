@@ -996,7 +996,7 @@ impl From<filefacts::FileType> for FileType {
             Ff::Cpan => Self::Cpan,
             Ff::Hackage => Self::Hackage,
 
-            Ff::Tar | Ff::TarGz | Ff::TarBz2 | Ff::TarXz | Ff::TarZst => Self::Tar,
+            Ff::Tar | Ff::TarGz | Ff::TarBz2 | Ff::TarXz | Ff::TarLzma | Ff::TarZst => Self::Tar,
             Ff::Gz => Self::Gz,
             Ff::Bz2 => Self::Bz2,
             Ff::Xz => Self::Xz,

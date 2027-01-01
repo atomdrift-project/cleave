@@ -16,6 +16,7 @@ use super::guards::{
     CancellableWriter, ExtractionGuard, HostileArchiveReason, LimitedReader, MAX_FILE_SIZE,
     MAX_TOTAL_SIZE, sanitize_entry_path, symlink_escapes,
 };
+use super::streams::{Codec, Streams};
 use super::tar::extract_tar_entries_safe;
 use crate::analyzers::{FileType, FileTypeExt};
 use crate::types::ArchiveEntry;
@@ -700,10 +701,10 @@ pub(crate) fn extract_deb_from_reader<R: Read>(
             fs::create_dir_all(&sub_dest)?;
 
             if name.ends_with(".gz") {
-                let decoder = flate2::read::GzDecoder::new(&mut entry);
+                let decoder = Streams::new(Codec::Gzip, BufReader::new(&mut entry));
                 extract_tar_entries_safe(decoder, &sub_dest, guard)?;
             } else if name.ends_with(".xz") {
-                let decoder = xz2::read::XzDecoder::new(&mut entry);
+                let decoder = Streams::new(Codec::Xz, BufReader::new(&mut entry));
                 extract_tar_entries_safe(decoder, &sub_dest, guard)?;
             } else if name.ends_with(".zst") {
                 let decoder = zstd::stream::read::Decoder::new(&mut entry)
@@ -712,7 +713,7 @@ pub(crate) fn extract_deb_from_reader<R: Read>(
             } else if name == "data.tar" {
                 extract_tar_entries_safe(&mut entry, &sub_dest, guard)?;
             } else if name.ends_with(".bz2") {
-                let decoder = bzip2::read::BzDecoder::new(&mut entry);
+                let decoder = Streams::new(Codec::Bzip2, BufReader::new(&mut entry));
                 extract_tar_entries_safe(decoder, &sub_dest, guard)?;
             }
         } else if name.starts_with("control.tar") {
@@ -721,10 +722,10 @@ pub(crate) fn extract_deb_from_reader<R: Read>(
             fs::create_dir_all(&sub_dest)?;
 
             if name.ends_with(".gz") {
-                let decoder = flate2::read::GzDecoder::new(&mut entry);
+                let decoder = Streams::new(Codec::Gzip, BufReader::new(&mut entry));
                 extract_tar_entries_safe(decoder, &sub_dest, guard)?;
             } else if name.ends_with(".xz") {
-                let decoder = xz2::read::XzDecoder::new(&mut entry);
+                let decoder = Streams::new(Codec::Xz, BufReader::new(&mut entry));
                 extract_tar_entries_safe(decoder, &sub_dest, guard)?;
             } else if name.ends_with(".zst") {
                 let decoder = zstd::stream::read::Decoder::new(&mut entry)
@@ -830,11 +831,11 @@ pub(crate) fn extract_rpm_from_reader<R: Read>(
     // Detect compression and extract
     if peek[0..2] == [0x1f, 0x8b] {
         // gzip
-        let decoder = flate2::read::GzDecoder::new(chained);
+        let decoder = Streams::new(Codec::Gzip, chained);
         extract_cpio(decoder, dest_dir, guard)?;
     } else if peek[0..3] == [0xfd, 0x37, 0x7a] {
         // xz
-        let decoder = xz2::read::XzDecoder::new(chained);
+        let decoder = Streams::new(Codec::Xz, chained);
         extract_cpio(decoder, dest_dir, guard)?;
     } else if peek[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
         // zstd
@@ -843,7 +844,7 @@ pub(crate) fn extract_rpm_from_reader<R: Read>(
         extract_cpio(decoder, dest_dir, guard)?;
     } else if peek[0..3] == [0x42, 0x5a, 0x68] {
         // bzip2
-        let decoder = bzip2::read::BzDecoder::new(chained);
+        let decoder = Streams::new(Codec::Bzip2, chained);
         extract_cpio(decoder, dest_dir, guard)?;
     } else if peek[0..2] == [0x5d, 0x00] {
         // LZMA (legacy) - try xz decoder

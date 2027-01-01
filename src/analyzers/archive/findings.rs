@@ -151,9 +151,12 @@ pub(super) fn carries_system_symlinks(archive_type: FileType, contents: &[Archiv
         // A root filesystem export (`docker export`, a WSL or podman machine
         // image): its absolute links resolve inside the image once it is the
         // root, e.g. Fedora's `etc/pam.d/system-auth -> /etc/authselect/...`.
-        FileType::Tar | FileType::TarGz | FileType::TarBz2 | FileType::TarXz | FileType::TarZst => {
-            is_os_root_filesystem(contents)
-        }
+        FileType::Tar
+        | FileType::TarGz
+        | FileType::TarBz2
+        | FileType::TarXz
+        | FileType::TarLzma
+        | FileType::TarZst => is_os_root_filesystem(contents),
         _ => false,
     }
 }

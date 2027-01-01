@@ -1,8 +1,9 @@
-//! Recursive decompression of single-stream compressed files.
+//! Recursive decompression of compressed files that hold one file or a tar.
 
 // Split out of the parent module for size; it shares the parent's namespace.
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use std::io::BufReader;
 
 /// Decompress a single-file stream into `dest_dir`, applying size and ratio guards.
 ///
@@ -194,17 +195,22 @@ pub(super) fn dispatch_decompressed_file(
         | FileType::Cran
         | FileType::Cpan
         | FileType::Hackage => tar::extract_tar_entries_safe(
-            flate2::read::GzDecoder::new(reopen_decoded(&tmp, stem)?),
+            Streams::new(Codec::Gzip, BufReader::new(reopen_decoded(&tmp, stem)?)),
             dest_dir,
             guard,
         ),
         FileType::TarBz2 => tar::extract_tar_entries_safe(
-            bzip2::read::BzDecoder::new(reopen_decoded(&tmp, stem)?),
+            Streams::new(Codec::Bzip2, BufReader::new(reopen_decoded(&tmp, stem)?)),
             dest_dir,
             guard,
         ),
         FileType::TarXz => tar::extract_tar_entries_safe(
-            xz2::read::XzDecoder::new(reopen_decoded(&tmp, stem)?),
+            Streams::new(Codec::Xz, BufReader::new(reopen_decoded(&tmp, stem)?)),
+            dest_dir,
+            guard,
+        ),
+        FileType::TarLzma => tar::extract_tar_entries_safe(
+            lzma_alone_decoder(reopen_decoded(&tmp, stem)?)?,
             dest_dir,
             guard,
         ),
@@ -241,7 +247,7 @@ pub(super) fn dispatch_decompressed_file(
             decompression_depth + 1,
         ),
         FileType::Bz2 => decompress_to_file_at_depth(
-            bzip2::read::BzDecoder::new(reopen_decoded(&tmp, stem)?),
+            Streams::new(Codec::Bzip2, BufReader::new(reopen_decoded(&tmp, stem)?)),
             logical_path,
             dest_dir,
             decoded_len,
@@ -249,7 +255,7 @@ pub(super) fn dispatch_decompressed_file(
             decompression_depth + 1,
         ),
         FileType::Xz => decompress_to_file_at_depth(
-            xz2::read::XzDecoder::new(reopen_decoded(&tmp, stem)?),
+            Streams::new(Codec::Xz, BufReader::new(reopen_decoded(&tmp, stem)?)),
             logical_path,
             dest_dir,
             decoded_len,
@@ -337,15 +343,21 @@ pub(super) fn extract_pkg_arch<R: std::io::Read>(
     let compression = filefacts::container_of(FileType::PkgArch, head)
         .map_or(Compression::Zstd, |container| container.compression);
     match compression {
-        Compression::Gzip => {
-            tar::extract_tar_entries_safe(flate2::read::GzDecoder::new(reader), dest_dir, guard)
-        }
-        Compression::Bzip2 => {
-            tar::extract_tar_entries_safe(bzip2::read::BzDecoder::new(reader), dest_dir, guard)
-        }
-        Compression::Xz => {
-            tar::extract_tar_entries_safe(xz2::read::XzDecoder::new(reader), dest_dir, guard)
-        }
+        Compression::Gzip => tar::extract_tar_entries_safe(
+            Streams::new(Codec::Gzip, BufReader::new(reader)),
+            dest_dir,
+            guard,
+        ),
+        Compression::Bzip2 => tar::extract_tar_entries_safe(
+            Streams::new(Codec::Bzip2, BufReader::new(reader)),
+            dest_dir,
+            guard,
+        ),
+        Compression::Xz => tar::extract_tar_entries_safe(
+            Streams::new(Codec::Xz, BufReader::new(reader)),
+            dest_dir,
+            guard,
+        ),
         // Zstd is the modern default, and the codec the bytes did not name.
         _ => tar::extract_tar_entries_safe(
             zstd::stream::read::Decoder::new(reader).context("Failed to create zstd decoder")?,

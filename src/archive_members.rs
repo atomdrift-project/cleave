@@ -11,6 +11,7 @@
 //! it, the file is not a supported archive, or the path names a member of a
 //! *nested* archive (a `!` in it), which would need recursive extraction.
 
+use crate::analyzers::archive::streams::{Codec, Streams};
 use crate::analyzers::archive::tar_repair::BlankFieldRepair;
 use anyhow::{Context as _, Result};
 use rustc_hash::FxHashMap;
@@ -296,11 +297,11 @@ fn tar_stream<'a>(mut input: impl BufRead + 'a, apk: bool) -> Result<Option<Box<
                 .take(crate::analyzers::archive::MAX_TOTAL_SIZE),
         )
     } else if data.starts_with(&[0x1f, 0x8b]) {
-        Box::new(flate2::bufread::GzDecoder::new(input))
+        Box::new(Streams::new(Codec::Gzip, input))
     } else if data.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
-        Box::new(xz2::bufread::XzDecoder::new(input))
+        Box::new(Streams::new(Codec::Xz, input))
     } else if data.starts_with(b"BZh") {
-        Box::new(bzip2::bufread::BzDecoder::new(input))
+        Box::new(Streams::new(Codec::Bzip2, input))
     } else if data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         let Ok(decoder) = zstd::stream::read::Decoder::with_buffer(input) else {
             return Ok(None);

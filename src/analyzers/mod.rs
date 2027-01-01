@@ -471,6 +471,7 @@ impl FileTypeExt for FileType {
             | FileType::TarGz
             | FileType::TarBz2
             | FileType::TarXz
+            | FileType::TarLzma
             | FileType::TarZst => vec!["tar", "archive"],
             FileType::Gz
             | FileType::Bz2

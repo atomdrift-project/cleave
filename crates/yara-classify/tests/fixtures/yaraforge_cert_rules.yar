@@ -2,7 +2,7 @@
 // (third-party/YARAForge/yara-rules-full.yar in the traits repo), kept here so
 // `test_exact_third_party_cert_examples_classify_as_pe` asserts against real
 // upstream text instead of a hand-typed paraphrase. Both rules carry their
-// PE signal only in `pe.signatures[...]` — no `uint16(0) == 0x4D5A` string
+// PE signal only in `pe.signatures[...]` — no `uint16(0) == 0x5A4D` string
 // literal and no `filetype` metadata — which is exactly the shape that used to
 // fall through to YaraTier::Unknown. Upstream attribution and license URLs are
 // preserved in each rule's metadata block; copy rules in verbatim rather than

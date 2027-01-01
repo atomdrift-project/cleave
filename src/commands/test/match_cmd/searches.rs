@@ -915,7 +915,8 @@ pub(super) fn kv(ctx: &MatchCtx<'_>) -> Outcome {
         );
 
         // Use the actual value evaluator with caching
-        let evidence = composite_rules::evaluators::evaluate_kv(&condition, &eval_ctx);
+        let evidence = composite_rules::evaluators::evaluate_kv_counted(&condition, &eval_ctx)
+            .map(|(evidence, _)| evidence);
         let _matched = evidence.is_some();
 
         let mut out = String::new();

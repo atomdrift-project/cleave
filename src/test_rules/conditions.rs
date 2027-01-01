@@ -452,7 +452,9 @@ impl<'a> RuleDebugger<'a> {
             None,
         );
 
-        if let Some(evidence) = crate::composite_rules::evaluators::evaluate_kv(&condition, &ctx) {
+        if let Some((evidence, _)) =
+            crate::composite_rules::evaluators::evaluate_kv_counted(&condition, &ctx)
+        {
             let mut result = ConditionDebugResult::new(desc, true);
             result.details.push(format!("Matched: {}", evidence.value));
             if let Some(loc) = &evidence.location {

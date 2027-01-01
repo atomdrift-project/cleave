@@ -221,8 +221,25 @@ fn read_indexed(
     cap: u64,
     salvage: bool,
 ) -> Result<(Vec<u8>, bool)> {
-    let compressed = member_extent(data, entry)?;
     let cap_len = usize::try_from(cap).unwrap_or(usize::MAX);
+    // Android reads a compression method it does not know as stored. The
+    // compressed size beside an invented one is false too, often zero, so the
+    // CRC is what shows these bytes are the member.
+    if entry.compression_method.as_deref() == Some("other") {
+        let stored = ArchiveEntry {
+            compressed_size: Some(entry.size_bytes),
+            ..entry.clone()
+        };
+        let bytes = member_extent(data, &stored)?;
+        if entry.crc32 != Some(crc32fast::hash(bytes)) {
+            anyhow::bail!("unknown compression method");
+        }
+        return Ok((
+            bytes[..bytes.len().min(cap_len)].to_vec(),
+            bytes.len() > cap_len,
+        ));
+    }
+    let compressed = member_extent(data, entry)?;
     let inflate = |decoder: &mut dyn Read| -> Result<(Vec<u8>, bool)> {
         let mut out = Vec::with_capacity(entry.size_bytes.min(16 * 1024 * 1024) as usize);
         if let Err(error) = decoder.take(cap.saturating_add(1)).read_to_end(&mut out)
@@ -424,8 +441,18 @@ pub(crate) fn extract_zip_entries_safe<R: Read + Seek>(
                 continue;
             }
 
-            if let Some(parent) = outpath.parent() {
-                fs::create_dir_all(parent)?;
+            // A member named beneath another member's file (`a` then `a/b`)
+            // has nowhere to go on disk. It costs itself, not the archive.
+            if let Some(parent) = outpath.parent()
+                && let Err(error) = fs::create_dir_all(parent)
+            {
+                if parent.ancestors().any(Path::is_file) {
+                    guard.add_extraction_note(format!(
+                        "{entry_name}: named beneath another member's file, skipped"
+                    ));
+                    continue;
+                }
+                return Err(error.into());
             }
 
             // Extract with size limit and cancellation support
@@ -514,9 +541,22 @@ mod tests {
     }
 }
 
+/// Whether the APK's manifest is stored unencrypted. Android installs from that
+/// manifest and never asks for a password, so a member that is encrypted beside
+/// it is filler no device reads. Droppers add such filler, along with members
+/// named beneath `classes.dex/`, to fail an extractor that stops at either.
+pub(super) fn apk_manifest_is_plaintext(entries: &[ArchiveEntry]) -> bool {
+    entries
+        .iter()
+        .any(|e| e.path == "AndroidManifest.xml" && !e.encrypted)
+}
+
 /// Recover members with false encryption flags only after bounded decompression
-/// reproduces the complete declared size and CRC. Real encryption still takes
-/// the password path; the original forensic flag remains in archive metadata.
+/// reproduces the complete declared size and, for a stored member, the CRC.
+/// Ciphertext does not inflate to a declared size by accident, and Android does
+/// not check an APK member's CRC, so a wrong CRC on a deflated member is one
+/// more false header field. Real encryption still takes the password path; the
+/// original forensic flag remains in archive metadata.
 pub(super) fn read_verified_plaintext_member(
     data: &[u8],
     entry: &ArchiveEntry,
@@ -529,7 +569,8 @@ pub(super) fn read_verified_plaintext_member(
         .crc32
         .ok_or_else(|| anyhow::anyhow!("missing plaintext CRC"))?;
     let bytes = read_indexed_member(data, entry, limit)?;
-    if bytes.len() as u64 != entry.size_bytes || crc32fast::hash(&bytes) != crc {
+    let deflated = entry.compression_method.as_deref() == Some("deflate") && !bytes.is_empty();
+    if bytes.len() as u64 != entry.size_bytes || !(deflated || crc32fast::hash(&bytes) == crc) {
         anyhow::bail!("encrypted member is not verified plaintext");
     }
     Ok(bytes)
@@ -548,7 +589,8 @@ pub(super) fn only_plaintext_encryption_flags(data: &[u8], entries: &[ArchiveEnt
         seen += 1;
         if seen > 128
             || entry.size_bytes > remaining
-            || entry.size_bytes > entry.compressed_size.unwrap_or(0).saturating_mul(1000)
+            || (entry.compression_method.as_deref() != Some("other")
+                && entry.size_bytes > entry.compressed_size.unwrap_or(0).saturating_mul(1000))
             || read_verified_plaintext_member(data, entry, remaining).is_err()
         {
             return false;
@@ -586,6 +628,25 @@ mod plaintext_flag_tests {
         assert!(!only_plaintext_encryption_flags(bytes, &[e.clone()]));
         e = entry(bytes);
         e.size_bytes += 1;
+        assert!(read_verified_plaintext_member(bytes, &e, 100).is_err());
+        // Android ignores an APK member's CRC, and only plaintext inflates to
+        // the declared size.
+        let mut deflated = flate2::write::DeflateEncoder::new(Vec::new(), Default::default());
+        std::io::Write::write_all(&mut deflated, bytes)?;
+        let deflated = deflated.finish()?;
+        e = entry(bytes);
+        e.compression_method = Some("deflate".into());
+        e.compressed_size = Some(deflated.len() as u64);
+        e.crc32 = Some(1);
+        assert_eq!(read_verified_plaintext_member(&deflated, &e, 100)?, bytes);
+        // An invented method is stored data, whatever its compressed size says,
+        // and only its CRC tells it from ciphertext.
+        e = entry(bytes);
+        e.compression_method = Some("other".into());
+        e.compressed_size = Some(0);
+        assert_eq!(read_verified_plaintext_member(bytes, &e, 100)?, bytes);
+        assert!(only_plaintext_encryption_flags(bytes, &[e.clone()]));
+        e.crc32 = Some(1);
         assert!(read_verified_plaintext_member(bytes, &e, 100).is_err());
         e = entry(bytes);
         e.data_offset = Some(u64::MAX);

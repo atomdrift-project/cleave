@@ -760,6 +760,10 @@ impl super::CapabilityMapper {
         let leaf_context: FxHashSet<&str> = leaf_ids.iter().map(String::as_str).collect();
         self.apply_retroactive_unless_suppression_with_targets(
             &mut report.findings,
+            crate::composite_rules::ReportLayout {
+                archive_contents: &report.archive_contents,
+                file_type: &report.target.file_type,
+            },
             Some(&sink),
             None,
             None,
@@ -874,9 +878,12 @@ impl super::CapabilityMapper {
     pub(crate) fn apply_retroactive_unless_suppression_to_findings(
         &self,
         findings: &mut Vec<Finding>,
+        layout: crate::composite_rules::ReportLayout<'_>,
         sink: Option<&crate::types::SuppressionSink>,
     ) {
-        self.apply_retroactive_unless_suppression_with_targets(findings, sink, None, None, None);
+        self.apply_retroactive_unless_suppression_with_targets(
+            findings, layout, sink, None, None, None,
+        );
     }
 
     /// Recheck findings produced at container scope without reinterpreting
@@ -884,10 +891,12 @@ impl super::CapabilityMapper {
     pub(crate) fn apply_retroactive_unless_suppression_to_selected_findings(
         &self,
         findings: &mut Vec<Finding>,
+        layout: crate::composite_rules::ReportLayout<'_>,
         targets: &FxHashSet<String>,
     ) {
         self.apply_retroactive_unless_suppression_with_targets(
             findings,
+            layout,
             None,
             Some(targets),
             None,
@@ -921,6 +930,7 @@ impl super::CapabilityMapper {
     pub(super) fn apply_retroactive_unless_suppression_with_targets(
         &self,
         findings: &mut Vec<Finding>,
+        layout: crate::composite_rules::ReportLayout<'_>,
         sink: Option<&crate::types::SuppressionSink>,
         targets: Option<&FxHashSet<String>>,
         unless_context: Option<&FxHashSet<&str>>,
@@ -1040,7 +1050,22 @@ impl super::CapabilityMapper {
                             .iter()
                             .any(|id| self.unless_trait_id_matches(id, visible))
                     });
-                    should_suppress.then(|| finding.id.clone())
+                    if !should_suppress {
+                        return None;
+                    }
+                    // A parent-aware `downgrade:` opts its rule into the
+                    // parent's exceptions, wherever its evidence lies.
+                    let parent_aware = parent_scoped_unless
+                        .is_some_and(|set| set.contains(finding.id.as_str()));
+                    (parent_aware
+                        || self.exception_covers(
+                            finding,
+                            *source,
+                            findings,
+                            unless_context.filter(|_| !leaf_scoped),
+                            layout,
+                        ))
+                    .then(|| finding.id.clone())
                 })
                 .collect();
 
@@ -1076,6 +1101,67 @@ impl super::CapabilityMapper {
             legs.extend(leg_context.into_iter().flatten().copied());
             self.remove_findings_and_orphaned_dependents(findings, suppressed, &legs);
         }
+    }
+
+    /// Whether an `unless:` of `finding`'s rule holds, under the rule's scope,
+    /// in every unit the finding has evidence in. A copy located in two
+    /// members stays when only one of them is excepted.
+    fn exception_covers(
+        &self,
+        finding: &Finding,
+        source: super::UnlessSource,
+        findings: &[Finding],
+        host_ids: Option<&FxHashSet<&str>>,
+        layout: crate::composite_rules::ReportLayout<'_>,
+    ) -> bool {
+        use crate::composite_rules::Scope;
+        let scope = match source {
+            super::UnlessSource::Trait(_) => Scope::File,
+            super::UnlessSource::Composite(i) => self.rules.composite(i).effective_scope(),
+        };
+        if scope == Scope::Outer {
+            return true;
+        }
+        let references: Vec<&str> = self
+            .unless_conditions(source)
+            .iter()
+            .flat_map(Condition::trait_references)
+            .map(String::as_str)
+            .collect();
+        let suppressors: Vec<&Finding> = findings
+            .iter()
+            .filter(|f| {
+                references
+                    .iter()
+                    .any(|id| self.trait_reference_matches(id, &f.id))
+            })
+            .collect();
+        // The host's findings are about the file its anonymous leaves are in.
+        let host_excepts = host_ids.is_some_and(|ids| {
+            references
+                .iter()
+                .any(|id| self.unless_trait_id_matches(id, ids))
+        });
+        let mut units: FxHashSet<&str> = finding
+            .evidence
+            .iter()
+            .map(|e| {
+                scope.exception_key(
+                    e.location.as_deref(),
+                    layout.archive_contents,
+                    layout.file_type,
+                )
+            })
+            .collect();
+        if units.is_empty() {
+            units.insert("");
+        }
+        units.iter().all(|unit| {
+            (unit.is_empty() && host_excepts)
+                || suppressors
+                    .iter()
+                    .any(|f| scope.holds_in(f, unit, layout.archive_contents, layout.file_type))
+        })
     }
 
     /// The findings whose ids satisfy `finding`'s `unless:` legs, with the bytes

@@ -289,7 +289,9 @@ impl ExtractionGuard {
             .claimed_paths
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if claimed.insert(fold(&path)) {
+        // A directory holds the name when members beneath it came first
+        // (`a/b` then `a`), a layout only an archive can represent.
+        if !path.is_dir() && claimed.insert(fold(&path)) {
             return path;
         }
 

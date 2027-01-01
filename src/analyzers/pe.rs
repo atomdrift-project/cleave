@@ -50,6 +50,50 @@ fn overlay_archive_bytes<'a>(
     data.get(start..end)
 }
 
+/// Cabinets unpacked from one overlay. WiX Burn writes one for its own
+/// interface and one per container, of which bundles rarely have several.
+const MAX_OVERLAY_CABINETS: usize = 16;
+
+/// Each cabinet in `overlay`, by its own declared length.
+///
+/// A WiX Burn installer appends its interface as one cabinet and the packages
+/// it installs as another, often with the stub's signature between them. Only
+/// the first starts the overlay, and it holds none of what gets installed.
+fn overlay_cabinets(overlay: &[u8]) -> Vec<&[u8]> {
+    const MAGIC: &[u8] = b"MSCF\0\0\0\0";
+    let mut cabinets = Vec::new();
+    let mut rest = overlay;
+    while let Some((_, found)) =
+        memchr::memmem::find(rest, MAGIC).and_then(|at| rest.split_at_checked(at))
+    {
+        let Some((cabinet, after)) = split_cabinet(found) else {
+            rest = found.get(MAGIC.len()..).unwrap_or_default();
+            continue;
+        };
+        if cabinets.len() == MAX_OVERLAY_CABINETS {
+            tracing::warn!(
+                limit = MAX_OVERLAY_CABINETS,
+                "Overlay holds more cabinets than are unpacked"
+            );
+            break;
+        }
+        cabinets.push(cabinet);
+        rest = after;
+    }
+    cabinets
+}
+
+/// Split `data` after the cabinet it starts with, if that cabinet's header is
+/// sound and all of it is there.
+fn split_cabinet(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let header: &[u8; 36] = data.first_chunk()?;
+    let size = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    // Version 1.3 is the only one written; then the folder and file counts.
+    let sound = header[24..26] == [3, 1] && header[26..28] != [0, 0] && header[28..30] != [0, 0];
+    let size = usize::try_from(size).ok().filter(|&n| sound && n >= 36)?;
+    data.split_at_checked(size)
+}
+
 /// Locate a 7z payload immediately following a 7-Zip SFX configuration.
 fn sfx_config_archive(overlay: &[u8]) -> Option<&[u8]> {
     let config = overlay.strip_prefix(b"\xef\xbb\xbf").unwrap_or(overlay);
@@ -715,6 +759,20 @@ impl PEAnalyzer {
             )
         {
             adopt_overlay(&mut report, &mut tools_used, overlay_analysis);
+        }
+        if let Some(("cab", overlay_data)) = overlay_archive {
+            for cabinet in overlay_cabinets(overlay_data).into_iter().skip(1) {
+                if let Ok(overlay_analysis) = crate::analyzers::overlay::analyze_overlay(
+                    cabinet,
+                    "cab",
+                    &report.target.path,
+                    &self.engine,
+                    self.yara_engine.clone(),
+                    Some(&self.archive_config),
+                ) {
+                    adopt_overlay(&mut report, &mut tools_used, overlay_analysis);
+                }
+            }
         }
 
         // NSIS / Inno Setup detection

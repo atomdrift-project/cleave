@@ -720,7 +720,8 @@ fn outer_scope_is_a_no_op_passthrough() {
     let tags = vec![tag(0, "archive:a.so"), tag(1, "archive:b.so")];
 
     let (filtered_ev, filtered_tags) = rule
-        .apply_scope_filter(evidence, tags, &[], "")
+        .apply_scope_filter(evidence, tags, &[], "", |_| false)
+        .held()
         .expect("outer never rejects");
     assert_eq!(filtered_ev.len(), 2);
     assert_eq!(filtered_tags.len(), 2);
@@ -732,7 +733,11 @@ fn leaf_scope_rejects_when_conditions_span_two_leaves() {
     let evidence = vec![ev("archive:a.so"), ev("archive:b.so")];
     let tags = vec![tag(0, "archive:a.so"), tag(1, "archive:b.so")];
 
-    assert!(rule.apply_scope_filter(evidence, tags, &[], "").is_none());
+    assert!(
+        rule.apply_scope_filter(evidence, tags, &[], "", |_| false)
+            .held()
+            .is_none()
+    );
 }
 
 #[test]
@@ -742,7 +747,8 @@ fn leaf_scope_accepts_when_both_conditions_in_one_leaf() {
     let tags = vec![tag(0, "archive:a.so"), tag(1, "archive:a.so")];
 
     let (filtered_ev, _) = rule
-        .apply_scope_filter(evidence, tags, &[], "")
+        .apply_scope_filter(evidence, tags, &[], "", |_| false)
+        .held()
         .expect("both in same leaf");
     assert_eq!(filtered_ev.len(), 2);
 }
@@ -754,7 +760,8 @@ fn leaf_scope_pools_byte_offsets_in_same_raw_input() {
     let tags = vec![tag(0, "0x10"), tag(1, "0x30")];
 
     let (filtered_ev, _) = rule
-        .apply_scope_filter(evidence, tags, &[], "")
+        .apply_scope_filter(evidence, tags, &[], "", |_| false)
+        .held()
         .expect("byte offsets share the raw input leaf");
     assert_eq!(filtered_ev.len(), 2);
 }
@@ -765,7 +772,11 @@ fn leaf_scope_keeps_archive_member_identity_for_byte_offsets() {
     let evidence = vec![ev("archive:a.bin:0x10"), ev("archive:b.bin:0x30")];
     let tags = vec![tag(0, "archive:a.bin:0x10"), tag(1, "archive:b.bin:0x30")];
 
-    assert!(rule.apply_scope_filter(evidence, tags, &[], "").is_none());
+    assert!(
+        rule.apply_scope_filter(evidence, tags, &[], "", |_| false)
+            .held()
+            .is_none()
+    );
 }
 
 #[test]
@@ -782,7 +793,8 @@ fn leaf_scope_drops_evidence_from_losing_buckets() {
     ];
 
     let (filtered_ev, filtered_tags) = rule
-        .apply_scope_filter(evidence, tags, &[], "")
+        .apply_scope_filter(evidence, tags, &[], "", |_| false)
+        .held()
         .expect("a.so bucket wins");
     assert_eq!(filtered_ev.len(), 2);
     assert!(
@@ -800,7 +812,8 @@ fn archive_scope_accepts_two_entries_in_same_archive() {
     let tags = vec![tag(0, "archive:a.so"), tag(1, "archive:b.so")];
 
     let (filtered_ev, _) = rule
-        .apply_scope_filter(evidence, tags, &[], "")
+        .apply_scope_filter(evidence, tags, &[], "", |_| false)
+        .held()
         .expect("same archive");
     assert_eq!(filtered_ev.len(), 2);
 }
@@ -817,7 +830,11 @@ fn archive_scope_rejects_two_entries_in_different_nested_archives() {
         tag(1, "archive:outer.zip!inner2.zip!b.so"),
     ];
 
-    assert!(rule.apply_scope_filter(evidence, tags, &[], "").is_none());
+    assert!(
+        rule.apply_scope_filter(evidence, tags, &[], "", |_| false)
+            .held()
+            .is_none()
+    );
 }
 
 /// The container pass hands `nest` each member's evidence twice: prefixed
@@ -838,7 +855,11 @@ fn nest_scope_ignores_unlocated_evidence_from_unrelated_classes() {
         tag(1, "archive:com/x/Other$T.class:value:class.strings[*]"),
         tag(1, "value:class.strings[*]"),
     ];
-    assert!(rule.apply_scope_filter(evidence, tags, &[], "").is_none());
+    assert!(
+        rule.apply_scope_filter(evidence, tags, &[], "", |_| false)
+            .held()
+            .is_none()
+    );
 }
 
 #[test]
@@ -857,7 +878,8 @@ fn nest_scope_pools_a_class_with_its_inner_class() {
         tag(1, "value:class.strings[*]"),
     ];
     let (kept, _) = rule
-        .apply_scope_filter(evidence, tags, &[], "")
+        .apply_scope_filter(evidence, tags, &[], "", |_| false)
+        .held()
         .expect("nestmates pool");
     assert_eq!(kept.len(), 2, "only the located nest evidence is kept");
 }
@@ -875,7 +897,8 @@ fn archive_scope_pools_entries_in_same_nested_archive() {
     ];
 
     let (filtered_ev, _) = rule
-        .apply_scope_filter(evidence, tags, &[], "")
+        .apply_scope_filter(evidence, tags, &[], "", |_| false)
+        .held()
         .expect("same nested archive");
     assert_eq!(filtered_ev.len(), 2);
 }
@@ -896,7 +919,8 @@ fn file_scope_pools_decoded_layers_with_their_input() {
     ];
 
     let (filtered_ev, _) = rule
-        .apply_scope_filter(evidence, tags, &[], "")
+        .apply_scope_filter(evidence, tags, &[], "", |_| false)
+        .held()
         .expect("file scope pools input + decoded layers");
     assert_eq!(filtered_ev.len(), 2);
 }
@@ -913,7 +937,11 @@ fn leaf_scope_separates_decoded_layers_from_each_other() {
         tag(1, "encoding_chain:base64+zlib"),
     ];
 
-    assert!(rule.apply_scope_filter(evidence, tags, &[], "").is_none());
+    assert!(
+        rule.apply_scope_filter(evidence, tags, &[], "", |_| false)
+            .held()
+            .is_none()
+    );
 }
 
 #[test]
@@ -925,7 +953,8 @@ fn single_condition_rule_satisfies_any_scope() {
     let tags = vec![tag(0, "archive:a.so"), tag(0, "archive:b.so")];
 
     let (filtered_ev, _) = rule
-        .apply_scope_filter(evidence, tags, &[], "")
+        .apply_scope_filter(evidence, tags, &[], "", |_| false)
+        .held()
         .expect("single condition is trivially in-scope");
     assert_eq!(filtered_ev.len(), 1);
 }
@@ -953,5 +982,9 @@ fn file_scope_requires_every_all_condition_in_the_same_file() {
         tag(3, "parent.exe!!child.dll"),
     ];
 
-    assert!(rule.apply_scope_filter(evidence, tags, &[], "").is_none());
+    assert!(
+        rule.apply_scope_filter(evidence, tags, &[], "", |_| false)
+            .held()
+            .is_none()
+    );
 }

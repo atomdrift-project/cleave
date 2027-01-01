@@ -97,6 +97,13 @@ pub(crate) enum Scope {
     Leaf,
 }
 
+/// What [`Scope::key`] reads of a report to tell its members apart.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ReportLayout<'a> {
+    pub(crate) archive_contents: &'a [crate::types::ArchiveEntry],
+    pub(crate) file_type: &'a str,
+}
+
 impl Scope {
     /// Compute the scope key for a piece of evidence given its
     /// `Evidence.location`. Two evidence items share scope iff their
@@ -158,6 +165,55 @@ impl Scope {
 }
 
 impl Scope {
+    /// The unit an `unless:` match or the finding it guards belongs to. An
+    /// exception holds only where both share a unit, as `all:`/`any:` legs
+    /// must share a [`Self::key`].
+    ///
+    /// The empty string is the analyzed file itself. Evidence a container
+    /// owns is stamped `archive:`, and a label that names no other unit (a
+    /// YARA namespace, an overlay) is still the file's own.
+    pub(crate) fn exception_key<'a>(
+        self,
+        location: Option<&'a str>,
+        archive_contents: &[crate::types::ArchiveEntry],
+        top_level_file_type: &str,
+    ) -> &'a str {
+        let key = self.key(location, archive_contents, top_level_file_type);
+        let names_unit = match key {
+            "archive" | "archive:" => false,
+            _ if key.starts_with("archive:") => true,
+            _ => {
+                self == Self::Leaf
+                    && (key.starts_with(ANONYMOUS_LEAF_PREFIX)
+                        || key.starts_with("encoding_chain:")
+                        || key.starts_with("embedded"))
+            }
+        };
+        if names_unit { key } else { "" }
+    }
+
+    /// Whether `finding` has evidence in the unit `key` names
+    /// ([`Self::exception_key`]). One without evidence is about the file.
+    pub(crate) fn holds_in(
+        self,
+        finding: &Finding,
+        key: &str,
+        archive_contents: &[crate::types::ArchiveEntry],
+        top_level_file_type: &str,
+    ) -> bool {
+        // An anonymous leaf is a part of the file, so what excepts the file
+        // excepts the leaf. A bundled member is a file of its own.
+        let in_leaf = key.starts_with(ANONYMOUS_LEAF_PREFIX);
+        if finding.evidence.is_empty() {
+            return key.is_empty() || in_leaf;
+        }
+        finding.evidence.iter().any(|e| {
+            let unit =
+                self.exception_key(e.location.as_deref(), archive_contents, top_level_file_type);
+            unit == key || (in_leaf && unit.is_empty())
+        })
+    }
+
     /// Whether this scope can join evidence from different files, which is
     /// what makes a composite run in the container pass and what obliges it
     /// to name a container type in `for:`.

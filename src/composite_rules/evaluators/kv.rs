@@ -547,9 +547,14 @@ pub(crate) fn navigate<'a>(value: &'a Value, segments: &[PathSegment]) -> Vec<&'
 /// filefacts parsed (manifests, unit files, property lists, MSBuild
 /// projects) beside the facts it derived and those cleave's analyzers merged.
 ///
-/// Returns Some(Evidence) if the condition matches, None otherwise.
+/// Returns the evidence of the first match, with how many of the values at the
+/// path match: what a trait's `count_min` and `count_max` bound. None if the
+/// condition does not match.
 #[must_use]
-pub(crate) fn evaluate_kv(condition: &Condition, ctx: &EvaluationContext<'_>) -> Option<Evidence> {
+pub(crate) fn evaluate_kv_counted(
+    condition: &Condition,
+    ctx: &EvaluationContext<'_>,
+) -> Option<(Evidence, usize)> {
     let _mp = crate::mem_profile::phase(crate::mem_profile::Phase::EvalKv);
     let Condition::Kv(KvQuery {
         path,
@@ -576,7 +581,8 @@ pub(crate) fn evaluate_kv(condition: &Condition, ctx: &EvaluationContext<'_>) ->
     // entry. Always case-insensitive + whitespace-trimmed; if you need
     // strict matching, use `exact:` against a literal.
     if eq.is_some() || ne.is_some() {
-        return evaluate_kv_eq_ne(path, eq.as_deref(), ne.as_deref(), *match_mode, ctx);
+        return evaluate_kv_eq_ne(path, eq.as_deref(), ne.as_deref(), *match_mode, ctx)
+            .map(|evidence| (evidence, 1));
     }
 
     let tree = ctx.report.values_tree.as_ref()?;
@@ -618,13 +624,16 @@ pub(crate) fn evaluate_kv(condition: &Condition, ctx: &EvaluationContext<'_>) ->
                 return None;
             }
             if !*should_exist && !resolved {
-                return Some(Evidence {
-                    method: "value".to_string(),
-                    source: file_path.display().to_string(),
-                    value: format!("field '{}' does not exist", path),
-                    location: Some(format!("value:{}", path)),
-                    ..Default::default()
-                });
+                return Some((
+                    Evidence {
+                        method: "value".to_string(),
+                        source: file_path.display().to_string(),
+                        value: format!("field '{}' does not exist", path),
+                        location: Some(format!("value:{}", path)),
+                        ..Default::default()
+                    },
+                    1,
+                ));
             }
         }
         if !resolved {
@@ -649,13 +658,16 @@ pub(crate) fn evaluate_kv(condition: &Condition, ctx: &EvaluationContext<'_>) ->
         if matcher.matches(cur) {
             let matched_value = format_evidence_value_with_size(cur, *length_min, *length_max);
             let segments = parse_path(path).ok()?;
-            return Some(Evidence {
-                method: "value".to_string(),
-                source: file_path.display().to_string(),
-                value: matched_value,
-                location: Some(kv_location(path, &segments, ctx)),
-                ..Default::default()
-            });
+            return Some((
+                Evidence {
+                    method: "value".to_string(),
+                    source: file_path.display().to_string(),
+                    value: matched_value,
+                    location: Some(kv_location(path, &segments, ctx)),
+                    ..Default::default()
+                },
+                1,
+            ));
         }
         return None;
     }
@@ -692,13 +704,16 @@ pub(crate) fn evaluate_kv(condition: &Condition, ctx: &EvaluationContext<'_>) ->
         }
         if !*should_exist && !path_found {
             // exists: false and path not found - match!
-            return Some(Evidence {
-                method: "value".to_string(),
-                source: file_path.display().to_string(),
-                value: format!("field '{}' does not exist", path),
-                location: Some(format!("value:{}", path)),
-                ..Default::default()
-            });
+            return Some((
+                Evidence {
+                    method: "value".to_string(),
+                    source: file_path.display().to_string(),
+                    value: format!("field '{}' does not exist", path),
+                    location: Some(format!("value:{}", path)),
+                    ..Default::default()
+                },
+                1,
+            ));
         }
     }
 
@@ -727,21 +742,16 @@ pub(crate) fn evaluate_kv(condition: &Condition, ctx: &EvaluationContext<'_>) ->
     matcher.is_check = *is_check;
     matcher.not = not.clone().unwrap_or_default();
 
-    // Check if any value matches
-    for value in &values {
-        if matcher.matches(value) {
-            let matched_value = format_evidence_value_with_size(value, *length_min, *length_max);
-            return Some(Evidence {
-                method: "value".to_string(),
-                source: file_path.display().to_string(),
-                value: matched_value,
-                location: Some(kv_location(path, &segments, ctx)),
-                ..Default::default()
-            });
-        }
-    }
-
-    None
+    let mut matching = values.iter().filter(|value| matcher.matches(value));
+    let first = matching.next()?;
+    let evidence = Evidence {
+        method: "value".to_string(),
+        source: file_path.display().to_string(),
+        value: format_evidence_value_with_size(first, *length_min, *length_max),
+        location: Some(kv_location(path, &segments, ctx)),
+        ..Default::default()
+    };
+    Some((evidence, 1 + matching.count()))
 }
 
 /// Resolve the evidence location for a matched kv path so the finding anchors

@@ -231,7 +231,14 @@ impl OfficeAnalyzer {
         // scope rules keep apart.
         self.engine
             .rules()
-            .apply_retroactive_unless_suppression_to_findings(&mut report.findings, None);
+            .apply_retroactive_unless_suppression_to_findings(
+                &mut report.findings,
+                crate::composite_rules::ReportLayout {
+                    archive_contents: &report.archive_contents,
+                    file_type: &report.target.file_type,
+                },
+                None,
+            );
 
         report
     }

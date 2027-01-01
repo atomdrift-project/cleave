@@ -1159,6 +1159,63 @@ fn mixed_zip_preserves_readable_members_when_password_unknown() {
     }
 }
 
+/// A file and members named beneath it cannot both exist on disk. Whichever
+/// comes first, the archive's other members must still be read.
+#[test]
+fn a_file_sharing_a_directory_name_does_not_end_extraction() {
+    use zip::write::SimpleFileOptions;
+    for names in [["a.dex/x.png", "a.dex"], ["a.dex", "a.dex/x.png"]] {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in names.into_iter().chain(["after.txt"]) {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(name.as_bytes()).unwrap();
+        }
+        let data = writer.finish().unwrap().into_inner();
+        let output = tempfile::tempdir().unwrap();
+        super::zip::extract_zip_from_data(&data, output.path(), &ExtractionGuard::new(), &[])
+            .unwrap();
+        let read = |name: &str| std::fs::read(output.path().join(name)).ok();
+        assert_eq!(read("after.txt").as_deref(), Some(&b"after.txt"[..]));
+        assert_eq!(
+            read("a.dex").or_else(|| read("a~2.dex")).as_deref(),
+            Some(&b"a.dex"[..])
+        );
+    }
+}
+
+/// Encrypted filler beside a plaintext manifest must not cost the APK its
+/// code, even when other members are named beneath `classes.dex/`.
+#[test]
+fn apk_with_encrypted_filler_keeps_its_dex_member() {
+    use zip::write::SimpleFileOptions;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let filler = SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "unknown");
+    for (name, options) in [
+        ("okhttp3/000/d.class", filler),
+        ("classes.dex/x.png", SimpleFileOptions::default()),
+        ("AndroidManifest.xml", SimpleFileOptions::default()),
+        ("classes.dex", SimpleFileOptions::default()),
+    ] {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(b"dex\n035\0").unwrap();
+    }
+    let data = writer.finish().unwrap().into_inner();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("filler.apk");
+    std::fs::write(&path, data).unwrap();
+    let report = ArchiveAnalyzer::new()
+        .with_zip_passwords(vec!["infected".to_owned()])
+        .analyze(&path)
+        .unwrap();
+    assert!(
+        report.files.iter().any(|file| file.path == "classes.dex"),
+        "{:?}",
+        report.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn mixed_zip_detects_encrypted_member_after_first_ten() {
     use zip::write::SimpleFileOptions;

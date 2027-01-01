@@ -178,7 +178,20 @@ impl super::CapabilityMapper {
             } else {
                 continue;
             };
-            let context: FxHashSet<&str> = parent_findings.iter().map(|f| f.id.as_str()).collect();
+            // What the parent inherited from another member is not about the
+            // file this leaf is part of.
+            let context: FxHashSet<&str> = parent_findings
+                .iter()
+                .filter(|f| {
+                    crate::composite_rules::Scope::File.holds_in(
+                        f,
+                        "",
+                        &report.archive_contents,
+                        &report.target.file_type,
+                    )
+                })
+                .map(|f| f.id.as_str())
+                .collect();
             let original: FxHashSet<_> = report.files[idx]
                 .findings
                 .iter()
@@ -187,6 +200,10 @@ impl super::CapabilityMapper {
             let mut survivors = report.files[idx].findings.clone();
             self.apply_retroactive_unless_suppression_with_targets(
                 &mut survivors,
+                crate::composite_rules::ReportLayout {
+                    archive_contents: &report.archive_contents,
+                    file_type: &report.target.file_type,
+                },
                 None,
                 None,
                 Some(&context),

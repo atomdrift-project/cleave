@@ -688,8 +688,13 @@ fn eval_condition(
                     }
                     _ => condition,
                 };
-                if let Some(evidence) = super::evaluators::evaluate_kv(condition, ctx) {
-                    ConditionResult::matched_with(vec![evidence])
+                if let Some((evidence, match_count)) =
+                    super::evaluators::evaluate_kv_counted(condition, ctx)
+                {
+                    ConditionResult {
+                        match_count,
+                        ..ConditionResult::matched_with(vec![evidence])
+                    }
                 } else {
                     ConditionResult::no_match()
                 }
@@ -1542,6 +1547,51 @@ fn evidence_within_byte_range_grouped(
     }
 
     None
+}
+
+/// Tell a debug collector which `unless:` condition withheld the rule. For a
+/// directory reference it names the rules that matched, the real suppressors.
+fn record_exception_skip(
+    ctx: &EvaluationContext<'_>,
+    condition: &Condition,
+    result: &crate::composite_rules::context::ConditionResult,
+) {
+    ctx.record_skip(|| {
+        let concrete = if result.matched_trait_ids.is_empty() {
+            String::new()
+        } else {
+            format!(" [matched: {}]", result.matched_trait_ids.join(", "))
+        };
+        super::debug::SkipReason::UnlessConditionMatched {
+            condition_desc: format!("{condition:?}{concrete}"),
+        }
+    });
+}
+
+/// Whether a matched `unless:` condition applies to evidence in the unit `key`
+/// names, under the rule's `scope`.
+fn exception_holds(
+    scope: Scope,
+    key: &str,
+    condition: &Condition,
+    result: &crate::composite_rules::context::ConditionResult,
+    ctx: &EvaluationContext<'_>,
+) -> bool {
+    // Only a rule reference can be met by another file's finding; any other
+    // condition reads the analyzed file. The findings are read rather than
+    // `result.evidence`, whose cap could drop the one in scope.
+    scope == Scope::Outer
+        || !matches!(condition, Condition::Trait { .. })
+        || result.matched_trait_ids.iter().any(|id| {
+            ctx.findings.exact(id).any(|finding| {
+                scope.holds_in(
+                    finding,
+                    key,
+                    &ctx.report.archive_contents,
+                    &ctx.report.target.file_type,
+                )
+            })
+        })
 }
 
 /// The legs behind one fired `unless:`/`downgrade:` condition, with the bytes

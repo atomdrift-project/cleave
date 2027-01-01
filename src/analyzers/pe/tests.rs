@@ -472,3 +472,28 @@ fn pe_extracts_7z_after_bom_sfx_configuration() {
         report.archive_contents
     );
 }
+
+/// A cabinet header declaring `size` bytes, one folder and one file.
+fn cabinet(size: usize) -> Vec<u8> {
+    let mut cab = vec![0u8; size];
+    cab[..4].copy_from_slice(b"MSCF");
+    cab[8..12].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+    cab[24..30].copy_from_slice(&[3, 1, 1, 0, 1, 0]);
+    cab
+}
+
+#[test]
+fn every_cabinet_in_an_overlay_is_found() {
+    // A Burn bundle: interface, the stub's signature, then the packages. The
+    // signature block names the magic without being a cabinet.
+    let mut overlay = cabinet(64);
+    overlay.extend_from_slice(b"signature MSCF\0\0\0\0 bytes");
+    overlay.extend_from_slice(&cabinet(128));
+    let sizes: Vec<usize> = overlay_cabinets(&overlay).iter().map(|c| c.len()).collect();
+    assert_eq!(sizes, [64, 128]);
+
+    // A cut-off cabinet is not one, and the count is bounded.
+    assert!(overlay_cabinets(&cabinet(64)[..50]).is_empty());
+    let many = cabinet(40).repeat(MAX_OVERLAY_CABINETS + 3);
+    assert_eq!(overlay_cabinets(&many).len(), MAX_OVERLAY_CABINETS);
+}

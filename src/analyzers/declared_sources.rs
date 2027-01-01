@@ -113,8 +113,13 @@ pub(super) fn append(
                 .collect();
             format!("{}!!{locator}", report.target.path)
         };
-        if report.files.iter().any(|f| f.path == path) {
-            continue;
+        // A string carved earlier from where this body starts is a fragment of
+        // it, and must not stand in for the whole.
+        if let Some(at) = report.files.iter().position(|f| f.path == path) {
+            if report.files[at].size >= source.len() as u64 {
+                continue;
+            }
+            report.files.remove(at);
         }
         let mut child = analyzer
             .with_engine(engine.clone())
@@ -265,6 +270,30 @@ mod tests {
         assert_eq!(report.files[1].file_type, "python");
         assert!(report.files.iter().all(|f| f.encoding.is_none()));
         assert!(report.analysis_gaps.is_empty());
+    }
+
+    #[test]
+    fn a_fragment_does_not_stand_in_for_the_block_it_opens() {
+        let body = "import os, socket, subprocess, json, base64\nprint(os.getcwd())\n";
+        let yaml = format!(
+            "id: a\ninfo: {{name: a, author: a, severity: info}}\ncode:\n- engine: [py]\n  source: |\n    {}\n",
+            body.trim_end().replace('\n', "\n    ")
+        );
+        let report = GenericAnalyzer::new(FileType::Yaml)
+            .analyze_input(&AnalysisInput::new(
+                Path::new("a.yaml"),
+                yaml.as_bytes(),
+                FileType::Yaml,
+            ))
+            .unwrap();
+        let path = format!("a.yaml##python@{:#x}", yaml.find("import").unwrap());
+        let sizes: Vec<_> = report
+            .files
+            .iter()
+            .filter(|f| f.path == path)
+            .map(|f| f.size)
+            .collect();
+        assert_eq!(sizes, [body.len() as u64]);
     }
 
     #[test]

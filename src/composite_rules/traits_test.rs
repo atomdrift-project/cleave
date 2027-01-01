@@ -11,7 +11,9 @@
 //! - Platform and file type filtering
 //! - Downgrade logic
 
-use super::condition::{Condition, NotException, NotExceptionStructured, SymbolQuery, TextQuery};
+use super::condition::{
+    Condition, KvQuery, NotException, NotExceptionStructured, SymbolQuery, TextQuery,
+};
 use super::context::EvaluationContext;
 use super::traits::*;
 use super::types::{Arch, FileType, Platform};
@@ -287,6 +289,32 @@ fn test_count_min_constraint_pass() {
     let result = trait_def.evaluate(&ctx);
 
     assert!(result.is_some(), "Should match when count >= count_min");
+}
+
+/// A `value` path ending in `[*]` counts every value that matches, not just
+/// the first, which is the one the finding shows.
+#[test]
+fn count_min_counts_every_matching_value() {
+    let evaluate = |min: usize| {
+        let mut trait_def = create_test_trait(
+            "test/count::values",
+            Condition::Kv(KvQuery {
+                path: "members[*].name".to_string(),
+                regex: Some("^gen".to_string()),
+                ..Default::default()
+            }),
+        );
+        trait_def.count_min = Some(min);
+        let mut report = create_report_with_size(1024);
+        report.values_tree = Some(Box::new(serde_json::json!({
+            "members": [{"name": "gen1"}, {"name": "main"}, {"name": "gen2"}, {"name": "gen3"}]
+        })));
+        trait_def
+            .evaluate(&create_test_context(report, vec![]))
+            .is_some()
+    };
+    assert!(evaluate(3));
+    assert!(!evaluate(4));
 }
 
 #[test]

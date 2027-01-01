@@ -1549,7 +1549,14 @@ pub(super) fn analyze_file_with_resources_at_depth<P: AsRef<Path>>(
         );
         engine
             .rules()
-            .apply_retroactive_unless_suppression_to_findings(&mut report.findings, None);
+            .apply_retroactive_unless_suppression_to_findings(
+                &mut report.findings,
+                crate::composite_rules::ReportLayout {
+                    archive_contents: &report.archive_contents,
+                    file_type: &report.target.file_type,
+                },
+                None,
+            );
     }
     let stage_yara_ms = yara_start.elapsed().as_millis() as u64;
     set_phase("done");

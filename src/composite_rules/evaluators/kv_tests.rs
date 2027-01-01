@@ -34,7 +34,7 @@ fn evaluate_kv_at(condition: &Condition, content: &[u8], path: &Path) -> Option<
             .clone(),
     ));
     let ctx = EvaluationContext::test_only_new(&report, content, FileType::All);
-    evaluate_kv(condition, &ctx)
+    evaluate_kv_counted(condition, &ctx).map(|(evidence, _)| evidence)
 }
 
 // ==================== Routing ====================

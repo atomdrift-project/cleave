@@ -61,14 +61,14 @@ fn create_test_ctx_with_file_type<'a>(
     EvaluationContext::test_only_new(report, binary_data, file_type)
 }
 
-/// Test wrapper for evaluate_kv that creates context automatically
+/// Test wrapper for evaluate_kv_counted that creates context automatically
 fn evaluate_kv_test(
     condition: &Condition,
     data: &[u8],
     path: &std::path::Path,
 ) -> Option<Evidence> {
     let ctx = create_test_ctx(data, path);
-    evaluate_kv(condition, &ctx)
+    evaluate_kv_counted(condition, &ctx).map(|(evidence, _)| evidence)
 }
 
 /// Build a test context whose report carries a synthetic kv tree —
@@ -105,10 +105,10 @@ fn computed_command_flows_reject_forged_document_facts() {
         exact: Some("forged".into()),
         ..Default::default()
     };
-    assert!(evaluate_kv(&Condition::Kv(query.clone()), &ctx).is_none());
+    assert!(evaluate_kv_counted(&Condition::Kv(query.clone()), &ctx).is_none());
     query.path = "name".into();
     query.exact = Some("native-field".into());
-    assert!(evaluate_kv(&Condition::Kv(query), &ctx).is_some());
+    assert!(evaluate_kv_counted(&Condition::Kv(query), &ctx).is_some());
 }
 
 /// `report.values_tree` resolves values for non-manifest analyzers.
@@ -145,7 +145,7 @@ fn synthetic_values_tree_resolves_paths_for_office() {
         is_check: None,
         not: None,
     });
-    assert!(evaluate_kv(&cond, &ctx).is_some());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_some());
 
     // Excel.Sheet.8 in compobj fires.
     let cond = Condition::Kv(KvQuery {
@@ -163,7 +163,7 @@ fn synthetic_values_tree_resolves_paths_for_office() {
         is_check: None,
         not: None,
     });
-    assert!(evaluate_kv(&cond, &ctx).is_some());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_some());
 
     // Path that doesn't exist returns None.
     let cond = Condition::Kv(KvQuery {
@@ -181,7 +181,7 @@ fn synthetic_values_tree_resolves_paths_for_office() {
         is_check: None,
         not: None,
     });
-    assert!(evaluate_kv(&cond, &ctx).is_none());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_none());
 }
 
 /// Core Metadata field names are case-insensitive; rules read them
@@ -200,7 +200,7 @@ Author-email: security-research@example.com
         case_insensitive: true,
         ..Default::default()
     });
-    assert!(evaluate_kv(&cond, &ctx).is_some());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_some());
 }
 
 // ==========================================================================
@@ -759,7 +759,7 @@ fn test_size_with_string_matcher() {
 }
 
 // ==========================================================================
-// Exists Check Tests (via evaluate_kv)
+// Exists Check Tests (via evaluate_kv_counted)
 // ==========================================================================
 
 #[test]
@@ -2348,7 +2348,7 @@ fn eq_fires_when_same_file_paths_agree() {
         "a": {"name": "foo"},
         "b": {"name": "foo"},
     }));
-    assert!(evaluate_kv(&kv_eq("a.name", "b.name"), &ctx).is_some());
+    assert!(evaluate_kv_counted(&kv_eq("a.name", "b.name"), &ctx).is_some());
 }
 
 #[test]
@@ -2357,7 +2357,7 @@ fn eq_silent_when_same_file_paths_disagree() {
         "a": {"name": "foo"},
         "b": {"name": "bar"},
     }));
-    assert!(evaluate_kv(&kv_eq("a.name", "b.name"), &ctx).is_none());
+    assert!(evaluate_kv_counted(&kv_eq("a.name", "b.name"), &ctx).is_none());
 }
 
 #[test]
@@ -2366,7 +2366,7 @@ fn ne_fires_when_same_file_paths_disagree() {
         "a": {"name": "foo"},
         "b": {"name": "bar"},
     }));
-    assert!(evaluate_kv(&kv_ne("a.name", "b.name"), &ctx).is_some());
+    assert!(evaluate_kv_counted(&kv_ne("a.name", "b.name"), &ctx).is_some());
 }
 
 #[test]
@@ -2375,7 +2375,7 @@ fn ne_silent_when_same_file_paths_agree() {
         "a": {"name": "foo"},
         "b": {"name": "foo"},
     }));
-    assert!(evaluate_kv(&kv_ne("a.name", "b.name"), &ctx).is_none());
+    assert!(evaluate_kv_counted(&kv_ne("a.name", "b.name"), &ctx).is_none());
 }
 
 #[test]
@@ -2384,7 +2384,7 @@ fn eq_is_case_insensitive_by_default() {
         "x": "Foo",
         "y": "foo",
     }));
-    assert!(evaluate_kv(&kv_eq("x", "y"), &ctx).is_some());
+    assert!(evaluate_kv_counted(&kv_eq("x", "y"), &ctx).is_some());
 }
 
 #[test]
@@ -2393,27 +2393,27 @@ fn eq_trims_whitespace_by_default() {
         "x": "  hello\n",
         "y": "hello",
     }));
-    assert!(evaluate_kv(&kv_eq("x", "y"), &ctx).is_some());
+    assert!(evaluate_kv_counted(&kv_eq("x", "y"), &ctx).is_some());
 }
 
 #[test]
 fn eq_silent_when_left_path_missing() {
     let ctx = ctx_with_values(json!({"y": "foo"}));
-    assert!(evaluate_kv(&kv_eq("missing", "y"), &ctx).is_none());
+    assert!(evaluate_kv_counted(&kv_eq("missing", "y"), &ctx).is_none());
 }
 
 #[test]
 fn eq_silent_when_right_path_missing() {
     let ctx = ctx_with_values(json!({"x": "foo"}));
-    assert!(evaluate_kv(&kv_eq("x", "missing"), &ctx).is_none());
+    assert!(evaluate_kv_counted(&kv_eq("x", "missing"), &ctx).is_none());
 }
 
 #[test]
 fn ne_silent_when_either_path_missing() {
     // ne treats missing values the same way: comparison undefined → no match.
     let ctx = ctx_with_values(json!({"x": "foo"}));
-    assert!(evaluate_kv(&kv_ne("x", "missing"), &ctx).is_none());
-    assert!(evaluate_kv(&kv_ne("missing", "x"), &ctx).is_none());
+    assert!(evaluate_kv_counted(&kv_ne("x", "missing"), &ctx).is_none());
+    assert!(evaluate_kv_counted(&kv_ne("missing", "x"), &ctx).is_none());
 }
 
 fn kv_ne_q(path: &str, ne: &str, match_mode: ArrayQuantifier) -> Condition {
@@ -2429,20 +2429,20 @@ fn kv_ne_q(path: &str, ne: &str, match_mode: ArrayQuantifier) -> Condition {
 fn eq_matches_any_array_element() {
     // Scalar vs array: existential by default — fires if SOME element matches.
     let ctx = ctx_with_values(json!({ "scalar": "foo", "arr": ["bar", "foo"] }));
-    assert!(evaluate_kv(&kv_eq("scalar", "arr"), &ctx).is_some());
+    assert!(evaluate_kv_counted(&kv_eq("scalar", "arr"), &ctx).is_some());
 }
 
 #[test]
 fn eq_silent_when_no_array_element_matches() {
     let ctx = ctx_with_values(json!({ "scalar": "foo", "arr": ["bar", "baz"] }));
-    assert!(evaluate_kv(&kv_eq("scalar", "arr"), &ctx).is_none());
+    assert!(evaluate_kv_counted(&kv_eq("scalar", "arr"), &ctx).is_none());
 }
 
 #[test]
 fn eq_rejects_object_values() {
     // A non-array container (object) has no scalar projection → no match.
     let ctx = ctx_with_values(json!({ "scalar": "foo", "obj": {"k": "foo"} }));
-    assert!(evaluate_kv(&kv_eq("scalar", "obj"), &ctx).is_none());
+    assert!(evaluate_kv_counted(&kv_eq("scalar", "obj"), &ctx).is_none());
 }
 
 #[test]
@@ -2450,13 +2450,13 @@ fn ne_any_fires_when_an_array_element_differs() {
     // The fork-impersonation shape: declared owner vs source owners — `ne`
     // with the default `any` fires because at least one source differs.
     let ctx = ctx_with_values(json!({ "owner": "foo", "src": ["foo", "attacker"] }));
-    assert!(evaluate_kv(&kv_ne("owner", "src"), &ctx).is_some());
+    assert!(evaluate_kv_counted(&kv_ne("owner", "src"), &ctx).is_some());
 }
 
 #[test]
 fn ne_any_silent_when_all_array_elements_equal() {
     let ctx = ctx_with_values(json!({ "owner": "foo", "src": ["foo", "foo"] }));
-    assert!(evaluate_kv(&kv_ne("owner", "src"), &ctx).is_none());
+    assert!(evaluate_kv_counted(&kv_ne("owner", "src"), &ctx).is_none());
 }
 
 #[test]
@@ -2464,9 +2464,11 @@ fn ne_all_requires_every_element_to_differ() {
     // `all`: the relation must hold for every right value. A matching
     // element means "not all differ" → no match; a disjoint set fires.
     let mixed = ctx_with_values(json!({ "owner": "foo", "src": ["foo", "attacker"] }));
-    assert!(evaluate_kv(&kv_ne_q("owner", "src", ArrayQuantifier::All), &mixed).is_none());
+    assert!(evaluate_kv_counted(&kv_ne_q("owner", "src", ArrayQuantifier::All), &mixed).is_none());
     let disjoint = ctx_with_values(json!({ "owner": "foo", "src": ["a", "b"] }));
-    assert!(evaluate_kv(&kv_ne_q("owner", "src", ArrayQuantifier::All), &disjoint).is_some());
+    assert!(
+        evaluate_kv_counted(&kv_ne_q("owner", "src", ArrayQuantifier::All), &disjoint).is_some()
+    );
 }
 
 /// Cross-file resolution: a sibling FileAnalysis with its own
@@ -2501,10 +2503,10 @@ fn eq_resolves_sibling_archive_entry_via_filename_prefix() {
 
     // Mismatch fires `ne`.
     let cond = kv_ne("name", "README.md::markdown.first_heading");
-    assert!(evaluate_kv(&cond, &ctx).is_some());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_some());
     // Same value silences `ne`.
     let cond = kv_eq("name", "README.md::markdown.first_heading");
-    assert!(evaluate_kv(&cond, &ctx).is_none());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_none());
 }
 
 /// `<filename>::` lookup that targets a sibling whose name doesn't
@@ -2514,7 +2516,7 @@ fn eq_resolves_sibling_archive_entry_via_filename_prefix() {
 fn eq_returns_no_match_when_sibling_filename_missing() {
     let ctx = ctx_with_values(json!({"a": "foo"}));
     let cond = kv_eq("a", "no_such_file.json::name");
-    assert!(evaluate_kv(&cond, &ctx).is_none());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_none());
 }
 
 // ============================================================
@@ -2579,7 +2581,7 @@ fn integration_readme_impersonates_other_package() {
     let ctx = ctx_from_report(report);
 
     let cond = kv_ne("README.md::markdown.first_heading", "package.json::name");
-    assert!(evaluate_kv(&cond, &ctx).is_some(), "expected fire");
+    assert!(evaluate_kv_counted(&cond, &ctx).is_some(), "expected fire");
 }
 
 #[test]
@@ -2598,7 +2600,10 @@ fn integration_readme_matches_package_no_match() {
     let ctx = ctx_from_report(report);
 
     let cond = kv_ne("README.md::markdown.first_heading", "package.json::name");
-    assert!(evaluate_kv(&cond, &ctx).is_none(), "expected silence");
+    assert!(
+        evaluate_kv_counted(&cond, &ctx).is_none(),
+        "expected silence"
+    );
 }
 
 // ---- Query #2: PE filename masquerade -----
@@ -2612,7 +2617,7 @@ fn integration_pe_filename_masquerade() {
         "pe": {"version": {"original_filename": "mimikatz.exe"}},
     }));
     let cond = kv_ne("file.basename", "pe.version.original_filename");
-    assert!(evaluate_kv(&cond, &ctx).is_some());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_some());
 }
 
 #[test]
@@ -2622,7 +2627,7 @@ fn integration_pe_filename_matches_no_match() {
         "pe": {"version": {"original_filename": "notepad.exe"}},
     }));
     let cond = kv_ne("file.basename", "pe.version.original_filename");
-    assert!(evaluate_kv(&cond, &ctx).is_none());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_none());
 }
 
 // ---- Query #3: PDB path stem mismatch -----
@@ -2636,7 +2641,7 @@ fn integration_pdb_stem_mismatch() {
         "pe": {"debug": {"pdb": {"stem": "stealer"}}},
     }));
     let cond = kv_ne("file.stem", "pe.debug.pdb.stem");
-    assert!(evaluate_kv(&cond, &ctx).is_some());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_some());
 }
 
 #[test]
@@ -2646,7 +2651,7 @@ fn integration_pdb_stem_matches_no_match() {
         "pe": {"debug": {"pdb": {"stem": "notepad"}}},
     }));
     let cond = kv_ne("file.stem", "pe.debug.pdb.stem");
-    assert!(evaluate_kv(&cond, &ctx).is_none());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_none());
 }
 
 // ---- Query #4: Lockfile drift -----
@@ -2669,7 +2674,7 @@ fn integration_lockfile_name_drift() {
     let ctx = ctx_from_report(report);
 
     let cond = kv_ne("package.json::name", "package-lock.json::name");
-    assert!(evaluate_kv(&cond, &ctx).is_some());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_some());
 }
 
 #[test]
@@ -2688,7 +2693,7 @@ fn integration_lockfile_in_sync_no_match() {
     let ctx = ctx_from_report(report);
 
     let cond = kv_ne("package.json::name", "package-lock.json::name");
-    assert!(evaluate_kv(&cond, &ctx).is_none());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_none());
 }
 
 // ---- Query #5: Wheel filename vs METADATA::Name -----
@@ -2711,7 +2716,7 @@ fn integration_wheel_filename_vs_metadata_name() {
     let ctx = ctx_from_report(report);
 
     let cond = kv_ne("whl.filename.name_prefix", "METADATA::Name");
-    assert!(evaluate_kv(&cond, &ctx).is_some());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_some());
 }
 
 #[test]
@@ -2730,7 +2735,7 @@ fn integration_wheel_filename_matches_metadata_no_match() {
     let ctx = ctx_from_report(report);
 
     let cond = kv_ne("whl.filename.name_prefix", "METADATA::Name");
-    assert!(evaluate_kv(&cond, &ctx).is_none());
+    assert!(evaluate_kv_counted(&cond, &ctx).is_none());
 }
 
 #[test]

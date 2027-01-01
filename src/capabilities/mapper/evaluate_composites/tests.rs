@@ -242,6 +242,7 @@ composite_rules:
     ];
     mapper.apply_retroactive_unless_suppression_to_selected_findings(
         &mut container,
+        crate::composite_rules::ReportLayout::default(),
         &rustc_hash::FxHashSet::default(),
     );
     let ids: Vec<_> = container
@@ -685,7 +686,11 @@ composite_rules:
         .into_iter()
         .map(str::to_owned)
         .collect();
-    mapper.apply_retroactive_unless_suppression_to_selected_findings(&mut findings, &targets);
+    mapper.apply_retroactive_unless_suppression_to_selected_findings(
+        &mut findings,
+        crate::composite_rules::ReportLayout::default(),
+        &targets,
+    );
     let ids: Vec<_> = findings.iter().map(|f| f.id.as_str()).collect();
     assert!(ids.contains(&"test/scope::payload"));
     assert!(ids.contains(&"test/scope::payload-package"));
@@ -2424,4 +2429,164 @@ traits:
 
     let report = build(true);
     assert_eq!(report.findings[1].crit, Criticality::Suspicious);
+}
+
+/// One guarded rule per scope, all with the same leg and the same exception.
+const SCOPED_EXCEPTION_RULES: &str = r#"
+defaults:
+  for: [zip, pe]
+  platforms: [windows, unix]
+traits:
+  - id: test/scoped::payload
+    desc: Payload
+    crit: notable
+    if: {type: basename, exact: zz-never-payload}
+  - id: test/scoped::trusted
+    desc: Trusted
+    crit: notable
+    if: {type: basename, exact: zz-never-trusted}
+composite_rules:
+  - id: test/scoped::in-leaf
+    desc: Guarded in its own unit
+    crit: hostile
+    scope: leaf
+    all: [{id: test/scoped::payload}]
+    unless: [{id: test/scoped::trusted}]
+  - id: test/scoped::in-file
+    desc: Guarded in its own file
+    crit: hostile
+    scope: file
+    all: [{id: test/scoped::payload}]
+    unless: [{id: test/scoped::trusted}]
+  - id: test/scoped::in-archive
+    desc: Guarded in its archive
+    crit: hostile
+    scope: archive
+    all: [{id: test/scoped::payload}]
+    unless: [{id: test/scoped::trusted}]
+  - id: test/scoped::anywhere
+    desc: Guarded anywhere
+    crit: hostile
+    scope: outer
+    all: [{id: test/scoped::payload}]
+    unless: [{id: test/scoped::trusted}]
+"#;
+
+fn finding_at(id: &str, crit: Criticality, locations: &[&str]) -> Finding {
+    let mut finding = make_test_finding(id, crit);
+    for location in locations {
+        finding.evidence.push(crate::types::Evidence {
+            location: Some((*location).to_string()),
+            ..Default::default()
+        });
+    }
+    finding
+}
+
+/// An `unless:` is judged under the rule's `scope:`, as its legs are: a match
+/// in one bundled member excepts nothing found in another, unless the rule's
+/// scope joins them.
+#[test]
+#[allow(clippy::expect_used)]
+fn an_exception_holds_only_within_the_rules_scope() {
+    let file = write_test_traits(SCOPED_EXCEPTION_RULES);
+    let mapper = super::super::CapabilityMapper::from_yaml(file.path()).expect("load mapper");
+    let fired = |payload: &[&str], trusted: &[&str]| {
+        // A host lists what its bundled files turned up among its own.
+        let mut report = make_test_report();
+        report.findings = vec![
+            finding_at("test/scoped::payload", Criticality::Notable, payload),
+            finding_at("test/scoped::trusted", Criticality::Notable, trusted),
+        ];
+        let mut ids: Vec<String> = mapper
+            .evaluate_container_composites(&report, b"", &[], "zip", None)
+            .iter()
+            .filter_map(|f| f.id.as_str().strip_prefix("test/scoped::"))
+            .filter(|id| !matches!(*id, "payload" | "trusted"))
+            .map(str::to_owned)
+            .collect();
+        ids.sort();
+        ids
+    };
+    // Together in one member: every scope sees the exception.
+    assert!(fired(&["archive:a.js:0x10"], &["archive:a.js:0x90"]).is_empty());
+    // Code quoted in the file is part of it, and so is what excepts the file;
+    // one quotation excepts nothing in the next under `scope: leaf`.
+    assert!(fired(&["anon:##javascript@0x7a"], &["0x10"]).is_empty());
+    assert_eq!(
+        fired(&["anon:##javascript@0x7a"], &["anon:##shell@0x200"]),
+        ["in-leaf"]
+    );
+    // A bundled member is a file of its own.
+    assert_eq!(
+        fired(&["0x10"], &["archive:a.js:0x10"]),
+        ["in-file", "in-leaf"]
+    );
+    // In neighbouring members: only the scopes that join them do.
+    assert_eq!(
+        fired(&["archive:a.js:0x10"], &["archive:b.js:0x10"]),
+        ["in-file", "in-leaf"]
+    );
+    // In another nested archive: only the whole analysis does.
+    assert_eq!(
+        fired(&["archive:x.zip!a.js"], &["archive:y.zip!b.js"]),
+        ["in-archive", "in-file", "in-leaf"]
+    );
+    // Excepted in one of two members: the other still fires.
+    assert_eq!(
+        fired(
+            &["archive:a.js:0x10", "archive:b.js:0x10"],
+            &["archive:a.js:0x90"]
+        ),
+        ["in-file", "in-leaf"]
+    );
+}
+
+/// The pass that re-checks `unless:` once every finding is in follows the same
+/// rule, so a trusted file bundled inside a program cannot vouch for it.
+#[test]
+#[allow(clippy::expect_used)]
+fn a_late_exception_holds_only_within_the_rules_scope() {
+    let file = write_test_traits(SCOPED_EXCEPTION_RULES);
+    let mapper = super::super::CapabilityMapper::from_yaml(file.path()).expect("load mapper");
+    let rules = ["in-leaf", "in-file", "in-archive", "anywhere"];
+    let kept = |guarded: &[&str], trusted: &[&str]| {
+        let mut findings: Vec<Finding> = rules
+            .iter()
+            .map(|rule| {
+                finding_at(
+                    &format!("test/scoped::{rule}"),
+                    Criticality::Hostile,
+                    guarded,
+                )
+            })
+            .collect();
+        findings.push(finding_at(
+            "test/scoped::trusted",
+            Criticality::Notable,
+            trusted,
+        ));
+        mapper.apply_retroactive_unless_suppression_to_findings(
+            &mut findings,
+            crate::composite_rules::ReportLayout::default(),
+            None,
+        );
+        findings
+            .iter()
+            .filter_map(|f| f.id.as_str().strip_prefix("test/scoped::"))
+            .filter(|id| *id != "trusted")
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // The program's own exception, wherever in it the evidence lies.
+    assert!(kept(&["0x10"], &["value:signature.signer"]).is_empty());
+    // One that came from a file bundled inside it.
+    assert_eq!(
+        kept(&["0x10"], &["archive:member:value:signature.signer"]),
+        ["in-leaf", "in-file"]
+    );
+    // A finding in two members needs both excepted.
+    let both = ["archive:a.js:0x10", "archive:b.js:0x10"];
+    assert_eq!(kept(&both, &["archive:a.js"]), ["in-leaf", "in-file"]);
+    assert!(kept(&both, &both).is_empty());
 }

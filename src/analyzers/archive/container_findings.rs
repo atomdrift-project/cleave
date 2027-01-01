@@ -277,8 +277,14 @@ impl ArchiveAnalyzer {
                             file.findings.push(finding);
                         }
                     }
-                    mapper
-                        .apply_retroactive_unless_suppression_to_findings(&mut file.findings, None);
+                    mapper.apply_retroactive_unless_suppression_to_findings(
+                        &mut file.findings,
+                        crate::composite_rules::ReportLayout {
+                            archive_contents: &report.archive_contents,
+                            file_type: &report.target.file_type,
+                        },
+                        None,
+                    );
                 }
             }
             mapper.reeval_downgrades_cross_scope_at_path(
@@ -338,6 +344,10 @@ impl ArchiveAnalyzer {
         // own scope. A sibling's build/test marker must not erase them here.
         mapper.apply_retroactive_unless_suppression_to_selected_findings(
             &mut report.findings,
+            crate::composite_rules::ReportLayout {
+                archive_contents: &report.archive_contents,
+                file_type: &report.target.file_type,
+            },
             &container_suppression_targets,
         );
         if let Some(timing) = timing {

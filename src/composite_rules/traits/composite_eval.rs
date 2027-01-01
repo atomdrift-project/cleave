@@ -370,35 +370,28 @@ impl CompositeTrait {
             crate::validation_performance::RuleTimer::start(&self.id, &self.defined_in, ctx);
         let _breadcrumb = rule_breadcrumb(ctx, || self.shared_id());
 
-        // Check unless conditions (file-level skip). Deferred when recording —
-        // see the identical note on `TraitDefinition::evaluate_with_gates`.
-        let mut withheld_by: Option<(&Condition, ConditionResult)> = None;
-        if let Some(unless_conds) = &self.unless {
-            // Default 'any' semantics: skip if ANY condition matches
-            for condition in unless_conds {
-                let result = self.eval_condition(condition, ctx);
-                if result.matched {
-                    // For a directory-prefix unless (e.g. `metadata/binary/resource/`),
-                    // the bare pattern alone is rarely actionable — surface the concrete
-                    // trait(s) that actually matched the prefix so `test-rules` names the
-                    // real suppressor instead of echoing the prefix back.
-                    let concrete = if result.matched_trait_ids.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [matched: {}]", result.matched_trait_ids.join(", "))
-                    };
-                    ctx.record_skip(|| SkipReason::UnlessConditionMatched {
-                        condition_desc: format!("{:?}{}", condition, concrete),
-                    });
-                    if ctx.suppressions.is_some()
-                        && self.crit >= crate::types::MIN_RECORDED_SUPPRESSION
-                    {
-                        withheld_by = Some((condition, result));
-                        break;
-                    }
-                    return None;
+        // `unless:` conditions that match somewhere in view. Whether one
+        // applies depends on where the legs land, so below `scope: outer`
+        // the decision waits for the scope filter.
+        let scope = self.effective_scope();
+        let mut exceptions: Vec<(&Condition, ConditionResult)> = Vec::new();
+        for condition in self.unless.iter().flatten() {
+            let result = self.eval_condition(condition, ctx);
+            if result.matched {
+                exceptions.push((condition, result));
+                if scope == Scope::Outer {
+                    break;
                 }
             }
+        }
+        let recording =
+            ctx.suppressions.is_some() && self.crit >= crate::types::MIN_RECORDED_SUPPRESSION;
+        if scope == Scope::Outer
+            && let Some((condition, result)) = exceptions.first()
+            && !recording
+        {
+            record_exception_skip(ctx, condition, result);
+            return None;
         }
 
         // Evaluate positive conditions based on the boolean operator(s).
@@ -465,25 +458,12 @@ impl CompositeTrait {
             return None;
         }
 
-        // The positive side held, so a deferred `unless:` hit really did
-        // withhold a composite that would otherwise have fired.
-        if let Some((condition, unless_result)) = withheld_by {
-            ctx.record_suppression(|| crate::types::Suppression {
-                id: self.shared_id(),
-                crit: self.crit,
-                kind: crate::types::SuppressionKind::Unless,
-                by: suppression_legs(condition, &unless_result),
-            });
-            return None;
-        }
-
         let mut result = positive_result;
 
         // Apply scope filter (e.g. `scope: leaf` for archive-FP suppression).
         // When the filter rejects all scope buckets, the rule does not fire.
         // Record where each leg's evidence was bucketed first: a rejected
         // rule otherwise shows every leg matched and still does not fire.
-        let scope = self.effective_scope();
         if result.matched && !matches!(scope, Scope::Outer) {
             ctx.with_debug(|debug| {
                 debug.scope = Some(ScopeDebug {
@@ -497,14 +477,20 @@ impl CompositeTrait {
                 });
             });
         }
+        let exception_for = |key: &str| {
+            exceptions
+                .iter()
+                .find(|(condition, result)| exception_holds(scope, key, condition, result, ctx))
+        };
         let proximity_tags = match self.apply_scope_filter(
             result.evidence,
             proximity_tags,
             &ctx.report.archive_contents,
             &ctx.report.target.file_type,
+            |key| exception_for(key).is_some(),
         ) {
-            Some((ev, tags)) => {
-                result.evidence = ev;
+            ScopeMatch::Holds(evidence, tags) => {
+                result.evidence = evidence;
                 ctx.with_debug(|debug| {
                     if let Some(scope) = debug.scope.as_mut() {
                         scope.satisfied = true;
@@ -512,7 +498,22 @@ impl CompositeTrait {
                 });
                 tags
             }
-            None => return None,
+            // The legs held, so the exception really did withhold a finding.
+            ScopeMatch::Excepted(key) => {
+                if let Some((condition, unless_result)) = exception_for(&key) {
+                    record_exception_skip(ctx, condition, unless_result);
+                    if recording {
+                        ctx.record_suppression(|| crate::types::Suppression {
+                            id: self.shared_id(),
+                            crit: self.crit,
+                            kind: crate::types::SuppressionKind::Unless,
+                            by: suppression_legs(condition, unless_result),
+                        });
+                    }
+                }
+                return None;
+            }
+            ScopeMatch::Apart => return None,
         };
 
         if result.matched {
@@ -934,16 +935,25 @@ impl CompositeTrait {
         tagged_locations: Vec<TaggedLocation>,
         archive_contents: &[crate::types::ArchiveEntry],
         top_level_file_type: &str,
-    ) -> Option<(Vec<Evidence>, Vec<TaggedLocation>)> {
+        excepted: impl Fn(&str) -> bool,
+    ) -> ScopeMatch {
         let scope = self.effective_scope();
+        // One bucket holds everything, and is the analyzed file's own.
+        let whole = |evidence, tags| {
+            if excepted("") {
+                ScopeMatch::Excepted(String::new())
+            } else {
+                ScopeMatch::Holds(evidence, tags)
+            }
+        };
         if matches!(scope, Scope::Outer) {
             // Pools by presence (empty key) — every item is in one bucket.
-            return Some((evidence, tagged_locations));
+            return whole(evidence, tagged_locations);
         }
         let min_distinct = self.min_distinct_conditions();
         if min_distinct == 0 {
             // Vacuous rule (no positive conditions) — scope is moot.
-            return Some((evidence, tagged_locations));
+            return whole(evidence, tagged_locations);
         }
         // Collect the unique scope keys appearing in tagged_locations,
         // then for each key count how many distinct condition indices
@@ -960,7 +970,7 @@ impl CompositeTrait {
             // AST/positional-only matches that don't carry a file
             // path). Scope can't meaningfully filter, so pass through
             // rather than reject.
-            return Some((evidence, tagged_locations));
+            return whole(evidence, tagged_locations);
         }
 
         // In the container pass a member's findings arrive twice: once with
@@ -969,10 +979,13 @@ impl CompositeTrait {
         // `nest` that bucket would join a class with any other class in the
         // JAR -- exactly the pooling the scope exists to prevent -- so an
         // unlocated key never wins a nest.
+        // An `unless:` rules out only the bucket it holds in, so a bucket
+        // without an exception can still win.
+        let mut withheld = None;
         let winning_key = unique_keys
             .into_iter()
             .filter(|k| !(matches!(scope, Scope::Nest) && k.is_empty()))
-            .find(|k| {
+            .filter(|k| {
                 let conds: std::collections::BTreeSet<usize> = tagged_locations
                     .iter()
                     .filter(|t| {
@@ -982,8 +995,30 @@ impl CompositeTrait {
                     .map(|t| t.condition_index)
                     .collect();
                 self.scope_bucket_satisfies(&conds)
+            })
+            .find(|k| {
+                let unit = tagged_locations
+                    .iter()
+                    .find(|t| {
+                        scope.key(t.location.as_deref(), archive_contents, top_level_file_type)
+                            == *k
+                    })
+                    .map_or("", |t| {
+                        scope.exception_key(
+                            t.location.as_deref(),
+                            archive_contents,
+                            top_level_file_type,
+                        )
+                    });
+                let holds = !excepted(unit);
+                if !holds && withheld.is_none() {
+                    withheld = Some(unit.to_string());
+                }
+                holds
             });
-        let winning_key = winning_key?.to_string();
+        let Some(winning_key) = winning_key.map(str::to_string) else {
+            return withheld.map_or(ScopeMatch::Apart, ScopeMatch::Excepted);
+        };
 
         let filtered_tags: Vec<TaggedLocation> = tagged_locations
             .into_iter()
@@ -1002,7 +1037,7 @@ impl CompositeTrait {
                 ) == winning_key
             })
             .collect();
-        Some((filtered_evidence, filtered_tags))
+        ScopeMatch::Holds(filtered_evidence, filtered_tags)
     }
 
     /// Build the human-readable scope explanation surfaced by `test-rules`:
@@ -1291,5 +1326,26 @@ impl CompositeTrait {
 
     pub(crate) fn has_negative_conditions(&self) -> bool {
         self.unless.as_ref().map(|n| !n.is_empty()).unwrap_or(false)
+    }
+}
+
+/// What [`CompositeTrait::apply_scope_filter`] found.
+pub(super) enum ScopeMatch {
+    /// One scope bucket holds the required legs; its evidence and locations.
+    Holds(Vec<Evidence>, Vec<TaggedLocation>),
+    /// Every bucket that holds them is also covered by an `unless:`; the
+    /// first one's unit ([`Scope::exception_key`]).
+    Excepted(String),
+    /// No bucket holds them.
+    Apart,
+}
+
+#[cfg(test)]
+impl ScopeMatch {
+    pub(super) fn held(self) -> Option<(Vec<Evidence>, Vec<TaggedLocation>)> {
+        match self {
+            Self::Holds(evidence, tags) => Some((evidence, tags)),
+            Self::Excepted(_) | Self::Apart => None,
+        }
     }
 }

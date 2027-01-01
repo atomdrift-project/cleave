@@ -819,19 +819,9 @@ impl TraitDefinition {
             // Default 'any' semantics: skip if ANY condition matches
             for condition in unless_conds {
                 let result = self.eval_condition(condition, ctx);
-                if result.matched {
-                    // For a directory-prefix unless (e.g. `metadata/binary/resource/`),
-                    // the bare pattern alone is rarely actionable — surface the concrete
-                    // trait(s) that actually matched the prefix so `test-rules` names the
-                    // real suppressor instead of echoing the prefix back.
-                    let concrete = if result.matched_trait_ids.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [matched: {}]", result.matched_trait_ids.join(", "))
-                    };
-                    ctx.record_skip(|| SkipReason::UnlessConditionMatched {
-                        condition_desc: format!("{:?}{}", condition, concrete),
-                    });
+                // A single trait is about the analyzed file alone.
+                if result.matched && exception_holds(Scope::File, "", condition, &result, ctx) {
+                    record_exception_skip(ctx, condition, &result);
                     if ctx.suppressions.is_some()
                         && self.crit >= crate::types::MIN_RECORDED_SUPPRESSION
                     {

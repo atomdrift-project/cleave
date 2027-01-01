@@ -1018,9 +1018,14 @@ jobs:
   # upload-artifact rejects a duplicate name within a run. This one is a
   # native-environment check, so its artifact stays outside the `cleave-*`
   # pattern release.yml downloads.
+  #
+  # Opt-in only, not part of normal CI or releases: `pkg install` in the VM can
+  # hang until the job timeout, which turns an otherwise green run red. The
+  # cross job still builds and ships illumos. Request target `omnios-native` to
+  # run this one.
   omnios:
     name: x86_64-unknown-illumos (omnios)
-    if: ${{ (inputs.wave == '' || inputs.wave == 'slow') && (inputs.target == '' || inputs.target == 'omnios-native') }}
+    if: ${{ (inputs.wave == '' || inputs.wave == 'slow') && (inputs.target == 'omnios-native') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:

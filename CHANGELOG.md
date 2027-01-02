@@ -2,6 +2,22 @@
 
 All notable changes to cleave. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.9.1 (2027-01-01)
+
+### Features
+
+- Code embedded in YAML is now analyzed as code: ConfigMaps, Tekton steps, inline Lambdas, and Nuclei templates included.
+- LZMA-compressed tarballs are recognized as tarballs by content, whatever the file is called.
+
+### Fixes
+
+- Tarballs split into several gzip, bzip2, or xz streams are read to the end, not abandoned after the first.
+- An `unless:` match in one bundled file no longer excuses another, except where the rule's scope joins them.
+- APKs stuffed with encrypted filler, invented compression methods, or padded manifests are now read the way Android reads them.
+- WiX installers now give up the cabinets holding their payload, not just the one holding their own interface.
+- A ZIP that uses one name for both a file and a directory no longer ends extraction early.
+- Rules using `count_min` on list values now count every match; the counter used to quit at one.
+
 ## 3.9.0 (2027-01-01)
 
 ### Features

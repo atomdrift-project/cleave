@@ -6,8 +6,31 @@
 //! Verifies that `type: string_value` conditions search AST-extracted strings (excluding comments)
 //! while `type: raw` conditions search raw file content (including comments).
 
+use crate::support::{analyze_with_rules, trait_crit};
 use std::fs;
 use tempfile::TempDir;
+
+/// An external IP in a string literal, and in the raw file content.
+const IP_RULES: &str = r#"
+defaults:
+  for: [c]
+  platforms: [all]
+  crit: notable
+  conf: 1.0
+traits:
+  - id: literal-ip
+    desc: External address in a string literal
+    if:
+      type: string_literal
+      regex: '\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b'
+      is: external_ip
+  - id: raw-ip
+    desc: External address in the raw content
+    if:
+      type: raw
+      regex: '\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b'
+      is: external_ip
+"#;
 
 /// Test that `type: string_value` conditions do NOT match IP addresses in C comments.
 ///
@@ -24,8 +47,7 @@ fn test_string_condition_excludes_c_comments() {
     let header_path = temp_dir.path().join("test.h");
 
     // C header file with IP address ONLY in a comment
-    // The hardcoded-ip rule uses `type: string_value` with `is: external_ip`
-    // It should NOT match because 7.18.8.8 is only in a comment
+    // Only the raw rule may match it
     let c_content = r#"#ifndef TEST_H
 #define TEST_H
 
@@ -40,35 +62,16 @@ typedef unsigned char uint8_t;
 
     fs::write(&header_path, c_content).unwrap();
 
-    // Scan the file and check for the hardcoded-ip finding
-    // Note: --format is a global flag, must come before the subcommand
-    // Skip YARA - these tests use YAML traits, not YARA rules
-    let output = assert_cmd::cargo_bin_cmd!("cleave")
-        .env("CLEAVE_SKIP_YARA", "1")
-        .env("CLEAVE_SKIP_CACHE", "1")
-        .env_remove("CLEAVE_SKIP_TRAITS")
-        .env_remove("CLEAVE_SKIP_TRAITS")
-        .args(["--format", "json", "analyze", header_path.to_str().unwrap()])
-        .assert()
-        .success();
-
-    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
-
-    // The hardcoded-ip finding should NOT appear because 7.18.8.8 is in a comment
-    // If this assertion fails, the bug is present (string search is using raw content)
-    assert!(
-        !stdout.contains("hardcoded-ip"),
-        "BUG: hardcoded-ip matched IP in C comment. string_value conditions should use AST-extracted strings, not raw content.\nOutput: {}",
-        stdout
-    );
+    // If the literal rule fires, the string search is using raw content
+    let report = analyze_with_rules(IP_RULES, &header_path);
+    assert!(trait_crit(&report, "raw-ip").is_some(), "{report}");
+    assert_eq!(trait_crit(&report, "literal-ip"), None, "{report}");
 }
 
 /// Test that `type: string_value` conditions DO match IP addresses in C string literals.
 #[test]
 fn test_string_condition_matches_c_string_literals() {
     let temp_dir = TempDir::new().unwrap();
-    // Not `test.c`: that filename fires `c-source-test-file`, and
-    // `http-ip-url-source-literal` unless-excludes the whole testing harness.
     let c_path = temp_dir.path().join("connect.c");
 
     // C file with IP address in a string literal (should be extracted by AST)
@@ -84,29 +87,8 @@ int main() {
 
     fs::write(&c_path, c_content).unwrap();
 
-    // Scan the file
-    // Note: --format is a global flag, must come before the subcommand
-    // Skip YARA - these tests use YAML traits, not YARA rules
-    let output = assert_cmd::cargo_bin_cmd!("cleave")
-        .env("CLEAVE_SKIP_YARA", "1")
-        .env("CLEAVE_SKIP_CACHE", "1")
-        .env_remove("CLEAVE_SKIP_TRAITS")
-        .env_remove("CLEAVE_SKIP_TRAITS")
-        .args(["--format", "json", "analyze", c_path.to_str().unwrap()])
-        .assert()
-        .success();
-
-    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
-
-    // Should detect the IP in the string literal. The v8 compact format no
-    // longer echoes the raw matched value, so assert on the source-literal
-    // trait that fires only when the external IPv4 URL is found in a code
-    // string literal (not a comment).
-    assert!(
-        stdout.contains("http-ip-url-source-literal"),
-        "Expected to find IP address from string literal. Output: {}",
-        stdout
-    );
+    let report = analyze_with_rules(IP_RULES, &c_path);
+    assert!(trait_crit(&report, "literal-ip").is_some(), "{report}");
 }
 
 /// Test that `type: raw` conditions DO match patterns in comments.

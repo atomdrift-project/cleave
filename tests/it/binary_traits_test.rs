@@ -36,9 +36,7 @@ fn analyze(dir: &std::path::Path, name: &str, bytes: &[u8]) -> cleave::AnalysisR
 /// Smoke test: every synthetic fixture below must be analyzable without
 /// panic. Specific trait-firing expectations are intentionally lax — the
 /// installed rule set evolves and these inputs are too minimal to demand
-/// stable findings. The MIPS-detection assertion lives in its own
-/// `#[ignore]`-d test to preserve intent; everything else is "did cleave
-/// crash or hang."
+/// stable findings. The question is only "did cleave crash or hang."
 #[test]
 fn binary_trait_detection_smoke() {
     let _guard = env_lock().lock().expect("env lock poisoned");
@@ -132,29 +130,4 @@ fn binary_trait_detection_smoke() {
     let _ = analyze(tmp.path(), "static.elf", &static_bin);
 
     cleave::set_skip_traits_override(None);
-}
-
-/// Real assertion: MIPS ELF should fire an exotic-arch trait. Currently
-/// gated on the experimental binary-condition trait definitions.
-#[test]
-#[ignore = "Depends on binary.yaml.disabled which has experimental binary condition types"]
-fn test_exotic_arch_mips_trait() {
-    let tmp = TempDir::new().unwrap();
-    let mips = vec![
-        0x7f, b'E', b'L', b'F', 0x01, 0x02, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x02, 0x00,
-        0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x00, 0x20, 0x00, 0x01, 0x00, 0x28, 0x00,
-        0x00, 0x00, 0x00,
-    ];
-    let report = analyze(tmp.path(), "mips.elf", &mips);
-
-    let arch_findings: Vec<_> = report
-        .findings
-        .iter()
-        .filter(|f| f.id.contains("exotic-arch") || f.id.contains("mips"))
-        .collect();
-    assert!(
-        !arch_findings.is_empty(),
-        "Should detect exotic-arch-mips trait for MIPS binary"
-    );
 }

@@ -161,22 +161,22 @@ fn a_file_with_only_suppressions_still_reaches_the_payload() {
     use cleave::types::{Criticality, Suppression, SuppressionKind, SuppressionLeg};
 
     let report = report_with_only_suppressions(vec![Suppression {
-        id: "objectives/exfiltration/messaging/webhook::generic-webhook-url".into(),
+        id: "test/withheld::webhook-url".into(),
         crit: Criticality::Suspicious,
         kind: SuppressionKind::Unless,
         by: vec![SuppressionLeg {
-            id: "metadata/package/testing/harness/runtime::is-test".into(),
+            id: "test/context::is-test".into(),
             spans: vec![[0, 57]],
         }],
     }]);
 
     let rendered = cleave::output::format_context(&report, &card());
     assert!(
-        rendered.contains("objectives/exfiltration/messaging/webhook::generic-webhook-url"),
+        rendered.contains("test/withheld::webhook-url"),
         "card view dropped a file whose only content was a suppression; got:\n{rendered}",
     );
     assert!(
-        rendered.contains("metadata/package/testing/harness/runtime::is-test"),
+        rendered.contains("test/context::is-test"),
         "card view lost the leg that did the withholding; got:\n{rendered}",
     );
 

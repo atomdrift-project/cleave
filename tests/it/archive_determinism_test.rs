@@ -88,22 +88,60 @@ fn build_zip(path: &std::path::Path, ts_members: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Rules whose queries do what the originals did: `js-date-loop` is the canary,
+/// and the rest are distinct queries in every polyglot language, more in total
+/// than the compiled-query cache holds.
+fn write_rules(dir: &std::path::Path) -> anyhow::Result<()> {
+    const QUERIES_PER_LANGUAGE: usize = 40;
+    let mut yaml = String::from(
+        r#"defaults: {platforms: [all], crit: notable, conf: 1.0}
+traits:
+  - id: js-date-loop
+    desc: Constructs several dates
+    for: [typescript]
+    if:
+      type: tree-sitter
+      query: '(new_expression constructor: (identifier) @c (#eq? @c "Date")) @new'
+    count_min: 3
+"#,
+    );
+    for (language, node) in [
+        ("go", "identifier"),
+        ("python", "identifier"),
+        ("ruby", "identifier"),
+        ("java", "identifier"),
+        ("c", "identifier"),
+        ("javascript", "identifier"),
+        ("rust", "identifier"),
+        ("shell", "word"),
+    ] {
+        for i in 0..QUERIES_PER_LANGUAGE {
+            yaml.push_str(&format!(
+                "  - id: {language}-name-{i}\n    desc: Names identifier {i}\n    for: [{language}]\n    \
+                 if: {{type: tree-sitter, query: '(({node}) @n (#eq? @n \"name{i}\"))'}}\n"
+            ));
+        }
+    }
+    std::fs::write(dir.join("rules.yaml"), yaml)?;
+    Ok(())
+}
+
 /// Count findings whose id is the `js-date-loop` trait, across all member files.
 fn js_date_loop_count(report: &cleave::AnalysisReport) -> usize {
     report
         .files
         .iter()
         .flat_map(|f| f.findings.iter())
-        .filter(|finding| finding.id.ends_with("::js-date-loop"))
+        .filter(|finding| finding.id == "js-date-loop")
         .count()
 }
 
-// Ignored by default: this is a ~2-minute stress test (40 uncached analysis
+// Ignored by default: this is a stress test (40 uncached analysis
 // runs of a 248-member zip while spinner threads saturate every core). Run it
 // explicitly when touching the parallel archive-member path:
 //   cargo test --test archive_determinism_test -- --ignored
 #[test]
-#[ignore = "CPU-saturating ~2min stress test; run with -- --ignored"]
+#[ignore = "CPU-saturating stress test; run with -- --ignored"]
 fn archive_member_findings_are_deterministic() -> anyhow::Result<()> {
     let _guard = env_lock()
         .lock()
@@ -112,6 +150,10 @@ fn archive_member_findings_are_deterministic() -> anyhow::Result<()> {
     let work = tempfile::tempdir()?;
     let zip_path = work.path().join("ts-modules.zip");
     const MEMBERS: usize = 120;
+    let rules = work.path().join("rules");
+    std::fs::create_dir(&rules)?;
+    write_rules(&rules)?;
+    cleave::traits_repo::set_override_dir(Some(rules));
     build_zip(&zip_path, MEMBERS)?;
 
     // Saturate the CPU with background spinners so the rayon member pool is
@@ -174,6 +216,7 @@ fn archive_member_findings_are_deterministic() -> anyhow::Result<()> {
     }
 
     cleave::cache::set_skip_cache_override(None);
+    cleave::traits_repo::set_override_dir(None);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for s in spinners {
         let _ = s.join();

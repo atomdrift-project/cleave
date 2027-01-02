@@ -2,52 +2,41 @@
 //!
 //! stng's XOR scanners are built for binaries and run only on binary input:
 //! they recovered nothing from real-world source, and only noise from benign
-//! source. XOR in source is detected by source-shaped signals instead — the
-//! AST-level XOR traits — which these fixtures (`testdata/xor/`) exercise in
-//! JavaScript and Python. Each pairs a single-byte-XOR payload with a genuine
-//! `^`-based decoder, and must keep producing an XOR finding.
+//! source. XOR in source is matched in the syntax tree instead. Each fixture
+//! in `testdata/xor/` pairs a single-byte-XOR payload with a genuine `^`-based
+//! decoder, which a tree-sitter rule must be able to find.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
+use crate::support::{analyze_with_rules, trait_crit};
 
-use cleave::{AnalysisOptions, AnalysisReport, analyze_file};
+const RULES: &str = r#"
+defaults:
+  platforms: [all]
+  crit: notable
+  conf: 1.0
+traits:
+  - id: js-charcode-xor
+    desc: JavaScript XORs a character code
+    for: [javascript]
+    if:
+      type: tree-sitter
+      query: '(binary_expression left: (call_expression) operator: "^" right: (identifier)) @xor'
+  - id: python-byte-xor
+    desc: Python XORs bytes in a comprehension
+    for: [python]
+    if:
+      type: tree-sitter
+      query: '(generator_expression body: (binary_operator operator: "^")) @xor'
+"#;
 
-fn opts() -> AnalysisOptions {
-    AnalysisOptions {
-        yara: false,
-        upx: false,
-        ..Default::default()
-    }
-}
-
-fn xor_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/xor")
-}
-
-/// Every finding id in the report — top-level plus any nested member.
-fn all_finding_ids(r: &AnalysisReport) -> Vec<String> {
-    let mut ids: Vec<String> = r.findings.iter().map(|f| f.id.to_string()).collect();
-    for m in &r.files {
-        ids.extend(m.findings.iter().map(|f| f.id.to_string()));
-    }
-    ids
-}
-
-fn analyze(name: &str) -> Vec<String> {
-    let path = xor_dir().join(name);
-    let report = analyze_file(&path, &opts())
-        .unwrap_or_else(|e| panic!("analyze_file failed for {}: {e}", path.display()));
-    all_finding_ids(&report)
-}
-
-/// Each fixture must surface at least one XOR-related finding.
 #[test]
-fn xor_source_fixtures_still_detect() {
-    for name in ["xor_loader.js", "xor_base64_stealer.py"] {
-        let ids = analyze(name);
-        assert!(
-            ids.iter().any(|id| id.to_lowercase().contains("xor")),
-            "{name}: expected XOR detection but found none. all findings: {ids:?}"
-        );
+fn xor_decoders_in_source_match_syntax_rules() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/xor");
+    for (name, id) in [
+        ("xor_loader.js", "js-charcode-xor"),
+        ("xor_base64_stealer.py", "python-byte-xor"),
+    ] {
+        let report = analyze_with_rules(RULES, &dir.join(name));
+        assert!(trait_crit(&report, id).is_some(), "{name}: {report}");
     }
 }

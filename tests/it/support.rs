@@ -159,6 +159,56 @@ fn shared_bucket_has_no_global_state_mutation() {
     );
 }
 
+/// A test that names a trait must define it.
+///
+/// Rules are developed in another repository, where a trait can be renamed,
+/// moved or retuned at any time. A test that names one of those traits fails
+/// when that happens, with nothing wrong here. So a module that names a trait
+/// id has to run against rules of its own ([`analyze_with_rules`]); whether the
+/// shipped rules detect a sample is for the rules repository to test.
+#[test]
+fn tests_do_not_name_traits_from_another_repository() {
+    // `"objectives/a/b::name`, or an id suffix such as `"::name"`.
+    let trait_id = regex::Regex::new(
+        r#""(?:(?:metadata|micro-behaviors|objectives|well-known)/[\w./-]*)?::[a-z][\w-]*"#,
+    )
+    .expect("trait id pattern");
+    const OWN_RULES: &[&str] = &[
+        "analyze_with_rules(",
+        "--traits-dir",
+        "CLEAVE_TRAITS_DIR",
+        "set_override_dir(",
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it");
+    // Packaged CI may lack the source tree; nothing to police there.
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut offenders = Vec::new();
+    for path in entries.flatten().map(|e| e.path()) {
+        if path.extension().is_none_or(|e| e != "rs") || path.ends_with("support.rs") {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if OWN_RULES.iter().any(|marker| src.contains(marker)) {
+            continue;
+        }
+        for (n, line) in src.lines().enumerate() {
+            if !line.trim_start().starts_with("//") && trait_id.is_match(line) {
+                offenders.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these tests name traits they do not define. Supply the rules inline with \
+         `support::analyze_with_rules`:\n  {}",
+        offenders.join("\n  "),
+    );
+}
+
 /// The `IT_ISOLATED` module list declared by the Makefile `test` target.
 ///
 /// Parses the `IT_ISOLATED := ...` assignment, following `\`-continued lines.
@@ -323,4 +373,44 @@ pub(crate) fn sample_file(path: &str) -> Option<(tempfile::TempDir, std::path::P
     let file = dir.path().join(name);
     std::fs::write(&file, data).unwrap_or_else(|e| panic!("write sample: {e}"));
     Some((dir, file))
+}
+
+/// Analyze `path` with the `cleave` binary against `rules` (one YAML document)
+/// and nothing else, returning the compact report.
+///
+/// Rules sit at the root of their directory, so a trait's reported id is the id
+/// it declares.
+pub(crate) fn analyze_with_rules(rules: &str, path: &std::path::Path) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rules dir: {e}"));
+    std::fs::write(dir.path().join("rules.yaml"), rules)
+        .unwrap_or_else(|e| panic!("write rules: {e}"));
+    let output = assert_cmd::cargo_bin_cmd!("cleave")
+        .env("CLEAVE_SKIP_YARA", "1")
+        .env("CLEAVE_SKIP_CACHE", "1")
+        .env_remove("CLEAVE_SKIP_TRAITS")
+        .arg("--json")
+        .arg("--traits-dir")
+        .arg(dir.path())
+        .arg("analyze")
+        .arg(path)
+        .output()
+        .unwrap_or_else(|e| panic!("run cleave: {e}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "cleave failed: {stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON report: {stdout}\n{stderr}"));
+    serde_json::from_str(line).unwrap_or_else(|e| panic!("bad JSON: {e}: {line}"))
+}
+
+/// The criticality of trait `id` on the top-level file of a compact report, or
+/// `None` if it did not fire.
+pub(crate) fn trait_crit(report: &serde_json::Value, id: &str) -> Option<i64> {
+    report["files"][0]["traits"]
+        .as_array()?
+        .iter()
+        .find(|t| t["id"] == id)?["crit"]
+        .as_i64()
 }

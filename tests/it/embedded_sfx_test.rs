@@ -1,31 +1,39 @@
 //! Integration tests for embedded binary and SFX format detection.
 //!
-//! Tests call the library's `analyze_file` directly to exercise the full
-//! analysis pipeline without subprocess overhead. YARA is disabled because
-//! none of these tests depend on YARA matches.
+//! The engine publishes what it carved or recognized as facts; the rules here
+//! turn those facts into findings, as a rule pack would.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::support::{analyze_with_rules, trait_crit};
 use std::fs;
 use tempfile::TempDir;
 
-/// Analyze a file in-process and return the compact-format JSON output
-/// equivalent to what `cleave --format json analyze <path>` would print.
-///
-/// Returns `(json_string, parsed_value)` so tests can substring-match or
-/// structurally inspect the result.
-fn analyze_compact(path: &std::path::Path) -> (String, serde_json::Value) {
-    let options = cleave::AnalysisOptions {
-        yara: false,
-        ..Default::default()
-    };
-    let mut report = cleave::analyze_file(path, &options).expect("analyze");
-    report.shrink_to_fit();
-    report.finalize();
-    let compact = cleave::types::compact_from_files(&report.files, cleave::types::Facts::Full);
-    let json_string = serde_json::to_string(&compact).expect("serialize");
-    let json_value: serde_json::Value =
-        serde_json::from_str(&json_string).expect("parse roundtrip");
-    (json_string, json_value)
+const RULES: &str = r#"
+defaults:
+  for: [pe, elf]
+  platforms: [all]
+  crit: notable
+  conf: 1.0
+traits:
+  - id: nsis-installer
+    desc: NSIS self-extracting installer
+    if: {type: value, path: binary.installer.kind, exact: nsis}
+  - id: inno-setup-installer
+    desc: Inno Setup self-extracting installer
+    if: {type: value, path: binary.installer.kind, exact: inno}
+  - id: overlay-archive
+    desc: Program carries an appended cabinet
+    if: {type: value, path: binary.overlay_archive, exact: cab}
+  - id: embedded-pe-image
+    desc: Carries a validated embedded PE image
+    if: {type: value, path: "binary.embedded[*].kind", exact: pe}
+  - id: embedded-elf-image
+    desc: Carries a validated embedded ELF image
+    if: {type: value, path: "binary.embedded[*].kind", exact: elf}
+"#;
+
+fn analyze(path: &std::path::Path) -> serde_json::Value {
+    analyze_with_rules(RULES, path)
 }
 
 fn compact_metric(file: &serde_json::Value, name: &str) -> Option<f64> {
@@ -101,28 +109,6 @@ fn embed_elf_at(buf: &mut Vec<u8>, offset: usize) {
 }
 
 // ── SFX marker detection ──────────────────────────────────────────────────────
-//
-// Grouped into a single test so the shared CapabilityMapper init pays its
-// ~1s cost once instead of three times across separate nextest processes.
-
-/// Match an installer trait on the host file under either its current namespace
-/// (`metadata/installer/layout::`) or the pre-reorg namespace
-/// (`metadata/file/format/installer::`), since library tests evaluate against
-/// whichever rule feed is installed locally and older feeds may still use the
-/// legacy namespace.
-fn has_installer_trait(report: &serde_json::Value, name: &str) -> bool {
-    let current = format!("metadata/installer/layout::{name}");
-    let legacy = format!("metadata/file/format/installer::{name}");
-    report["files"][0]["traits"]
-        .as_array()
-        .is_some_and(|traits| {
-            traits.iter().any(|t| {
-                t["id"]
-                    .as_str()
-                    .is_some_and(|id| id == current || id == legacy)
-            })
-        })
-}
 
 #[test]
 fn sfx_marker_detection() {
@@ -135,12 +121,8 @@ fn sfx_marker_detection() {
     nsis.extend_from_slice(&[0u8; 60]);
     let nsis_path = tmp.path().join("nsis.exe");
     fs::write(&nsis_path, &nsis).unwrap();
-    let (stdout, report) = analyze_compact(&nsis_path);
-    assert!(
-        has_installer_trait(&report, "nsis-installer"),
-        "Expected 'metadata/installer/layout::nsis-installer' in output.\nFirst 2000 chars:\n{}",
-        &stdout[..stdout.len().min(2000)]
-    );
+    let report = analyze(&nsis_path);
+    assert!(trait_crit(&report, "nsis-installer").is_some(), "{report}");
 
     // Inno Setup marker.
     let mut inno = minimal_pe_stub();
@@ -148,11 +130,10 @@ fn sfx_marker_detection() {
     inno.extend_from_slice(&[0u8; 60]);
     let inno_path = tmp.path().join("inno.exe");
     fs::write(&inno_path, &inno).unwrap();
-    let (stdout, report) = analyze_compact(&inno_path);
+    let report = analyze(&inno_path);
     assert!(
-        has_installer_trait(&report, "inno-setup-installer"),
-        "Expected 'metadata/installer/layout::inno-setup-installer' in output.\nFirst 2000 chars:\n{}",
-        &stdout[..stdout.len().min(2000)]
+        trait_crit(&report, "inno-setup-installer").is_some(),
+        "{report}"
     );
 
     // CAB (MSCF) overlay appended after a real PE.
@@ -161,12 +142,8 @@ fn sfx_marker_detection() {
         host.extend_from_slice(&[0u8; 20]);
         let cab_path = tmp.path().join("sfx.exe");
         fs::write(&cab_path, &host).unwrap();
-        let (stdout, report) = analyze_compact(&cab_path);
-        assert!(
-            has_installer_trait(&report, "overlay-archive-self-extractor"),
-            "Expected 'metadata/installer/layout::overlay-archive-self-extractor' in output.\nFirst 2000 chars:\n{}",
-            &stdout[..stdout.len().min(2000)]
-        );
+        let report = analyze(&cab_path);
+        assert!(trait_crit(&report, "overlay-archive").is_some(), "{report}");
     } else {
         crate::support::skip_missing("CAB sub-assertion: tests/fixtures/test.exe");
     }
@@ -174,9 +151,9 @@ fn sfx_marker_detection() {
 
 // ── Embedded PE / ELF scanning ────────────────────────────────────────────────
 //
-// Four related sub-cases bundled into one #[test] to share mapper init:
+// Four related sub-cases:
 //   1. PE-in-PE dropper detection + host metrics
-//   2. PE-in-NSIS-overlay downgrade to notable
+//   2. PE-in-NSIS-overlay detection
 //   3. ELF-in-ELF detection + host metrics
 //   4. Child ELF carves and extracts its own strings
 
@@ -189,11 +166,10 @@ fn embedded_binary_scanning() {
     embed_pe_at(&mut pe_host, 512);
     let pe_path = tmp.path().join("dropper.exe");
     fs::write(&pe_path, &pe_host).unwrap();
-    let (stdout, report) = analyze_compact(&pe_path);
+    let report = analyze(&pe_path);
     assert!(
-        stdout.contains("metadata/binary/layout/embedded::embedded-pe-image"),
-        "Expected 'metadata/binary/layout/embedded::embedded-pe-image' in output.\nFirst 2000 chars:\n{}",
-        &stdout[..stdout.len().min(2000)]
+        trait_crit(&report, "embedded-pe-image").is_some(),
+        "{report}"
     );
     let pe_host = report["files"]
         .as_array()
@@ -204,7 +180,7 @@ fn embedded_binary_scanning() {
         Some(1.0)
     );
 
-    // 2. An embedded PE in an NSIS overlay is recorded at notable (level 3).
+    // 2. An embedded PE in an NSIS overlay is still recorded.
     let mut nsis = minimal_pe_stub();
     nsis.resize(0x600, 0);
     nsis.extend_from_slice(&[0xEF, 0xBE, 0xAD, 0xDE]);
@@ -212,22 +188,10 @@ fn embedded_binary_scanning() {
     embed_pe_at(&mut nsis, 0x800);
     let nsis_path = tmp.path().join("nsis_payload.exe");
     fs::write(&nsis_path, &nsis).unwrap();
-    let (stdout, report) = analyze_compact(&nsis_path);
-    let findings = report["files"][0]["traits"]
-        .as_array()
-        .expect("top-level findings should be an array");
-    let embedded_pe: Vec<_> = findings
-        .iter()
-        .filter(|f| f["id"] == "metadata/binary/layout/embedded::embedded-pe-image")
-        .collect();
-    assert!(
-        !embedded_pe.is_empty(),
-        "expected host-level embedded PE finding"
-    );
-    assert!(
-        embedded_pe.iter().all(|f| f["crit"] == 3),
-        "expected NSIS overlay embedded PE findings at notable.\nstdout:\n{stdout}",
-    );
+    let report = analyze(&nsis_path);
+    for id in ["nsis-installer", "embedded-pe-image"] {
+        assert!(trait_crit(&report, id).is_some(), "{id}: {report}");
+    }
 
     // 3. & 4. Real ELF with another ELF appended.
     let Ok(elf_host) = fs::read("tests/fixtures/test.elf") else {
@@ -240,11 +204,10 @@ fn embedded_binary_scanning() {
     combo.extend_from_slice(&elf_host);
     let combo_path = tmp.path().join("elf_dropper.elf");
     fs::write(&combo_path, &combo).unwrap();
-    let (stdout, report) = analyze_compact(&combo_path);
+    let report = analyze(&combo_path);
     assert!(
-        stdout.contains("metadata/binary/layout/embedded::embedded-elf-image"),
-        "Expected 'metadata/binary/layout/embedded::embedded-elf-image' in output.\nFirst 2000 chars:\n{}",
-        &stdout[..stdout.len().min(2000)]
+        trait_crit(&report, "embedded-elf-image").is_some(),
+        "{report}"
     );
     let elf_host = report["files"]
         .as_array()
@@ -286,6 +249,8 @@ fn embedded_binary_scanning() {
 }
 
 // ── Base64-encoded payloads (shell + PowerShell) ──────────────────────────────
+//
+// The engine emits the `base64-decoded-*` findings itself; no rule is involved.
 
 #[test]
 fn encoded_payload_detection() {
@@ -303,7 +268,7 @@ fn encoded_payload_detection() {
     );
     let sh_path = tmp.path().join("dropper.sh");
     fs::write(&sh_path, &sh).unwrap();
-    let (stdout, _) = analyze_compact(&sh_path);
+    let stdout = analyze(&sh_path).to_string();
     assert!(
         stdout.contains("base64-decoded-gz"),
         "Expected 'base64-decoded-gz' in output.\nFirst 3000 chars:\n{}",
@@ -321,10 +286,10 @@ fn encoded_payload_detection() {
     );
     let ps_path = tmp.path().join("stager.ps1");
     fs::write(&ps_path, &ps).unwrap();
-    let (stdout, _) = analyze_compact(&ps_path);
+    let stdout = analyze(&ps_path).to_string();
     assert!(
-        stdout.contains("base64-powershell"),
-        "Expected 'base64-powershell' in output.\nFirst 3000 chars:\n{}",
+        stdout.contains("base64-decoded-powershell"),
+        "Expected 'base64-decoded-powershell' in output.\nFirst 3000 chars:\n{}",
         &stdout[..stdout.len().min(3000)]
     );
 }
@@ -332,7 +297,6 @@ fn encoded_payload_detection() {
 // ── False-positive regression suite ───────────────────────────────────────────
 //
 // Clean fixtures must NOT fire embedded-binary or base64-binary findings.
-// All sub-cases bundled to share mapper init.
 
 #[test]
 fn false_positive_regressions() {
@@ -340,28 +304,16 @@ fn false_positive_regressions() {
 
     // Clean PE: no embedded PE finding.
     if let Ok(()) = fs::copy("tests/fixtures/test.exe", tmp.path().join("clean.exe")).map(|_| ()) {
-        let (stdout, _) = analyze_compact(&tmp.path().join("clean.exe"));
-        let count = stdout
-            .matches("metadata/binary/layout/embedded::embedded-pe-image")
-            .count();
-        assert!(
-            count == 0,
-            "False positive: {count} 'metadata/binary/layout/embedded::embedded-pe-image' findings on clean test.exe"
-        );
+        let report = analyze(&tmp.path().join("clean.exe"));
+        assert_eq!(trait_crit(&report, "embedded-pe-image"), None, "{report}");
     } else {
         crate::support::skip_missing("clean-PE sub-case: tests/fixtures/test.exe");
     }
 
     // Clean ELF: no embedded ELF finding.
     if let Ok(()) = fs::copy("tests/fixtures/test.elf", tmp.path().join("clean.elf")).map(|_| ()) {
-        let (stdout, _) = analyze_compact(&tmp.path().join("clean.elf"));
-        let count = stdout
-            .matches("metadata/binary/layout/embedded::embedded-elf-image")
-            .count();
-        assert!(
-            count == 0,
-            "False positive: {count} 'metadata/binary/layout/embedded::embedded-elf-image' findings on clean test.elf"
-        );
+        let report = analyze(&tmp.path().join("clean.elf"));
+        assert_eq!(trait_crit(&report, "embedded-elf-image"), None, "{report}");
     } else {
         crate::support::skip_missing("clean-ELF sub-case: tests/fixtures/test.elf");
     }
@@ -377,11 +329,9 @@ echo "Done"
 "#;
     let benign_path = tmp.path().join("deploy.sh");
     fs::write(&benign_path, benign).unwrap();
-    let (stdout, _) = analyze_compact(&benign_path);
+    let stdout = analyze(&benign_path).to_string();
     assert!(
-        !stdout.contains("base64-decoded-gz")
-            && !stdout.contains("base64-pe")
-            && !stdout.contains("base64-elf"),
+        !stdout.contains("base64-decoded-"),
         "False positive: base64-binary finding on benign deploy script.\nFirst 2000 chars:\n{}",
         &stdout[..stdout.len().min(2000)]
     );

@@ -6,14 +6,13 @@
 //!    public CLI/JSON output. Verifies parser, kv emission, and
 //!    metrics wiring without depending on any real sample.
 //!
-//! 2. File-presence-gated tests against representative real CHMs:
-//!    `Pstools.chm` (legit, no findings expected), the SoftpeakLive
-//!    payment dropper (multiple HTML-Help and softpeak-live.* traits
-//!    expected), and the DPRK MalwareBazaar wallet CHM. These tests
-//!    silently skip when the samples are not on the host so the
-//!    test suite still runs cleanly in CI / clean checkouts.
+//! 2. A real LZX-compressed CHM, the SoftpeakLive payment dropper, proving
+//!    that its header values and topic markup reach rules. Skipped when the
+//!    sample is not on the host. Whether the shipped rules call it hostile
+//!    is for the rules repository to test.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::support::{analyze_with_rules, trait_crit};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -173,26 +172,14 @@ fn synthetic_chm_emits_metrics() {
 
 #[test]
 fn synthetic_chm_has_no_dropper_findings() {
-    // A minimal benign CHM with one HTML payload must not trigger
-    // the SoftpeakLive campaign trait or the htmlhelp-shortcut
-    // composites.
     let chm = build_minimal_chm("/hello.html", b"<html>hi</html>");
     let tmp = NamedTempFile::new().expect("tempfile");
     std::fs::write(tmp.path(), &chm).expect("write");
 
-    let out = run_cleave_json(tmp.path());
-    let f = first_file(&out);
-    let traits = f["traits"].as_array().cloned().unwrap_or_default();
-    for t in &traits {
-        let id = t["id"].as_str().unwrap_or("");
-        assert!(
-            !id.contains("htmlhelp-shortcut-"),
-            "synthetic CHM unexpectedly fired {id}"
-        );
-        assert!(
-            !id.contains("softpeak-live"),
-            "synthetic CHM unexpectedly fired {id}"
-        );
+    let out = analyze_with_rules(DROPPER_RULES, tmp.path());
+    assert_eq!(trait_crit(&out, "chm-container"), Some(NOTABLE), "{out}");
+    for id in ["russian-lcid", "install-url", "hidden-help-shortcut"] {
+        assert_eq!(trait_crit(&out, id), None, "{id} fired: {out}");
     }
 }
 
@@ -204,46 +191,55 @@ fn synthetic_chm_has_no_dropper_findings() {
 /// testdata/README.md).
 const SOFTPEAK_SAMPLE: &str = "chm/payment instruction.987976.pdf.chm";
 
-/// The real SoftpeakLive dropper is caught by host-independent behavior, not
-/// its domain: hidden policy-bypassing Help execution is hostile, while the
-/// locale and install URL are observations rather than evidence of a dropper.
+const NOTABLE: i64 = 3;
+const HOSTILE: i64 = 5;
+
+/// One rule per layer of the dropper: the ITSF header, and markup that exists
+/// only once the LZX-compressed topic is decoded.
+const DROPPER_RULES: &str = r#"
+defaults:
+  for: [all]
+  platforms: [all]
+  crit: notable
+  conf: 1.0
+traits:
+  - id: chm-container
+    desc: File is a compiled HTML Help container
+    if: {type: value, path: chm.itsf.version, exact: "3"}
+  - id: russian-lcid
+    desc: CHM header declares the Russian locale
+    if: {type: value, path: chm.itsf.lcid, exact: "1049"}
+  - id: install-url
+    desc: References an install URL
+    if: {type: text, regex: 'https?://softpeak\.live/install/'}
+  - id: shortcut-control
+    desc: HTML Help Shortcut ActiveX object
+    if: {type: text, regex: '(?i)clsid:\s*52a2aaae-085d-4187-97ea-8c30db990436'}
+  - id: hidden-powershell
+    desc: PowerShell command text requests a hidden window
+    if: {type: text, regex: '(?i)\bpowershell\b[^\r\n]{0,120}-w[a-z]{0,10}\s+hidden\b'}
+composite_rules:
+  - id: hidden-help-shortcut
+    desc: Help topic shortcut runs hidden PowerShell
+    crit: hostile
+    all:
+      - id: shortcut-control
+      - id: hidden-powershell
+"#;
+
 #[test]
-fn softpeak_live_real_sample_is_hostile_by_behavior() {
-    const HOSTILE: i64 = 5;
+fn real_chm_header_and_compressed_topic_reach_rules() {
     let Some((_dir, path)) = crate::support::sample_file(SOFTPEAK_SAMPLE) else {
         return;
     };
-    let out = run_cleave_json(&path);
-    let f = first_file(&out);
-    let crit = |id: &str| {
-        f["traits"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|t| t["id"] == id)
-            .and_then(|t| t["crit"].as_i64())
-    };
-
-    let hostile =
-        "objectives/execution/trigger/document/htmlhelp::htmlhelp-hidden-bypass-scripted-execution";
-    assert_eq!(
-        crit(hostile),
-        Some(HOSTILE),
-        "expected the SoftpeakLive sample to fire {hostile} as hostile; got {:?}",
-        trait_ids(f)
-    );
-    assert!(
-        crit("metadata/document/chm::chm-small-russian-or-east-asian-lcid")
-            .is_some_and(|c| c < HOSTILE),
-        "the locale stays a non-hostile document observation: {:?}",
-        trait_ids(f)
-    );
-    assert!(
-        crit("micro-behaviors/communications/url/host/name/site::softpeak-install-url-reference")
-            .is_some_and(|c| c < HOSTILE),
-        "the install URL stays a non-hostile endpoint observation: {:?}",
-        trait_ids(f)
-    );
+    let out = analyze_with_rules(DROPPER_RULES, &path);
+    for (id, crit) in [
+        ("russian-lcid", NOTABLE),
+        ("install-url", NOTABLE),
+        ("hidden-help-shortcut", HOSTILE),
+    ] {
+        assert_eq!(trait_crit(&out, id), Some(crit), "{id}: {out}");
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -251,9 +247,8 @@ fn softpeak_live_real_sample_is_hostile_by_behavior() {
 // ────────────────────────────────────────────────────────────────────
 
 fn run_cleave_json(path: &Path) -> Value {
-    // All assertions in this file target trait/composite IDs from YAML, not
-    // YARA matches — skipping YARA shaves ~4s of cold-cache rule loading off
-    // every test invocation without affecting coverage.
+    // Callers assert on parsed facts, not findings: skipping YARA shaves ~4s of
+    // cold-cache rule loading off every invocation without affecting coverage.
     let mut bin = assert_cmd::cargo_bin_cmd!("cleave");
     let output = bin
         .env("CLEAVE_SKIP_YARA", "1")
@@ -298,14 +293,4 @@ fn compact_metrics(file: &Value) -> HashMap<String, f64> {
         }
     }
     out
-}
-
-fn trait_ids(f: &Value) -> Vec<String> {
-    f["traits"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|t| t["id"].as_str().map(str::to_owned))
-        .collect()
 }

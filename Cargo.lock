@@ -1371,9 +1371,9 @@ dependencies = [
 
 [[package]]
 name = "daachorse"
-version = "5.1.0"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6662915a20ca97f4c293df4b589dda442f852429f50fda4f1d779f12cb7fe98f"
+checksum = "2f2bc6ba4f7b08bbc66f81b797ff894df8e765fc0119820369d17c96d6dd0d0d"
 
 [[package]]
 name = "darling"
@@ -1811,7 +1811,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.7.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#8f4a4bc164e973360f3bff35dc2c0367a5cd3444"
+source = "git+https://github.com/atomdrift-project/filefacts.git#b6c8f86d40767347bbda240e791df44f9961b6ec"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -5299,7 +5299,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#8f4a4bc164e973360f3bff35dc2c0367a5cd3444"
+source = "git+https://github.com/atomdrift-project/filefacts.git#b6c8f86d40767347bbda240e791df44f9961b6ec"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5559,7 +5559,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "1.1.0"
-source = "git+https://github.com/atomdrift-project/unpack.git#99de9ba0c1e258aaa8ac4b8c1d9fa6c3b8df2447"
+source = "git+https://github.com/atomdrift-project/unpack.git#3d8609168aba410c9c5d32fb47caffd107bd24d8"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -6489,7 +6489,7 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 [[package]]
 name = "xz2"
 version = "0.1.7"
-source = "git+https://github.com/atomdrift-project/filefacts.git#8f4a4bc164e973360f3bff35dc2c0367a5cd3444"
+source = "git+https://github.com/atomdrift-project/filefacts.git#b6c8f86d40767347bbda240e791df44f9961b6ec"
 dependencies = [
  "liblzma",
 ]
